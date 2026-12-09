@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  rust:
+    name: Rust 测试与检查
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: 运行单元测试
+        run: cargo test --workspace
+      - name: 运行 Clippy 检查
+        run: cargo clippy --workspace --all-targets
+
+  macos-app:
+    name: macOS App 打包构建
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 构建 LidPop.app (debug)
+        run: ./scripts/build-macos.sh --debug
+      - name: 检查产物
+        run: test -d target/LidPop.app/Contents/MacOS

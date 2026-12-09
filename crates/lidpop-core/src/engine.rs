@@ -1,0 +1,723 @@
+//! 近场防抖状态机与广播事件合并。
+//!
+//! 所有时间推进由调用方显式传入（`pkt.timestamp_ms` 或 `tick(now_ms)`），不依赖系统时钟，
+//! 这样真机录制的 JSONL 可以确定性地离线回放校准。
+
+use crate::config::AppConfig;
+use crate::driver::{AdvertisementInfo, DriverRegistry, StatePatch};
+use crate::model::{
+    BatteryInfo, ConnectionState, DismissReason, EngineEvent, HeadphoneState, RawBlePacket,
+    RawBlePacketLite,
+};
+use crate::store::normalize_mac;
+use std::collections::{HashMap, VecDeque};
+
+/// 同一个 peripheral_id 在这个时间内的多次事件视为同一次广播拆分，不重复计包
+const SAME_PERIPHERAL_MERGE_MS: u64 = 10;
+/// 同一个逻辑设备（如 Redmi 的 3 个 ID）在这个时间内只记 1 个防抖样本
+const SAME_DEVICE_SAMPLE_GAP_MS: u64 = 20;
+/// 单路电量从有值跳为 None 时，连续几次才真正清空（防蓝牙广播瞬态毛刺）
+const BATTERY_NONE_CONFIRM_COUNT: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DebouncePhase {
+    Idle,
+    PendingConfirm,
+    PopupActive { shown_at_ms: u64 },
+    Cooldown { started_at_ms: u64 },
+    /// 本轮在场期间已弹窗并完成冷却，静默锁定直到设备离场或明确关盖
+    Latched,
+}
+
+struct DeviceTrack {
+    state: HeadphoneState,
+    phase: DebouncePhase,
+    /// 最近计入防抖窗口的时间戳与 RSSI
+    window: VecDeque<(u64, i16)>,
+    last_sample_counted_ms: Option<u64>,
+    last_lid_open: Option<bool>,
+    last_primary_battery_ms: Option<u64>,
+    /// 分别记录 left / right / case_box / single 连续收到 None 的次数
+    missing_bat_ticks: [u8; 4],
+}
+
+/// 单路电量平滑合并：有值直接更新并清零缺失计数；瞬时 None 连续达到阈值才清空
+fn merge_battery_field(
+    cur: &mut Option<u8>,
+    cur_chg: &mut bool,
+    incoming: Option<u8>,
+    incoming_chg: bool,
+    missing_ticks: &mut u8,
+) {
+    if incoming.is_some() {
+        *cur = incoming;
+        *cur_chg = incoming_chg;
+        *missing_ticks = 0;
+    } else if cur.is_some() {
+        *missing_ticks = missing_ticks.saturating_add(1);
+        if *missing_ticks >= BATTERY_NONE_CONFIRM_COUNT {
+            *cur = None;
+            *cur_chg = false;
+        }
+    }
+}
+
+impl DeviceTrack {
+    fn from_adv(info: AdvertisementInfo, ts: u64, config: &AppConfig) -> Self {
+        let connection = connection_from_adv(&info, config);
+        let primary_ms = if info.is_primary_battery_source { Some(ts) } else { None };
+        Self {
+            state: HeadphoneState {
+                id: info.device_id,
+                name: info.name,
+                brand: info.brand,
+                model_id: info.model_id,
+                connection,
+                rssi: info.rssi,
+                lid_open: info.lid_open,
+                battery: info.battery,
+                wear: info.wear,
+                noise_control: None,
+                toggles: vec![],
+                capabilities: info.capabilities,
+                animation_path: None,
+                last_seen_ms: ts,
+                classic_mac: info.classic_mac,
+                connected_host_tail: info.connected_host_tail,
+            },
+            phase: DebouncePhase::Idle,
+            window: VecDeque::new(),
+            last_sample_counted_ms: None,
+            last_lid_open: info.lid_open,
+            last_primary_battery_ms: primary_ms,
+            missing_bat_ticks: [0; 4],
+        }
+    }
+
+    fn merge_battery_smoothed(&mut self, incoming: BatteryInfo) {
+        let b = &mut self.state.battery;
+        merge_battery_field(
+            &mut b.left,
+            &mut b.charging_left,
+            incoming.left,
+            incoming.charging_left,
+            &mut self.missing_bat_ticks[0],
+        );
+        merge_battery_field(
+            &mut b.right,
+            &mut b.charging_right,
+            incoming.right,
+            incoming.charging_right,
+            &mut self.missing_bat_ticks[1],
+        );
+        merge_battery_field(
+            &mut b.case_box,
+            &mut b.charging_case,
+            incoming.case_box,
+            incoming.charging_case,
+            &mut self.missing_bat_ticks[2],
+        );
+        merge_battery_field(
+            &mut b.single,
+            &mut b.charging_single,
+            incoming.single,
+            incoming.charging_single,
+            &mut self.missing_bat_ticks[3],
+        );
+    }
+
+    fn merge_adv(&mut self, info: AdvertisementInfo, ts: u64, config: &AppConfig) {
+        self.state.name = info.name;
+        self.state.rssi = info.rssi;
+        self.state.lid_open = info.lid_open;
+        if info.is_primary_battery_source {
+            self.merge_battery_smoothed(info.battery);
+            self.last_primary_battery_ms = Some(ts);
+        } else {
+            let allow_fallback = self
+                .last_primary_battery_ms
+                .map(|last| ts.saturating_sub(last) >= 3000)
+                .unwrap_or(true);
+            if allow_fallback {
+                self.merge_battery_smoothed(info.battery);
+            }
+        }
+        if info.wear.is_some() {
+            self.state.wear = info.wear;
+        }
+        // 保留已拿到的真实 MAC 和主机尾号，不要被不含这些字段的包刷成 None
+        if info.classic_mac.is_some() {
+            self.state.classic_mac = info.classic_mac;
+        }
+        if info.connected_host_tail.is_some() {
+            self.state.connected_host_tail = info.connected_host_tail;
+        }
+        self.state.connection = match self.state.connected_host_tail {
+            Some(tail) if config.local_host_mac_tail == Some(tail) => ConnectionState::Connected,
+            _ => ConnectionState::NearbyAdvertised,
+        };
+        self.state.last_seen_ms = ts;
+    }
+}
+
+fn connection_from_adv(info: &AdvertisementInfo, config: &AppConfig) -> ConnectionState {
+    match info.connected_host_tail {
+        Some(tail) if config.local_host_mac_tail == Some(tail) => ConnectionState::Connected,
+        _ => ConnectionState::NearbyAdvertised,
+    }
+}
+
+pub struct ProximityEngine {
+    config: AppConfig,
+    registry: DriverRegistry,
+    tracks: HashMap<String, DeviceTrack>,
+    /// 记录每个 peripheral_id 上次到达时刻，合并 btleplug 同毫秒拆分事件
+    last_peripheral_ts: HashMap<String, u64>,
+}
+
+impl ProximityEngine {
+    pub fn new(config: AppConfig, registry: DriverRegistry) -> Self {
+        Self {
+            config,
+            registry,
+            tracks: HashMap::new(),
+            last_peripheral_ts: HashMap::new(),
+        }
+    }
+
+    pub fn with_builtins(config: AppConfig) -> Self {
+        Self::new(config, DriverRegistry::with_builtins())
+    }
+
+    pub fn update_config(&mut self, config: AppConfig) {
+        self.config = config;
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn devices(&self) -> Vec<HeadphoneState> {
+        let mut v: Vec<_> = self.tracks.values().map(|t| t.state.clone()).collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    pub fn handle_packet(&mut self, pkt: &RawBlePacket) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        if self.config.emit_diagnostic_packets {
+            events.push(EngineEvent::DiagnosticPacket { raw: RawBlePacketLite::from(pkt) });
+        }
+
+        let Some(info) = self.registry.parse_advertisement(pkt) else {
+            return events;
+        };
+        let ts = pkt.timestamp_ms;
+
+        // 第一层去重：同 peripheral_id 极短时间内的拆包事件
+        let is_split_event = self
+            .last_peripheral_ts
+            .get(&pkt.peripheral_id)
+            .map(|&prev| ts.saturating_sub(prev) <= SAME_PERIPHERAL_MERGE_MS)
+            .unwrap_or(false);
+        self.last_peripheral_ts.insert(pkt.peripheral_id.clone(), ts);
+
+        let dev_id = info.device_id.clone();
+        let prev_lid = self.tracks.get(&dev_id).and_then(|t| t.last_lid_open);
+        let new_lid = info.lid_open;
+
+        if let Some(track) = self.tracks.get_mut(&dev_id) {
+            track.merge_adv(info, ts, &self.config);
+        } else {
+            self.tracks
+                .insert(dev_id.clone(), DeviceTrack::from_adv(info, ts, &self.config));
+        }
+
+        let track = self.tracks.get_mut(&dev_id).unwrap();
+        track.last_lid_open = new_lid;
+
+        // 明确收到关盖信号：立即解锁并关闭弹窗
+        if new_lid == Some(false) {
+            track.window.clear();
+            if matches!(track.phase, DebouncePhase::PopupActive { .. }) {
+                events.push(EngineEvent::PopupDismissed {
+                    device_id: dev_id,
+                    reason: DismissReason::DeviceLeft,
+                });
+            }
+            track.phase = DebouncePhase::Idle;
+            return events;
+        }
+
+        // 第二层去重：拆包事件或同设备 20ms 内多 ID 并发包，只更新状态不加防抖样本
+        let too_close_for_sample = is_split_event
+            || track
+                .last_sample_counted_ms
+                .map(|prev| ts.saturating_sub(prev) < SAME_DEVICE_SAMPLE_GAP_MS)
+                .unwrap_or(false);
+
+        if too_close_for_sample {
+            events.push(EngineEvent::DeviceUpdated { device: track.state.clone() });
+            return events;
+        }
+
+        // 过滤蓝牙规范中的无效 RSSI 哨兵值（如 127），避免误触发强信号快弹
+        let Some(rssi) = track.state.rssi.filter(|&r| (-120..=0).contains(&r)) else {
+            events.push(EngineEvent::DeviceUpdated { device: track.state.clone() });
+            return events;
+        };
+
+        let prox = &self.config.proximity;
+        let lid_trigger_ok = if !track.state.capabilities.has_lid_event {
+            true
+        } else {
+            // 能判开盖的设备：首次进近场就是开盖，或从 Closed -> Open
+            new_lid == Some(true) && prev_lid != Some(true)
+        };
+
+        // 如果已经在弹窗、冷却或本轮已静默锁定，只刷新状态，不重复触发
+        if matches!(
+            track.phase,
+            DebouncePhase::PopupActive { .. }
+                | DebouncePhase::Cooldown { .. }
+                | DebouncePhase::Latched
+        ) {
+            events.push(EngineEvent::DeviceUpdated { device: track.state.clone() });
+            return events;
+        }
+
+        track.last_sample_counted_ms = Some(ts);
+
+        // 强信号快速通道
+        if rssi >= prox.fast_trigger_rssi_dbm && lid_trigger_ok {
+            track.window.clear();
+            track.phase = DebouncePhase::PopupActive { shown_at_ms: ts };
+            events.push(EngineEvent::PopupTriggered { device: track.state.clone() });
+            return events;
+        }
+
+        // 普通通道
+        if rssi >= prox.normal_trigger_rssi_dbm {
+            track.phase = DebouncePhase::PendingConfirm;
+            track.window.push_back((ts, rssi));
+            let cutoff = ts.saturating_sub(prox.confirm_window_max_ms as u64);
+            while let Some(&(t, _)) = track.window.front() {
+                if t < cutoff {
+                    track.window.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let min_pkts = prox.confirm_window_packets.max(1) as usize;
+            if track.window.len() >= min_pkts {
+                let sum: i32 = track.window.iter().map(|&(_, r)| r as i32).sum();
+                let avg = sum / (track.window.len() as i32);
+                let lid_ready = !track.state.capabilities.has_lid_event || new_lid == Some(true);
+                if avg >= prox.normal_trigger_rssi_dbm as i32 && lid_ready {
+                    track.window.clear();
+                    track.phase = DebouncePhase::PopupActive { shown_at_ms: ts };
+                    events.push(EngineEvent::PopupTriggered { device: track.state.clone() });
+                    return events;
+                }
+            }
+        }
+
+        events.push(EngineEvent::DeviceUpdated { device: track.state.clone() });
+        events
+    }
+
+    pub fn tick(&mut self, now_ms: u64) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        let prox = &self.config.proximity;
+        let dismiss_ms = (prox.popup_auto_dismiss_secs as u64) * 1000;
+        let cooldown_ms = (prox.cooldown_secs as u64) * 1000;
+        let absence_ms = (prox.absence_reset_secs as u64) * 1000;
+
+        for (dev_id, track) in self.tracks.iter_mut() {
+            // 先检查弹窗自动消失
+            if let DebouncePhase::PopupActive { shown_at_ms } = track.phase {
+                if now_ms.saturating_sub(shown_at_ms) >= dismiss_ms {
+                    track.phase = DebouncePhase::Cooldown { started_at_ms: now_ms };
+                    events.push(EngineEvent::PopupDismissed {
+                        device_id: dev_id.clone(),
+                        reason: DismissReason::Timeout,
+                    });
+                }
+            }
+
+            // 再检查离场超时（任意非 Idle 状态）
+            if track.phase != DebouncePhase::Idle
+                && now_ms.saturating_sub(track.state.last_seen_ms) >= absence_ms
+            {
+                if matches!(track.phase, DebouncePhase::PopupActive { .. }) {
+                    events.push(EngineEvent::PopupDismissed {
+                        device_id: dev_id.clone(),
+                        reason: DismissReason::DeviceLeft,
+                    });
+                }
+                track.phase = DebouncePhase::Idle;
+                track.window.clear();
+                continue;
+            }
+
+            // 最后检查冷却结束：转入 Latched，静置持续广播不再反复弹窗，等离场或关盖才回 Idle
+            if let DebouncePhase::Cooldown { started_at_ms } = track.phase {
+                if now_ms.saturating_sub(started_at_ms) >= cooldown_ms {
+                    track.phase = DebouncePhase::Latched;
+                }
+            }
+        }
+        events
+    }
+
+    pub fn dismiss_popup(
+        &mut self,
+        device_id: &str,
+        reason: DismissReason,
+        now_ms: u64,
+    ) -> Vec<EngineEvent> {
+        let Some(track) = self.tracks.get_mut(device_id) else {
+            return vec![];
+        };
+        if matches!(track.phase, DebouncePhase::PopupActive { .. }) {
+            track.phase = DebouncePhase::Cooldown { started_at_ms: now_ms };
+            vec![EngineEvent::PopupDismissed {
+                device_id: device_id.to_string(),
+                reason,
+            }]
+        } else {
+            vec![]
+        }
+    }
+
+    /// 把控制通道（如 RFCOMM 0x0E/0xF4）上报的状态补丁写回设备状态
+    pub fn apply_state_patch(&mut self, device_id_or_mac: &str, patch: StatePatch) -> Option<EngineEvent> {
+        let want_mac = normalize_mac(device_id_or_mac);
+        let track = self.tracks.values_mut().find(|t| {
+            t.state.id == device_id_or_mac
+                || t.state
+                    .classic_mac
+                    .as_deref()
+                    .map(|m| normalize_mac(m) == want_mac)
+                    .unwrap_or(false)
+        })?;
+
+        if let Some(bat) = patch.battery {
+            track.merge_battery_smoothed(bat);
+            // 控制通道上报的电量为准，同步刷新主源时间戳防止被副广播源旧缓存刷回
+            track.last_primary_battery_ms = Some(track.state.last_seen_ms);
+        }
+        if let Some(nc) = patch.noise_control {
+            track.state.noise_control = Some(nc);
+        }
+        if let Some(w) = patch.wear {
+            track.state.wear = Some(w);
+        }
+        if let Some(t) = patch.toggles {
+            track.state.toggles = t;
+        }
+        Some(EngineEvent::DeviceUpdated {
+            device: track.state.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+
+    fn beats_pkt(ts: u64, pid: &str, rssi: i16, hex_mfr: &str) -> RawBlePacket {
+        RawBlePacket {
+            timestamp_ms: ts,
+            event_kind: "manufacturer_data".into(),
+            peripheral_id: pid.into(),
+            local_name: Some("LE-Beats".into()),
+            rssi: Some(rssi),
+            tx_power: None,
+            manufacturer_data: [(0x004C, hex_mfr.to_string())].into_iter().collect(),
+            service_data: Default::default(),
+            services: vec![],
+        }
+    }
+
+    fn redmi_pkt(ts: u64, pid: &str, rssi: i16) -> RawBlePacket {
+        RawBlePacket {
+            timestamp_ms: ts,
+            event_kind: "service_data".into(),
+            peripheral_id: pid.into(),
+            local_name: None,
+            rssi: Some(rssi),
+            tx_power: None,
+            manufacturer_data: Default::default(),
+            service_data: [(
+                "0000fd2d-0000-1000-8000-00805f9b34fb".into(),
+                "01010600b105d4adf2057400d0da64066c5017277f800100".into(),
+            )]
+            .into_iter()
+            .collect(),
+            services: vec![],
+        }
+    }
+
+    const BEATS_UNCONN: &str = "071901172000088081070000570f0f08000000000000007a50eb70";
+    const BEATS_CONN_MAC: &str = "071901172000088007070404550f0faabbcc0000000000905cdbb2";
+
+    #[test]
+    fn 无效_rssi_127_不误弹窗() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        let ev = eng.handle_packet(&beats_pkt(1000, "p1", 127, BEATS_UNCONN));
+        assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+    }
+
+    #[test]
+    fn 小米副源不覆盖主源充电状态_防止闪烁() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        // 主源（带 0x038F）：左 90% 充电中 (da)
+        let mut primary = redmi_pkt(1000, "bbb8", -60);
+        primary.manufacturer_data.insert(
+            0x038F,
+            "1601164d4edad064ccbbaa00000264817cfa000002665544".into(),
+        );
+        eng.handle_packet(&primary);
+        assert!(eng.devices()[0].battery.charging_left);
+
+        // 500ms 后副源（不带 0x038F，只带旧缓存 5a = 未充电）到达，不能把充电状态翻回去
+        let mut secondary = redmi_pkt(1500, "fe31", -60);
+        secondary.service_data.insert(
+            "0000fd2d-0000-1000-8000-00805f9b34fb".into(),
+            "01010600b105d4adf2057400d05a64066c5017277f800100".into(),
+        );
+        eng.handle_packet(&secondary);
+        assert!(eng.devices()[0].battery.charging_left);
+    }
+
+    #[test]
+    fn apply_state_patch_按_mac_更新降噪和电量() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        let mut p = redmi_pkt(1000, "fe31", -60);
+        p.manufacturer_data.insert(0xFF00, "00665544000002".into());
+        eng.handle_packet(&p);
+
+        let ev = eng
+            .apply_state_patch(
+                "02-00-00-44-55-66",
+                StatePatch {
+                    noise_control: Some(crate::model::NoiseControlState {
+                        mode: crate::model::AncMode::Transparency,
+                        level: None,
+                        active_toggles: vec![],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        match ev {
+            EngineEvent::DeviceUpdated { device } => {
+                assert_eq!(device.noise_control.unwrap().mode, crate::model::AncMode::Transparency);
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn 弱信号不弹窗() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        for i in 0..5 {
+            let ev = eng.handle_packet(&beats_pkt(1000 + i * 300, "p1", -70, BEATS_UNCONN));
+            assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        }
+    }
+
+    #[test]
+    fn 强信号_1_包快弹_且冷却期内不重复弹() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        let ev = eng.handle_packet(&beats_pkt(1000, "p1", -44, BEATS_UNCONN));
+        assert!(matches!(ev[0], EngineEvent::PopupTriggered { .. }));
+
+        // 6 秒自动消失 -> 进入 25 秒冷却
+        let d = eng.tick(7000);
+        assert!(matches!(d[0], EngineEvent::PopupDismissed { reason: DismissReason::Timeout, .. }));
+
+        // 冷却期内再来强信号，不弹
+        let ev2 = eng.handle_packet(&beats_pkt(12000, "p1", -42, BEATS_UNCONN));
+        assert!(!ev2.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+
+        // 连续 7 秒收不到广播（12000 + 7000 = 19000）离场解锁
+        eng.tick(19500);
+        let ev3 = eng.handle_packet(&beats_pkt(20000, "p1", -44, BEATS_UNCONN));
+        assert!(matches!(ev3[0], EngineEvent::PopupTriggered { .. }));
+    }
+
+    #[test]
+    fn 普通信号_同毫秒拆包不重复计数_满_3_包才弹() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        // 同一广播拆成 3 条 <= 10ms 事件，只能算 1 包，不能直接弹
+        for dt in [0, 2, 4] {
+            let ev = eng.handle_packet(&beats_pkt(1000 + dt, "p1", -52, BEATS_UNCONN));
+            assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        }
+        // 第 2 包
+        let ev = eng.handle_packet(&beats_pkt(1500, "p1", -52, BEATS_UNCONN));
+        assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        // 第 3 包（在 2500ms 窗口内）-> 弹窗
+        let ev = eng.handle_packet(&beats_pkt(2000, "p1", -52, BEATS_UNCONN));
+        assert!(matches!(ev[0], EngineEvent::PopupTriggered { .. }));
+    }
+
+    #[test]
+    fn redmi_三个_id_聚合成一台设备() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        // 同时收到 3 个 ID，间隔 < 20ms，应该算作 1 个逻辑设备、1 次样本，不直接弹
+        assert!(!eng
+            .handle_packet(&redmi_pkt(1000, "id1", -52))
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        assert!(!eng
+            .handle_packet(&redmi_pkt(1005, "id2", -52))
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        assert!(!eng
+            .handle_packet(&redmi_pkt(1010, "id3", -52))
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        assert_eq!(eng.devices().len(), 1);
+    }
+
+    #[test]
+    fn 已连本机仍可弹出电量卡片并标记为已连接() {
+        let mut cfg = AppConfig::default();
+        cfg.local_host_mac_tail = Some([0xaa, 0xbb, 0xcc]);
+        let mut eng = ProximityEngine::with_builtins(cfg);
+        let ev = eng.handle_packet(&beats_pkt(1000, "p1", -42, BEATS_CONN_MAC));
+        assert!(matches!(ev[0], EngineEvent::PopupTriggered { .. }));
+        assert_eq!(eng.devices()[0].connection, ConnectionState::Connected);
+    }
+
+    fn load_fixture(name: &str) -> Vec<RawBlePacket> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let f = std::fs::File::open(path).unwrap();
+        BufReader::new(f)
+            .lines()
+            .filter_map(|l| l.ok())
+            .filter_map(|l| serde_json::from_str::<RawBlePacket>(&l).ok())
+            .collect()
+    }
+
+    #[test]
+    fn 真机样本_beats2_和_redmi2_集成校验() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        for p in load_fixture("beats-studio-pro-2.jsonl") {
+            eng.tick(p.timestamp_ms);
+            eng.handle_packet(&p);
+        }
+        let beats: Vec<_> = eng
+            .devices()
+            .into_iter()
+            .filter(|d| d.model_id.as_deref() == Some("0x1720"))
+            .collect();
+        assert_eq!(beats.len(), 1);
+        assert_eq!(beats[0].battery.single, Some(85));
+        assert_eq!(beats[0].connected_host_tail, Some([0xaa, 0xbb, 0xcc]));
+
+        let mut eng2 = ProximityEngine::with_builtins(AppConfig::default());
+        for p in load_fixture("redmi-buds-5-pro-2.jsonl") {
+            eng2.tick(p.timestamp_ms);
+            eng2.handle_packet(&p);
+        }
+        let redmi: Vec<_> = eng2
+            .devices()
+            .into_iter()
+            .filter(|d| d.name == "Redmi Buds 5 Pro")
+            .collect();
+        assert_eq!(redmi.len(), 1);
+        assert_eq!(redmi[0].classic_mac.as_deref(), Some("02:00:00:44:55:66"));
+        assert_eq!(redmi[0].connected_host_tail, Some([0xaa, 0xbb, 0xcc]));
+    }
+
+    #[test]
+    fn 静置持续广播_冷却结束后不再反复弹窗() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        let ev1 = eng.handle_packet(&beats_pkt(1000, "p1", -44, BEATS_UNCONN));
+        assert!(matches!(ev1[0], EngineEvent::PopupTriggered { .. }));
+
+        // 持续每 2 秒发强信号广播，跨越 6s 自动消失和 25s 冷却期一直到 40s，全程不应再触发第二次弹窗
+        let mut ts = 3000;
+        while ts <= 40_000 {
+            eng.tick(ts);
+            let ev = eng.handle_packet(&beats_pkt(ts, "p1", -44, BEATS_UNCONN));
+            assert!(
+                !ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })),
+                "ts={ts} 不应反复弹窗"
+            );
+            ts += 2000;
+        }
+    }
+
+    #[test]
+    fn 静置锁定后_离场超时再回来可重新弹窗() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        assert!(matches!(
+            eng.handle_packet(&beats_pkt(1000, "p1", -44, BEATS_UNCONN))[0],
+            EngineEvent::PopupTriggered { .. }
+        ));
+        // 持续每 2 秒广播到 35s，确保走过 6s 弹窗 + 25s 冷却进入 Latched
+        let mut ts = 3000;
+        while ts <= 35_000 {
+            eng.tick(ts);
+            let ev = eng.handle_packet(&beats_pkt(ts, "p1", -44, BEATS_UNCONN));
+            assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+            ts += 2000;
+        }
+
+        // 停播超过 7s（35s -> 43s）离场解锁 -> 再回来应重新弹窗
+        eng.tick(43_000);
+        let ev_back = eng.handle_packet(&beats_pkt(44_000, "p1", -44, BEATS_UNCONN));
+        assert!(matches!(ev_back[0], EngineEvent::PopupTriggered { .. }));
+    }
+
+    #[test]
+    fn 单帧电量瞬时离线毛刺不闪烁_连续离线才清空() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        let mut pkt = redmi_pkt(1000, "bbb8", -60);
+        // 0x038F 主源：左 100(64)、右 100(64)、盒 95(5f)
+        pkt.manufacturer_data.insert(
+            0x038F,
+            "1601164d4e64645fccbbaa00000264817cfa000002665544".into(),
+        );
+        eng.handle_packet(&pkt);
+        assert_eq!(eng.devices()[0].battery.right, Some(100));
+
+        // 连续 2 包右耳变成 0xff (None)，仍保留 100 防闪烁
+        for dt in [500, 1000] {
+            let mut glitch = redmi_pkt(1000 + dt, "bbb8", -60);
+            glitch.manufacturer_data.insert(
+                0x038F,
+                "1601164d4e64ff5fccbbaa00000264817cfa000002665544".into(),
+            );
+            eng.handle_packet(&glitch);
+            assert_eq!(eng.devices()[0].battery.right, Some(100));
+        }
+
+        // 第 3 包仍为 0xff (None)，确认真的离线才清空
+        let mut off3 = redmi_pkt(2500, "bbb8", -60);
+        off3.manufacturer_data.insert(
+            0x038F,
+            "1601164d4e64ff5fccbbaa00000264817cfa000002665544".into(),
+        );
+        eng.handle_packet(&off3);
+        assert_eq!(eng.devices()[0].battery.right, None);
+
+        // 随后右耳恢复 99(63)
+        let mut back = redmi_pkt(3000, "bbb8", -60);
+        back.manufacturer_data.insert(
+            0x038F,
+            "1601164d4e64635fccbbaa00000264817cfa000002665544".into(),
+        );
+        eng.handle_packet(&back);
+        assert_eq!(eng.devices()[0].battery.right, Some(99));
+    }
+}

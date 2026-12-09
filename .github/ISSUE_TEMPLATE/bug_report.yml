@@ -1,0 +1,32 @@
+name: 问题反馈 (Bug Report)
+description: 反馈弹窗异常、电量识别错误、音频切换或降噪控制失败等问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS 版本与芯片
+      placeholder: 例如：macOS 15.2 (Apple M2)
+    validations:
+      required: true
+  - type: input
+    id: device_model
+    attributes:
+      label: 耳机品牌与型号
+      placeholder: 例如：AirPods Pro 2 / Redmi Buds 5 Pro
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤与现象
+      description: 尽量写清楚操作顺序、是否双连手机、预期与实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（请注意先替换个人设备名或真实 MAC）
+      description: 可从菜单栏「日志」或 ~/Library/Logs/LidPop/lidpop.log 截取关键片段
+      render: text

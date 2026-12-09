@@ -1,0 +1,829 @@
+//! FFI 入口运行时：驱动扫描任务、状态机、设备绑定与经典蓝牙控制会话。
+
+use crate::hal_bridge::{FfiEventListener, FfiHalAdapter, FfiPlatformHal};
+use crate::types::{
+    FfiAncMode, FfiAppConfig, FfiDeviceBinding, FfiDismissReason, FfiError, FfiHeadphoneState,
+    FfiPairedDevice, FfiStatePatch,
+};
+use lidpop_core::ble::BleScanner;
+use lidpop_core::config::{default_data_dir, AppConfig};
+use lidpop_core::driver::{ControlSession, DeviceCommand, DriverOutput, DriverRegistry, StatePatch};
+use lidpop_core::engine::ProximityEngine;
+use lidpop_core::hal::{ChannelCallback, ClassicChannel, HalError, PairedDeviceInfo, PlatformHal};
+use lidpop_core::model::{DismissReason, HeadphoneState, TransportKind};
+use lidpop_core::store::{normalize_mac, BindingResolution, BindingStore, DeviceBinding};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::task::JoinHandle;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 单台设备的经典蓝牙控制会话状态
+struct ActiveControlSession {
+    session: Box<dyn ControlSession>,
+    channel: Option<Box<dyn ClassicChannel>>,
+    ready: bool,
+    pending_cmds: VecDeque<DeviceCommand>,
+}
+
+struct SessionCallback {
+    mac_key: String,
+    sessions: Arc<Mutex<HashMap<String, Arc<Mutex<ActiveControlSession>>>>>,
+    engine: Arc<Mutex<ProximityEngine>>,
+    listener: Arc<dyn FfiEventListener>,
+}
+
+impl SessionCallback {
+    fn dispatch_outputs(
+        &self,
+        outputs: Vec<DriverOutput>,
+        channel: Option<&dyn ClassicChannel>,
+        ready_flag: &mut bool,
+        pending: &mut VecDeque<DeviceCommand>,
+        session: &mut dyn ControlSession,
+    ) {
+        for out in outputs {
+            match out {
+                DriverOutput::Send(bytes) => {
+                    if let Some(ch) = channel {
+                        let _ = ch.send(bytes);
+                    }
+                }
+                DriverOutput::Ready => {
+                    *ready_flag = true;
+                    // 握手/鉴权就绪后立刻把排队的指令发出去
+                    while let Some(cmd) = pending.pop_front() {
+                        for next_out in session.command(cmd) {
+                            if let DriverOutput::Send(bytes) = next_out {
+                                if let Some(ch) = channel {
+                                    let _ = ch.send(bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+                DriverOutput::StateChanged(patch) => {
+                    if let Some(ev) = self.engine.lock().unwrap().apply_state_patch(&self.mac_key, patch) {
+                        self.listener.on_event(ev.into());
+                    }
+                }
+                DriverOutput::Error(_) => {}
+            }
+        }
+    }
+}
+
+impl ChannelCallback for SessionCallback {
+    fn on_data(&self, data: Vec<u8>) {
+        let entry = {
+            let guard = self.sessions.lock().unwrap();
+            guard.get(&self.mac_key).cloned()
+        };
+        let Some(entry) = entry else { return };
+        let mut st = entry.lock().unwrap();
+        let ActiveControlSession {
+            session,
+            channel,
+            ready,
+            pending_cmds,
+            ..
+        } = &mut *st;
+        let outs = session.on_bytes(&data);
+        let ch_ref = channel.as_deref();
+        self.dispatch_outputs(outs, ch_ref, ready, pending_cmds, session.as_mut());
+    }
+
+    fn on_closed(&self) {
+        self.sessions.lock().unwrap().remove(&self.mac_key);
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct LidPopRuntime {
+    rt: tokio::runtime::Runtime,
+    config_path: PathBuf,
+    bindings_path: PathBuf,
+    engine: Arc<Mutex<ProximityEngine>>,
+    store: Arc<Mutex<BindingStore>>,
+    hal: Arc<dyn PlatformHal>,
+    listener: Arc<dyn FfiEventListener>,
+    scan_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Mutex<ActiveControlSession>>>>>,
+}
+
+#[uniffi::export]
+impl LidPopRuntime {
+    #[uniffi::constructor]
+    pub fn new(
+        config_dir: Option<String>,
+        hal: Arc<dyn FfiPlatformHal>,
+        listener: Arc<dyn FfiEventListener>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let dir = config_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_data_dir);
+        let config_path = dir.join("config.json");
+        let bindings_path = dir.join("bindings.json");
+
+        let config = AppConfig::load_or_default(&config_path)
+            .map_err(|e| FfiError::Config { msg: e.to_string() })?;
+        let store = BindingStore::load_or_default(&bindings_path)
+            .map_err(|e| FfiError::Config { msg: e.to_string() })?;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| FfiError::Runtime { msg: e.to_string() })?;
+
+        Ok(Arc::new(Self {
+            rt,
+            config_path,
+            bindings_path,
+            engine: Arc::new(Mutex::new(ProximityEngine::with_builtins(config))),
+            store: Arc::new(Mutex::new(store)),
+            hal: Arc::new(FfiHalAdapter::new(hal)),
+            listener,
+            scan_task: Arc::new(Mutex::new(None)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }))
+    }
+
+    pub fn start(&self) -> Result<(), FfiError> {
+        let mut slot = self.scan_task.lock().unwrap();
+        if slot.is_some() {
+            return Ok(());
+        }
+
+        let (mut rx, handle) = self
+            .rt
+            .block_on(BleScanner::start_scan())
+            .map_err(|e| FfiError::Runtime { msg: e.to_string() })?;
+
+        let engine = Arc::clone(&self.engine);
+        let listener = Arc::clone(&self.listener);
+        let task = self.rt.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let ts = now_ms();
+                        let events = engine.lock().unwrap().tick(ts);
+                        for ev in events {
+                            listener.on_event(ev.into());
+                        }
+                    }
+                    maybe = rx.recv() => {
+                        let Some(pkt) = maybe else { break };
+                        let ts = pkt.timestamp_ms;
+                        let mut events = {
+                            let mut eng = engine.lock().unwrap();
+                            let mut all = eng.tick(ts);
+                            all.extend(eng.handle_packet(&pkt));
+                            all
+                        };
+                        for ev in events.drain(..) {
+                            listener.on_event(ev.into());
+                        }
+                    }
+                }
+            }
+            handle.stop().await;
+        });
+
+        *slot = Some(task);
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        if let Some(task) = self.scan_task.lock().unwrap().take() {
+            task.abort();
+        }
+        let entries: Vec<_> = self.sessions.lock().unwrap().drain().map(|(_, v)| v).collect();
+        for entry in entries {
+            if let Some(ch) = entry.lock().unwrap().channel.take() {
+                let _ = ch.close();
+            }
+        }
+    }
+
+    pub fn connect(&self, device_id_or_address: String) -> Result<String, FfiError> {
+        let paired = self.hal.list_paired_devices()?;
+        let (target, popup_id) = self.resolve_target(&device_id_or_address, &paired)?;
+        self.hal.connect_classic(target.address.clone())?;
+        // 经典蓝牙刚连上时 macOS 注册 CoreAudio A2DP 设备有 1~2 秒延迟，最多等 3 秒（每 300ms 试一次）
+        let mut last_err = None;
+        for attempt in 0..=10 {
+            match self.hal.set_default_audio_output(target.address.clone()) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(HalError::DeviceNotFound(m)) if attempt < 10 => {
+                    last_err = Some(HalError::DeviceNotFound(m));
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e.into());
+        }
+
+        if let Some(dev_id) = popup_id {
+            self.dismiss_popup(dev_id, FfiDismissReason::Connected);
+        }
+        Ok(target.name)
+    }
+
+    pub fn set_audio_output(&self, device_hint: String) -> Result<(), FfiError> {
+        self.hal.set_default_audio_output(device_hint).map_err(Into::into)
+    }
+
+    pub fn set_noise_mode(&self, device_id_or_address: String, mode: FfiAncMode) -> Result<(), FfiError> {
+        let paired = self.hal.list_paired_devices()?;
+        let (target, matched_dev) = self.resolve_target_with_state(&device_id_or_address, &paired)?;
+        let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
+        let core_mode = mode.into();
+
+        // 平台原生适配优先（例如 macOS 上由系统控制中心/bluetoothd 独占 L2CAP 0x1001 时）
+        if self.hal.supports_native_control(&transport) {
+            if let Some(patch) = self.hal.set_native_noise_mode(target.address.clone(), core_mode)? {
+                self.apply_patch_for_target(
+                    &target.address,
+                    matched_dev.as_ref().map(|d| d.id.as_str()),
+                    patch,
+                );
+            }
+            return Ok(());
+        }
+
+        let cmd = DeviceCommand::SetNoiseMode {
+            mode: core_mode,
+            level: None,
+        };
+        self.send_channel_command(&target, &brand, transport, cmd)
+    }
+
+    pub fn set_toggle(
+        &self,
+        device_id_or_address: String,
+        key: String,
+        enabled: bool,
+    ) -> Result<(), FfiError> {
+        let paired = self.hal.list_paired_devices()?;
+        let (target, matched_dev) = self.resolve_target_with_state(&device_id_or_address, &paired)?;
+        let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
+
+        if self.hal.supports_native_control(&transport) {
+            if let Some(patch) = self.hal.set_native_toggle(target.address.clone(), key, enabled)? {
+                self.apply_patch_for_target(
+                    &target.address,
+                    matched_dev.as_ref().map(|d| d.id.as_str()),
+                    patch,
+                );
+            }
+            return Ok(());
+        }
+
+        self.send_channel_command(&target, &brand, transport, DeviceCommand::SetToggle { key, enabled })
+    }
+
+    pub fn refresh_native_state(&self, device_id_or_address: String) -> Option<FfiStatePatch> {
+        let paired = self.hal.list_paired_devices().ok()?;
+        let (target, matched_dev) = self.resolve_target_with_state(&device_id_or_address, &paired).ok()?;
+        let patch = self.hal.query_native_state(target.address.clone())?;
+        let ffi_patch: FfiStatePatch = patch.clone().into();
+        self.apply_patch_for_target(
+            &target.address,
+            matched_dev.as_ref().map(|d| d.id.as_str()),
+            patch,
+        );
+        Some(ffi_patch)
+    }
+
+    pub fn dismiss_popup(&self, device_id: String, reason: FfiDismissReason) {
+        let ts = now_ms();
+        let events = self
+            .engine
+            .lock()
+            .unwrap()
+            .dismiss_popup(&device_id, DismissReason::from(reason), ts);
+        for ev in events {
+            self.listener.on_event(ev.into());
+        }
+    }
+
+    pub fn update_config(&self, config: FfiAppConfig) -> Result<(), FfiError> {
+        let core_cfg: AppConfig = config.try_into()?;
+        core_cfg
+            .save(&self.config_path)
+            .map_err(|e| FfiError::Config { msg: e.to_string() })?;
+        self.engine.lock().unwrap().update_config(core_cfg);
+        Ok(())
+    }
+
+    pub fn get_config(&self) -> FfiAppConfig {
+        self.engine.lock().unwrap().config().clone().into()
+    }
+
+    pub fn list_devices(&self) -> Vec<FfiHeadphoneState> {
+        self.engine
+            .lock()
+            .unwrap()
+            .devices()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    pub fn list_paired_devices(&self) -> Result<Vec<FfiPairedDevice>, FfiError> {
+        self.hal
+            .list_paired_devices()
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(Into::into)
+    }
+
+    pub fn list_bindings(&self) -> Vec<FfiDeviceBinding> {
+        self.store
+            .lock()
+            .unwrap()
+            .list()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    pub fn bind_device(
+        &self,
+        device_id: String,
+        paired_address: String,
+        paired_name: String,
+    ) -> Result<(), FfiError> {
+        let mut store = self.store.lock().unwrap();
+        store.bind(DeviceBinding {
+            device_id,
+            paired_address,
+            paired_name,
+            custom_name: None,
+            last_bound_ms: now_ms(),
+        });
+        store
+            .save(&self.bindings_path)
+            .map_err(|e| FfiError::Config { msg: e.to_string() })
+    }
+
+    pub fn unbind_device(&self, device_id: String) -> Result<(), FfiError> {
+        let mut store = self.store.lock().unwrap();
+        store.unbind(&device_id);
+        store
+            .save(&self.bindings_path)
+            .map_err(|e| FfiError::Config { msg: e.to_string() })
+    }
+}
+
+impl LidPopRuntime {
+    fn send_channel_command(
+        &self,
+        target: &PairedDeviceInfo,
+        brand: &str,
+        transport: TransportKind,
+        cmd: DeviceCommand,
+    ) -> Result<(), FfiError> {
+        let mac_key = normalize_mac(&target.address);
+
+        // 已建链就直接用现有会话
+        let existing = self.sessions.lock().unwrap().get(&mac_key).cloned();
+        if let Some(entry) = existing {
+            let mut st = entry.lock().unwrap();
+            if st.ready {
+                let outs = st.session.command(cmd);
+                return send_outputs(outs, st.channel.as_deref());
+            }
+            st.pending_cmds.push_back(cmd);
+            return Ok(());
+        }
+
+        // 未建链：创建会话并打开经典通道
+        let Some(session) = DriverRegistry::with_builtins().create_session(brand, None) else {
+            return Err(FfiError::Unsupported {
+                msg: format!("暂不支持 {brand} 的控制会话"),
+            });
+        };
+
+        let mut pending = VecDeque::new();
+        pending.push_back(cmd);
+        let entry = Arc::new(Mutex::new(ActiveControlSession {
+            session,
+            channel: None,
+            ready: false,
+            pending_cmds: pending,
+        }));
+        // 先占位进表，防止通道刚打开就收到回调找不到会话
+        self.sessions.lock().unwrap().insert(mac_key.clone(), Arc::clone(&entry));
+
+        let cb = Box::new(SessionCallback {
+            mac_key: mac_key.clone(),
+            sessions: Arc::clone(&self.sessions),
+            engine: Arc::clone(&self.engine),
+            listener: Arc::clone(&self.listener),
+        });
+        let ch = match self.hal.open_channel(target.address.clone(), transport, cb) {
+            Ok(ch) => ch,
+            Err(e) => {
+                self.sessions.lock().unwrap().remove(&mac_key);
+                return Err(e.into());
+            }
+        };
+
+        let mut st = entry.lock().unwrap();
+        let open_outs = st.session.on_open();
+        let res = send_outputs(open_outs, Some(ch.as_ref()));
+        st.channel = Some(ch);
+        res
+    }
+
+    fn apply_patch_for_target(&self, address: &str, matched_id: Option<&str>, patch: StatePatch) {
+        let norm_mac = normalize_mac(address);
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(id) = matched_id {
+            keys.push(id.to_string());
+        }
+        keys.push(norm_mac.clone());
+        {
+            let store = self.store.lock().unwrap();
+            for b in store.list() {
+                if normalize_mac(&b.paired_address) == norm_mac && !keys.contains(&b.device_id) {
+                    keys.push(b.device_id);
+                }
+            }
+        }
+        let mut eng = self.engine.lock().unwrap();
+        for key in keys {
+            if let Some(ev) = eng.apply_state_patch(&key, patch.clone()) {
+                self.listener.on_event(ev.into());
+                return;
+            }
+        }
+    }
+
+    fn resolve_target(
+        &self,
+        key: &str,
+        paired: &[PairedDeviceInfo],
+    ) -> Result<(PairedDeviceInfo, Option<String>), FfiError> {
+        let (target, dev) = self.resolve_target_with_state(key, paired)?;
+        Ok((target, dev.map(|d| d.id)))
+    }
+
+    fn resolve_target_with_state(
+        &self,
+        key: &str,
+        paired: &[PairedDeviceInfo],
+    ) -> Result<(PairedDeviceInfo, Option<HeadphoneState>), FfiError> {
+        // 1. 先按引擎识别出的设备 ID 匹配
+        let devices = self.engine.lock().unwrap().devices();
+        if let Some(dev) = devices.into_iter().find(|d| d.id == key) {
+            let res = self.store.lock().unwrap().resolve(&dev, paired);
+            return match res {
+                BindingResolution::Matched(p) => Ok((p, Some(dev))),
+                BindingResolution::Ambiguous(_) => Err(FfiError::DeviceNotFound {
+                    msg: format!("匹配到多台同名设备，请先在设置中手动绑定: {}", dev.name),
+                }),
+                BindingResolution::Unmatched => Err(FfiError::DeviceNotFound {
+                    msg: format!("系统已配对列表里没找到: {}", dev.name),
+                }),
+            };
+        }
+
+        // 2. 直接按归一化 MAC 或名称子串在已配对列表里找
+        let norm = normalize_mac(key);
+        if let Some(p) = paired.iter().find(|p| normalize_mac(&p.address) == norm) {
+            return Ok((p.clone(), None));
+        }
+        let low = key.to_ascii_lowercase();
+        if let Some(p) = paired.iter().find(|p| p.name.to_ascii_lowercase().contains(&low)) {
+            return Ok((p.clone(), None));
+        }
+
+        Err(FfiError::DeviceNotFound {
+            msg: format!("未找到设备: {key}"),
+        })
+    }
+}
+
+fn infer_brand_and_transport(
+    paired: &PairedDeviceInfo,
+    state: Option<&HeadphoneState>,
+) -> (String, TransportKind) {
+    if let Some(st) = state {
+        return (st.brand.clone(), st.capabilities.control_transport.clone());
+    }
+    if paired.vendor_id == Some(0x004C) {
+        return ("apple".into(), TransportKind::L2cap { psm: 0x1001 });
+    }
+    let name = paired.name.to_ascii_lowercase();
+    if name.contains("redmi") || name.contains("xiaomi") || name.contains("buds") {
+        (
+            "xiaomi".into(),
+            TransportKind::Rfcomm {
+                service_uuid: "0000fd2d-0000-1000-8000-00805f9b34fb".into(),
+                fallback_channel: Some(24),
+            },
+        )
+    } else {
+        ("apple".into(), TransportKind::L2cap { psm: 0x1001 })
+    }
+}
+
+fn send_outputs(outputs: Vec<DriverOutput>, ch: Option<&dyn ClassicChannel>) -> Result<(), FfiError> {
+    for out in outputs {
+        match out {
+            DriverOutput::Send(bytes) => {
+                if let Some(c) = ch {
+                    c.send(bytes)?;
+                }
+            }
+            DriverOutput::Error(e) => {
+                return Err(FfiError::Platform { msg: e.to_string() });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hal_bridge::FfiChannelCallback;
+    use crate::types::{FfiBatteryInfo, FfiEngineEvent, FfiTransportKind};
+
+    struct MockListener {
+        events: Mutex<Vec<FfiEngineEvent>>,
+    }
+    impl MockListener {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { events: Mutex::new(Vec::new()) })
+        }
+    }
+    impl FfiEventListener for MockListener {
+        fn on_event(&self, event: FfiEngineEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    struct MockFfiHal {
+        paired: Mutex<Vec<FfiPairedDevice>>,
+        sent: Mutex<Vec<Vec<u8>>>,
+        audio_out: Mutex<Option<String>>,
+        audio_miss_times: Mutex<u32>,
+        fail_open: Mutex<bool>,
+        native_l2cap: Mutex<bool>,
+        native_modes: Mutex<Vec<FfiAncMode>>,
+        native_state: Mutex<Option<FfiStatePatch>>,
+        cb: Mutex<Option<Arc<FfiChannelCallback>>>,
+    }
+    impl MockFfiHal {
+        fn new(paired: Vec<FfiPairedDevice>) -> Arc<Self> {
+            Arc::new(Self {
+                paired: Mutex::new(paired),
+                sent: Mutex::new(Vec::new()),
+                audio_out: Mutex::new(None),
+                audio_miss_times: Mutex::new(0),
+                fail_open: Mutex::new(false),
+                native_l2cap: Mutex::new(false),
+                native_modes: Mutex::new(Vec::new()),
+                native_state: Mutex::new(None),
+                cb: Mutex::new(None),
+            })
+        }
+    }
+    impl FfiPlatformHal for MockFfiHal {
+        fn list_paired_devices(&self) -> Result<Vec<FfiPairedDevice>, FfiError> {
+            Ok(self.paired.lock().unwrap().clone())
+        }
+        fn connect_classic(&self, _address: String) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn open_channel(
+            &self,
+            _address: String,
+            _transport: FfiTransportKind,
+            callback: Arc<FfiChannelCallback>,
+        ) -> Result<u64, FfiError> {
+            if *self.fail_open.lock().unwrap() {
+                return Err(FfiError::ChannelOpenFailed { msg: "模拟超时".into() });
+            }
+            *self.cb.lock().unwrap() = Some(callback);
+            Ok(1)
+        }
+        fn send_channel(&self, _channel_id: u64, data: Vec<u8>) -> Result<(), FfiError> {
+            self.sent.lock().unwrap().push(data);
+            Ok(())
+        }
+        fn close_channel(&self, _channel_id: u64) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn set_default_audio_output(&self, device_hint: String) -> Result<(), FfiError> {
+            let mut miss = self.audio_miss_times.lock().unwrap();
+            if *miss > 0 {
+                *miss -= 1;
+                return Err(FfiError::DeviceNotFound { msg: "等待系统音频注册".into() });
+            }
+            *self.audio_out.lock().unwrap() = Some(device_hint);
+            Ok(())
+        }
+        fn query_system_battery(&self, _address: String) -> Option<FfiBatteryInfo> {
+            None
+        }
+        fn supports_native_control(&self, transport: FfiTransportKind) -> bool {
+            *self.native_l2cap.lock().unwrap() && matches!(transport, FfiTransportKind::L2cap { .. })
+        }
+        fn set_native_noise_mode(
+            &self,
+            _address: String,
+            mode: FfiAncMode,
+        ) -> Result<Option<FfiStatePatch>, FfiError> {
+            self.native_modes.lock().unwrap().push(mode.clone());
+            Ok(Some(FfiStatePatch {
+                noise_control: Some(crate::types::FfiNoiseControlState {
+                    mode,
+                    level: None,
+                    active_toggles: vec![],
+                }),
+                ..Default::default()
+            }))
+        }
+        fn set_native_toggle(
+            &self,
+            _address: String,
+            _key: String,
+            _enabled: bool,
+        ) -> Result<Option<FfiStatePatch>, FfiError> {
+            Err(FfiError::Unsupported { msg: "原生暂不支持".into() })
+        }
+        fn query_native_state(&self, _address: String) -> Option<FfiStatePatch> {
+            self.native_state.lock().unwrap().clone()
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("lidpop-ffi-test-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn 默认配置不改_且能持久化更新() {
+        let dir = temp_dir("cfg");
+        let _ = std::fs::remove_dir_all(&dir);
+        let hal = MockFfiHal::new(vec![]);
+        let listener = MockListener::new();
+        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal, listener).unwrap();
+        let mut cfg = rt.get_config();
+        assert_eq!(cfg.proximity.fast_trigger_rssi_dbm, -46);
+        assert_eq!(cfg.proximity.normal_trigger_rssi_dbm, -56);
+        assert_eq!(cfg.proximity.confirm_window_packets, 3);
+        assert_eq!(cfg.proximity.confirm_window_max_ms, 2500);
+        assert_eq!(cfg.proximity.popup_auto_dismiss_secs, 6);
+        assert_eq!(cfg.proximity.cooldown_secs, 25);
+        assert_eq!(cfg.proximity.absence_reset_secs, 7);
+
+        cfg.local_host_mac = Some("02:00:00:aa:bb:cc".into());
+        rt.update_config(cfg).unwrap();
+        assert_eq!(rt.get_config().local_host_mac.as_deref(), Some("aa:bb:cc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 连接与切音频输出() {
+        let dir = temp_dir("conn");
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Redmi Buds 5 Pro".into(),
+            address: "02:00:00:44:55:66".into(),
+            connected: false,
+            vendor_id: None,
+            product_id: None,
+        }]);
+        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        let name = rt.connect("02-00-00-44-55-66".into()).unwrap();
+        assert_eq!(name, "Redmi Buds 5 Pro");
+        assert_eq!(hal.audio_out.lock().unwrap().as_deref(), Some("02:00:00:44:55:66"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 降噪会话握手就绪后自动发出排队指令() {
+        let dir = temp_dir("anc");
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Beats Studio Pro".into(),
+            address: "02:00:00:11:22:33".into(),
+            connected: true,
+            vendor_id: None,
+            product_id: None,
+        }]);
+        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        // 首次调用会先打开通道并发送 AAP 握手，同时把切通透指令排队
+        rt.set_noise_mode("02:00:00:11:22:33".into(), FfiAncMode::Transparency)
+            .unwrap();
+        assert_eq!(hal.sent.lock().unwrap().len(), 1);
+        // 注入握手回包 -> Ready 后自动补发特性开启、通知订阅以及排队中的通透指令
+        let cb = hal.cb.lock().unwrap().clone().unwrap();
+        cb.on_data(vec![0x01, 0x00, 0x04, 0x00]);
+        let sent = hal.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[1], lidpop_core::driver::aap::AAP_SET_FEATURE_FLAGS);
+        assert_eq!(sent[2], lidpop_core::driver::aap::AAP_REQUEST_NOTIFICATIONS);
+        assert_eq!(sent[3], vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x03, 0, 0, 0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 原生_pal_接管_l2cap_不打开底层通道() {
+        let dir = temp_dir("native-pal");
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Beats Studio Pro".into(),
+            address: "02:00:00:11:22:33".into(),
+            connected: true,
+            vendor_id: Some(0x004C),
+            product_id: Some(0x2017),
+        }]);
+        *hal.native_l2cap.lock().unwrap() = true;
+        *hal.native_state.lock().unwrap() = Some(FfiStatePatch {
+            noise_control: Some(crate::types::FfiNoiseControlState {
+                mode: FfiAncMode::NoiseCancellation,
+                level: None,
+                active_toggles: vec![],
+            }),
+            ..Default::default()
+        });
+
+        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        rt.set_noise_mode("02:00:00:11:22:33".into(), FfiAncMode::Transparency)
+            .unwrap();
+        // 原生接管时绝不调用 open_channel / send_channel
+        assert!(hal.sent.lock().unwrap().is_empty());
+        assert_eq!(hal.native_modes.lock().unwrap().as_slice(), &[FfiAncMode::Transparency]);
+        assert!(rt.refresh_native_state("02:00:00:11:22:33".into()).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 通道打开失败返回错误不缓存() {
+        let dir = temp_dir("fail");
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Beats Studio Pro".into(),
+            address: "02:00:00:11:22:33".into(),
+            connected: true,
+            vendor_id: None,
+            product_id: None,
+        }]);
+        *hal.fail_open.lock().unwrap() = true;
+        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal, MockListener::new()).unwrap();
+        let err = rt.set_noise_mode("02:00:00:11:22:33".into(), FfiAncMode::Off);
+        assert!(matches!(err, Err(FfiError::ChannelOpenFailed { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 绑定增删持久化() {
+        let dir = temp_dir("bind");
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            MockFfiHal::new(vec![]),
+            MockListener::new(),
+        )
+        .unwrap();
+        rt.bind_device("dev1".into(), "00:11:22:33:44:55".into(), "AirPods 2".into())
+            .unwrap();
+        assert_eq!(rt.list_bindings().len(), 1);
+        rt.unbind_device("dev1".into()).unwrap();
+        assert!(rt.list_bindings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 等待系统注册音频输出_前两次未找到第三次成功() {
+        let dir = temp_dir("wait-audio");
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "My Headphones".into(),
+            address: "02:00:00:11:22:33".into(),
+            connected: false,
+            vendor_id: None,
+            product_id: None,
+        }]);
+        *hal.audio_miss_times.lock().unwrap() = 2;
+        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        let name = rt.connect("02:00:00:11:22:33".into()).unwrap();
+        assert_eq!(name, "My Headphones");
+        assert_eq!(hal.audio_out.lock().unwrap().as_deref(), Some("02:00:00:11:22:33"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "lidpop-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "CLI tool for LidPop BLE advertisement scanning, replay, and protocol diagnostics"
+
+[dependencies]
+lidpop-core = { path = "../lidpop-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"

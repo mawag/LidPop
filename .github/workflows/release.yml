@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: 构建 macOS 发行包
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 构建 LidPop.app (release)
+        run: ./scripts/build-macos.sh
+      - name: 打包 Zip 与 SHA256
+        run: |
+          cd target
+          ditto -c -k --sequesterRsrc --keepParent LidPop.app LidPop-macos-arm64.zip
+          shasum -a 256 LidPop-macos-arm64.zip > LidPop-macos-arm64.zip.sha256
+      - name: 发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/LidPop-macos-arm64.zip
+            target/LidPop-macos-arm64.zip.sha256
+          body: |
+            ## 安装提示
+            当前产物使用 ad-hoc 签名，首次运行如遇 macOS 拦截提示，请在终端执行：
+            ```bash
+            xattr -cr /Applications/LidPop.app
+            ```
+          generate_release_notes: true

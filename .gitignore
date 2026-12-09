@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+.DS_Store
+platforms/macos/.build
+*.app
+*.jsonl
+!crates/lidpop-core/tests/fixtures/*.jsonl
+platforms/macos/Libs
+platforms/macos/Sources/LidPopFFI/lidpop_ffi.swift
+platforms/macos/Sources/LidPopFFIHeaders/lidpop_ffiFFI.h
+platforms/macos/Sources/LidPopFFIHeaders/module.modulemap
+.mimocode/
+.vscode/
+.idea/
+*.dmg
+*.zip
+*.log
