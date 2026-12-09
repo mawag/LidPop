@@ -8,11 +8,16 @@ public final class CoreAudioBridge: @unchecked Sendable {
     public init() {}
 
     public func defaultOutputDeviceName() -> String {
-        deviceName(forDefaultSelector: kAudioHardwarePropertyDefaultOutputDevice) ?? "未知输出"
+        defaultDeviceID(for: kAudioHardwarePropertyDefaultOutputDevice).flatMap { deviceName($0) } ?? "未知输出"
     }
 
     public func defaultInputDeviceName() -> String {
-        deviceName(forDefaultSelector: kAudioHardwarePropertyDefaultInputDevice) ?? "未知输入"
+        defaultDeviceID(for: kAudioHardwarePropertyDefaultInputDevice).flatMap { deviceName($0) } ?? "未知输入"
+    }
+
+    /// 获取当前系统默认输出设备的 CoreAudio DeviceUID，用于精确比对蓝牙设备 MAC
+    public func defaultOutputDeviceUID() -> String? {
+        defaultDeviceID(for: kAudioHardwarePropertyDefaultOutputDevice).flatMap { deviceUID($0) }
     }
 
     public func listOutputDeviceNames() -> [String] {
@@ -92,7 +97,7 @@ public final class CoreAudioBridge: @unchecked Sendable {
         return size > 0
     }
 
-    private func deviceName(forDefaultSelector selector: AudioObjectPropertySelector) -> String? {
+    private func defaultDeviceID(for selector: AudioObjectPropertySelector) -> AudioDeviceID? {
         var addr = AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -103,7 +108,7 @@ public final class CoreAudioBridge: @unchecked Sendable {
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id) == noErr else {
             return nil
         }
-        return deviceName(id)
+        return id
     }
 
     private func deviceName(_ id: AudioDeviceID) -> String? {

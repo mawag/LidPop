@@ -38,6 +38,153 @@ enum PopupScreenMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 独立的倒计时状态源：把 50ms 频率的进度刷新隔离在进度条和提示文案内，避免冲击 3D 主舞台动画事务
+@MainActor
+final class PopupCountdownModel: ObservableObject {
+    @Published var isHovered: Bool = false
+    @Published var remainingProgress: Double = 1.0
+    @Published var remainingSeconds: Int = 6
+
+    private var totalDuration: TimeInterval = 6.0
+    private var remainingTime: TimeInterval = 6.0
+    private var countdownTimer: Timer?
+    private var onTimeout: ((String) -> Void)?
+    private var activeDeviceId: String = ""
+
+    func start(deviceId: String, autoDismissSecs: Int, onTimeout: @escaping (String) -> Void) {
+        self.activeDeviceId = deviceId
+        self.totalDuration = TimeInterval(max(2, autoDismissSecs))
+        self.remainingTime = self.totalDuration
+        self.remainingProgress = 1.0
+        self.remainingSeconds = Int(ceil(self.totalDuration))
+        self.isHovered = false
+        self.onTimeout = onTimeout
+        startTimer()
+    }
+
+    func stop() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        isHovered = false
+        onTimeout = nil
+    }
+
+    private func startTimer() {
+        countdownTimer?.invalidate()
+        let tickInterval: TimeInterval = 0.05
+        countdownTimer = Timer.scheduledTimer(withTimeInterval: tickInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                // 鼠标悬停在弹窗区域内时冻结倒计时
+                if self.isHovered { return }
+                self.remainingTime = max(0, self.remainingTime - tickInterval)
+                self.remainingProgress = self.totalDuration > 0 ? (self.remainingTime / self.totalDuration) : 0
+                self.remainingSeconds = max(0, Int(ceil(self.remainingTime)))
+                if self.remainingTime <= 0.01 {
+                    let targetId = self.activeDeviceId
+                    let cb = self.onTimeout
+                    self.countdownTimer?.invalidate()
+                    self.countdownTimer = nil
+                    cb?(targetId)
+                }
+            }
+        }
+    }
+}
+
+/// 弹窗低频状态源：仅在设备属性变化或全新弹出时变更，保持主舞台与控件动画顺滑
+@MainActor
+final class ActivePopupModel: ObservableObject {
+    @Published var device: FfiHeadphoneState
+    @Published var isPresented: Bool = false
+    /// 每次全新弹出递增，用于触发 0–1100ms 3D 开盖动画（设备字段刷新不递增）
+    @Published var appearanceToken: Int = 0
+    @Published var isHoveredForParallax: Bool = false
+    /// 归一化悬停坐标 [-0.5, 0.5]，用于驱动 3D 视差倾斜与镜面高光
+    @Published var hoverNormalizedPoint: CGPoint = .zero
+    /// 仅用于无真实设备时的纯预览模拟输出切换体验
+    @Published var previewIsDefaultOutput: Bool = true
+
+    let countdown = PopupCountdownModel()
+
+    init(device: FfiHeadphoneState) {
+        self.device = device
+    }
+
+    func prepareForShow(device: FfiHeadphoneState) {
+        self.device = device
+        self.isHoveredForParallax = false
+        self.hoverNormalizedPoint = .zero
+    }
+
+    func beginPresentation(device: FfiHeadphoneState, autoDismissSecs: Int, onTimeout: @escaping (String) -> Void) {
+        self.device = device
+        self.isPresented = true
+        self.appearanceToken &+= 1
+        countdown.start(deviceId: device.id, autoDismissSecs: autoDismissSecs, onTimeout: onTimeout)
+    }
+
+    func updateDevice(_ newDevice: FfiHeadphoneState) {
+        self.device = newDevice
+    }
+
+    func stopAndHide() {
+        countdown.stop()
+        isPresented = false
+        isHoveredForParallax = false
+        hoverNormalizedPoint = .zero
+    }
+}
+
+/// 支持非激活面板鼠标悬停与坐标追踪的毛玻璃底板
+final class TrackingVisualEffectView: NSVisualEffectView {
+    var onHoverChanged: ((Bool) -> Void)?
+    var onMouseMoved: ((CGPoint) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let options: NSTrackingArea.Options = [
+            .mouseEnteredAndExited,
+            .mouseMoved,
+            .activeAlways,
+            .inVisibleRect
+        ]
+        let area = NSTrackingArea(rect: bounds, options: options, owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+        updateNormalizedPoint(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        updateNormalizedPoint(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
+        onMouseMoved?(.zero)
+    }
+
+    private func updateNormalizedPoint(with event: NSEvent) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let loc = convert(event.locationInWindow, from: nil)
+        let nx = max(-0.5, min(0.5, (loc.x / bounds.width) - 0.5))
+        // AppKit 坐标原点在左下，转换为上正下负的视图归一化坐标
+        let ny = max(-0.5, min(0.5, 0.5 - (loc.y / bounds.height)))
+        onMouseMoved?(CGPoint(x: nx, y: ny))
+    }
+}
+
 /// 无焦点悬浮面板：不抢占当前全屏 IDE/视频的键盘焦点，不切桌面，不退出全屏
 final class FloatingPopupPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -48,33 +195,46 @@ final class FloatingPopupPanel: NSPanel {
 final class PopupWindowController {
     private var panel: FloatingPopupPanel?
     private var hostingView: NSHostingView<PopupCardView>?
+    private var popupModel: ActivePopupModel?
+    private weak var boundState: AppState?
     private var currentDeviceId: String?
+    private var isDismissing: Bool = false
     /// 动画代际号，防止旧 dismiss 动画回调把刚弹出的新窗口 orderOut
     private var animationGeneration: UInt64 = 0
 
-    private let panelSize = NSSize(width: 332, height: 326)
+    private let panelWidth: CGFloat = 344
 
-    func show(device: FfiHeadphoneState, state: AppState) {
-        if currentDeviceId == device.id, let panel, panel.isVisible {
-            hostingView?.rootView = PopupCardView(device: device, state: state)
+    func show(device: FfiHeadphoneState, state: AppState, autoDismissSecs: Int = 6) {
+        boundState = state
+        isDismissing = false
+
+        if currentDeviceId == device.id, let panel, panel.isVisible, let model = popupModel {
+            model.beginPresentation(device: device, autoDismissSecs: autoDismissSecs) { [weak self] devId in
+                self?.handleLocalTimeout(deviceId: devId)
+            }
+            adjustPanelHeightIfNeeded(animated: true)
             return
         }
 
-        let targetFrame = computeFrame()
-        let startFrame = NSRect(
-            x: targetFrame.origin.x,
-            y: targetFrame.origin.y - 24,
-            width: targetFrame.width,
-            height: targetFrame.height
-        )
+        let model: ActivePopupModel
+        if let existingModel = popupModel {
+            model = existingModel
+        } else {
+            model = ActivePopupModel(device: device)
+            popupModel = model
+        }
+
+        // 先准备设备数据但保持 isPresented = false，等窗口上屏后再在下一帧触发 3D 开盖动画
+        model.prepareForShow(device: device)
 
         let p: FloatingPopupPanel
-        if let existing = panel {
-            p = existing
+        if let existingPanel = panel {
+            p = existingPanel
         } else {
+            let initialRect = NSRect(x: 0, y: 0, width: panelWidth, height: 430)
             p = FloatingPopupPanel(
-                contentRect: startFrame,
-                styleMask: [.borderless, .nonactivatingPanel],
+                contentRect: initialRect,
+                styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
@@ -85,19 +245,29 @@ final class PopupWindowController {
             p.hasShadow = true
             p.isMovableByWindowBackground = true
 
-            // 系统级毛玻璃背景（24pt 圆角 + 细腻高光描边）
-            let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: panelSize))
+            // 系统级毛玻璃底板 + 悬停追踪（28pt 圆角交由 SwiftUI 顶层统一裁剪，避免双层锯齿）
+            let blur = TrackingVisualEffectView(frame: initialRect)
             blur.material = .hudWindow
             blur.blendingMode = .behindWindow
             blur.state = .active
             blur.wantsLayer = true
-            blur.layer?.cornerRadius = 24
+            blur.layer?.cornerRadius = 28
             blur.layer?.masksToBounds = true
-            blur.layer?.borderWidth = 0.75
-            blur.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
             blur.autoresizingMask = [.width, .height]
+            blur.onHoverChanged = { [weak model] hovered in
+                Task { @MainActor in
+                    model?.countdown.isHovered = hovered
+                    model?.isHoveredForParallax = hovered
+                }
+            }
+            blur.onMouseMoved = { [weak model] point in
+                Task { @MainActor in
+                    model?.hoverNormalizedPoint = point
+                }
+            }
 
-            let host = NSHostingView(rootView: PopupCardView(device: device, state: state))
+            let rootView = PopupCardView(model: model, state: state)
+            let host = NSHostingView(rootView: rootView)
             host.frame = blur.bounds
             host.autoresizingMask = [.width, .height]
             blur.addSubview(host)
@@ -107,9 +277,21 @@ final class PopupWindowController {
             self.hostingView = host
         }
 
+        // 计算贴合当前内容的理想高度
+        let targetFrame = computeFrame(height: measuredContentHeight())
+        let reduceMotion = MotionPreference.current.shouldReduceMotion(
+            systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
+        let startFrame = NSRect(
+            x: targetFrame.origin.x,
+            y: targetFrame.origin.y - (reduceMotion ? 0 : 24),
+            width: targetFrame.width,
+            height: targetFrame.height
+        )
+
         animationGeneration += 1
+        let expectedGen = animationGeneration
         currentDeviceId = device.id
-        hostingView?.rootView = PopupCardView(device: device, state: state)
         p.setFrame(startFrame, display: true)
         p.alphaValue = 0
         // 关键：只 orderFrontRegardless，绝不 activate 应用，避免切走全屏
@@ -117,26 +299,59 @@ final class PopupWindowController {
         LidPopLogger.log("UI", "显示悬浮弹窗: \(device.name) frame=\(Int(targetFrame.origin.x)),\(Int(targetFrame.origin.y))")
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.32
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+            ctx.duration = reduceMotion ? 0.15 : 0.24
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             p.animator().setFrame(targetFrame, display: true)
             p.animator().alphaValue = 1
+        }
+
+        // 窗口已上屏并开始淡入（60ms 后）再触发 3D 开盖时间轴与倒计时，确保用户完整看到掀盖与耳机升起
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self, weak model] in
+            guard let self, let model, self.animationGeneration == expectedGen else { return }
+            model.beginPresentation(device: device, autoDismissSecs: autoDismissSecs) { [weak self] devId in
+                self?.handleLocalTimeout(deviceId: devId)
+            }
         }
     }
 
     func update(device: FfiHeadphoneState, state: AppState) {
-        guard currentDeviceId == device.id, let panel, panel.isVisible else { return }
-        hostingView?.rootView = PopupCardView(device: device, state: state)
+        guard currentDeviceId == device.id, let panel, panel.isVisible, let model = popupModel else { return }
+        model.updateDevice(device)
+        adjustPanelHeightIfNeeded(animated: true)
+    }
+
+    func updatePreviewNoiseMode(_ mode: FfiAncMode) {
+        guard let model = popupModel else { return }
+        var d = model.device
+        d.noiseControl = FfiNoiseControlState(mode: mode, level: nil, activeToggles: [])
+        model.updateDevice(d)
+    }
+
+    func togglePreviewOutput() {
+        popupModel?.previewIsDefaultOutput.toggle()
+    }
+
+    func shouldDeferTimeoutDismiss(for deviceId: String) -> Bool {
+        guard currentDeviceId == deviceId,
+              let panel, panel.isVisible,
+              let model = popupModel else {
+            return false
+        }
+        return model.countdown.isHovered || model.countdown.remainingProgress > 0.02
     }
 
     func dismiss(deviceId: String?) {
-        guard let panel, panel.isVisible else { return }
+        guard let panel, panel.isVisible, !isDismissing else { return }
         if let deviceId, let cur = currentDeviceId, deviceId != cur {
             return
         }
+        isDismissing = true
+        let reduceMotion = MotionPreference.current.shouldReduceMotion(
+            systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
         let endFrame = NSRect(
             x: panel.frame.origin.x,
-            y: panel.frame.origin.y - 16,
+            y: panel.frame.origin.y - (reduceMotion ? 0 : 14),
             width: panel.frame.width,
             height: panel.frame.height
         )
@@ -144,8 +359,9 @@ final class PopupWindowController {
         let expectedGen = animationGeneration
         currentDeviceId = nil
         LidPopLogger.log("UI", "收起悬浮弹窗: \(deviceId ?? "all")")
+
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.20
+            ctx.duration = reduceMotion ? 0.15 : 0.22
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
             panel.animator().setFrame(endFrame, display: true)
             panel.animator().alphaValue = 0
@@ -153,12 +369,40 @@ final class PopupWindowController {
             Task { @MainActor in
                 if self.animationGeneration == expectedGen {
                     panel.orderOut(nil)
+                    self.popupModel?.stopAndHide()
+                    self.isDismissing = false
                 }
             }
         })
     }
 
-    private func computeFrame() -> NSRect {
+    private func handleLocalTimeout(deviceId: String) {
+        boundState?.dismissActivePopup(deviceId: deviceId)
+    }
+
+    private func measuredContentHeight() -> CGFloat {
+        hostingView?.layoutSubtreeIfNeeded()
+        let raw = hostingView?.fittingSize.height ?? 430
+        return min(540, max(340, ceil(raw)))
+    }
+
+    private func adjustPanelHeightIfNeeded(animated: Bool) {
+        guard let panel, panel.isVisible else { return }
+        let nextHeight = measuredContentHeight()
+        guard abs(panel.frame.height - nextHeight) > 4 else { return }
+        let nextFrame = computeFrame(height: nextHeight)
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.24
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                panel.animator().setFrame(nextFrame, display: true)
+            }
+        } else {
+            panel.setFrame(nextFrame, display: true)
+        }
+    }
+
+    private func computeFrame(height: CGFloat) -> NSRect {
         let screen: NSScreen?
         switch PopupScreenMode.current {
         case .active:
@@ -172,8 +416,8 @@ final class PopupWindowController {
                 ?? NSScreen.screens.first
         }
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let x = visible.midX - panelSize.width / 2
+        let x = visible.midX - panelWidth / 2
         let y = visible.minY + 48
-        return NSRect(origin: NSPoint(x: x, y: y), size: panelSize)
+        return NSRect(origin: NSPoint(x: x, y: y), size: NSSize(width: panelWidth, height: height))
     }
 }

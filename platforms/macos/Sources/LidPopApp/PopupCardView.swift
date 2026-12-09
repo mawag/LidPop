@@ -3,10 +3,21 @@ import SwiftUI
 
 /// 能力驱动弹窗卡片：只读取 `device.capabilities` 与状态字段渲染，不允许按品牌写分支
 struct PopupCardView: View {
-    let device: FfiHeadphoneState
+    @ObservedObject var model: ActivePopupModel
     @ObservedObject var state: AppState
-    @State private var appeared = false
-    @Namespace private var ancNamespace
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @State private var flipTrigger: Int = 0
+    @State private var continuousSpin: Bool = false
+
+    private var reduceMotion: Bool {
+        state.motionPreference.shouldReduceMotion(systemReduceMotion: systemReduceMotion)
+    }
+
+    private var device: FfiHeadphoneState {
+        model.device
+    }
 
     private var pairedMatch: FfiPairedDevice? {
         state.matchedPaired(for: device)
@@ -14,6 +25,10 @@ struct PopupCardView: View {
 
     private var displayTitle: String {
         pairedMatch?.name ?? device.name
+    }
+
+    private var isPreviewDevice: Bool {
+        device.id.hasPrefix("preview:")
     }
 
     private var isConnecting: Bool {
@@ -30,205 +45,379 @@ struct PopupCardView: View {
         return b.chargingLeft || b.chargingRight || b.chargingCase || b.chargingSingle
     }
 
+    private var effectiveNoiseMode: FfiAncMode? {
+        let native = pairedMatch.flatMap { state.nativeStates[AppState.normMac($0.address)] }
+        return state.effectiveNoiseMode(
+            deviceId: device.id,
+            mac: pairedMatch?.address ?? device.classicMac,
+            adv: device,
+            native: native
+        )
+    }
+
+    private var isCurrentDefaultOutput: Bool {
+        if isPreviewDevice {
+            return model.previewIsDefaultOutput
+        }
+        return state.isDefaultOutput(
+            mac: pairedMatch?.address ?? device.classicMac,
+            names: [displayTitle, device.name]
+        )
+    }
+
     var body: some View {
-        VStack(spacing: 11) {
-            // 顶部：设备名 + 绑定入口 + 关闭按钮
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(displayTitle)
-                        .font(.headline)
-                        .lineLimit(1)
+        ZStack(alignment: .top) {
+            VStack(spacing: 12) {
+                // 顶部：设备名 + 状态胶囊 + 3D视角切换/更多/关闭
+                headerSection
+
+                // 中部 3D 视觉主舞台（开盖/升起/360°翻转/声学波纹）
+                HeadphoneStageView(
+                    formFactor: device.capabilities.formFactor,
+                    noiseMode: effectiveNoiseMode,
+                    isCharging: isAnyCharging,
+                    isActive: model.isPresented,
+                    appearanceToken: model.appearanceToken,
+                    flipTrigger: flipTrigger,
+                    continuousSpin: continuousSpin,
+                    reduceMotion: reduceMotion
+                )
+
+                // 电量微仪表区（TWS 三枚环形 vs 头戴式宽体卡）
+                batterySection
+
+                // 降噪分段控制区（能力驱动，无降噪能力自动隐藏）
+                noiseControlSection
+
+                // 内联错误提示条（例如双连手机占用 RFCOMM 通道时直接提示原因）
+                if let err = state.activePopupError {
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(device.connection == .connected ? Color.green : Color.secondary.opacity(0.55))
-                            .frame(width: 6, height: 6)
-                        Text(device.connection == .connected ? "已连本机" : "在附近")
+                        Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption2)
-                            .foregroundColor(device.connection == .connected ? .green : .secondary)
-                        if pairedMatch != nil && pairedMatch?.name != device.name {
-                            Text("· \(device.name)")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                        if let rssi = device.rssi {
-                            Text("· \(rssi) dBm")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundColor(.secondary)
-                        }
-                        if let wearText = wearLabel(device.wear) {
-                            Text("· \(wearText)")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
+                            .foregroundStyle(LidPopPalette.batteryAmber)
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(LidPopPalette.batteryAmber.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
+                // 底部状态化主操作按钮
+                primaryActionButton
+
+                // 底部倒计时进度提示文案（隔离在独立子视图内，避免 50ms 重建主卡片）
+                PopupCountdownFooter(countdown: model.countdown)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
+
+            // 悬停跟随光标镜面高光层
+            if !reduceMotion && model.isHoveredForParallax {
+                let cx = 0.5 + model.hoverNormalizedPoint.x * 0.7
+                let cy = 0.5 + model.hoverNormalizedPoint.y * 0.7
+                RadialGradient(
+                    colors: [
+                        Color.white.opacity(colorScheme == .dark ? 0.12 : 0.28),
+                        Color.clear
+                    ],
+                    center: UnitPoint(x: cx, y: cy),
+                    startRadius: 4,
+                    endRadius: 210
+                )
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .frame(width: 344)
+        .modifier(FocusRingHiddenModifier())
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(
+                    Color.white.opacity(colorScheme == .dark ? 0.16 : 0.34),
+                    lineWidth: 0.5
+                )
+        )
+        .rotation3DEffect(
+            .degrees(reduceMotion ? 0 : Double(model.hoverNormalizedPoint.x) * 7.0),
+            axis: (x: 0, y: 1, z: 0),
+            perspective: 0.5
+        )
+        .rotation3DEffect(
+            .degrees(reduceMotion ? 0 : Double(-model.hoverNormalizedPoint.y) * 7.0),
+            axis: (x: 1, y: 0, z: 0),
+            perspective: 0.5
+        )
+        .animation(.easeOut(duration: 0.25), value: model.hoverNormalizedPoint)
+    }
+
+    // MARK: - 顶部信息区
+
+    private var headerSection: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(displayTitle)
+                    .font(.system(size: 16.5, weight: .semibold))
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    // 连接状态胶囊
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(device.connection == .connected ? LidPopPalette.batteryGreen : Color.secondary.opacity(0.6))
+                            .frame(width: 5.5, height: 5.5)
+                        Text(device.connection == .connected ? "已连本机" : "在附近")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(device.connection == .connected ? LidPopPalette.batteryGreen : Color.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        (device.connection == .connected ? LidPopPalette.batteryGreen : Color.secondary)
+                            .opacity(0.14),
+                        in: Capsule()
+                    )
+
+                    if let rssi = device.rssi {
+                        HStack(spacing: 4) {
+                            SignalStrengthBars(rssi: rssi)
+                            Text("\(rssi) dBm")
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
+
+                    if let wearText = wearLabel(device.wear) {
+                        Text("· \(wearText)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                Spacer()
-                if pairedMatch == nil && !device.id.hasPrefix("preview:") {
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 5) {
+                if pairedMatch == nil && !isPreviewDevice {
                     Button {
                         state.openSettingsForBinding(nearbyDeviceId: device.id)
                     } label: {
-                        Label("绑定", systemImage: "link")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.16))
-                            .foregroundColor(.accentColor)
-                            .clipShape(Capsule())
+                        Image(systemName: "link")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .background(Color.accentColor.opacity(0.14), in: Circle())
+                            .foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(.plain)
-                    .help("把这副耳机绑定到系统已配对列表，方便改名后准确识别")
+                    .help("绑定到系统已配对设备")
                 }
+
+                // 3D 翻转 / 悬浮旋转切换按钮
+                Button {
+                    flipTrigger &+= 1
+                    continuousSpin.toggle()
+                } label: {
+                    Image(systemName: continuousSpin ? "cube.fill" : "rotate.3d")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .background(
+                            (continuousSpin ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.07)),
+                            in: Circle()
+                        )
+                        .foregroundStyle(continuousSpin ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("点击触发 360° 翻转 / 切换 3D 悬浮旋转")
+
+                if !isPreviewDevice {
+                    Menu {
+                        Button("不再提示此设备", role: .destructive) {
+                            state.ignoreDevice(id: device.id, name: displayTitle)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .background(Color.primary.opacity(0.07), in: Circle())
+                            .foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: 24, height: 24)
+                    .help("更多设备操作")
+                }
+
                 Button {
                     state.dismissActivePopup(deviceId: device.id)
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(.secondary.opacity(0.85))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.07), in: Circle())
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-            }
-
-            // 中部视觉主区：柔和氛围背板 + 悬浮呼吸耳机动效
-            HeadphoneHeroView(
-                isOverEar: device.capabilities.formFactor == .overEarSingle,
-                noiseMode: device.noiseControl?.mode,
-                isCharging: isAnyCharging,
-                appeared: appeared
-            )
-            .padding(.vertical, 2)
-
-            // 电量区：头戴式单电量 vs TWS 左/右/盒三段
-            batterySection
-                .opacity(appeared ? 1 : 0)
-                .offset(y: appeared ? 0 : 6)
-                .animation(.easeOut(duration: 0.28).delay(0.06), value: appeared)
-
-            // 降噪区：完全按 DeviceCapabilities 决定是否显示及如何显示
-            noiseControlSection
-                .opacity(appeared ? 1 : 0)
-                .offset(y: appeared ? 0 : 8)
-                .animation(.easeOut(duration: 0.28).delay(0.10), value: appeared)
-
-            // 内联错误提示条（例如双连手机占用 RFCOMM 24 通道时直接告诉用户原因）
-            if let err = state.activePopupError {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundColor(.orange)
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.16))
-                .cornerRadius(8)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            // 底部主操作按钮
-            Button {
-                if device.connection == .connected {
-                    let hint = pairedMatch?.address ?? device.classicMac ?? device.name
-                    state.switchAudioOutput(hint: hint)
-                    state.dismissActivePopup(deviceId: device.id)
-                } else {
-                    let target = pairedMatch?.address ?? device.id
-                    state.connectAndSwitchOutput(target: target, label: displayTitle)
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if isConnecting {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                    Text(isConnecting
-                         ? "正在连接…"
-                         : (device.connection == .connected ? "切换为默认输出" : "连接并切输出"))
-                        .font(.callout.bold())
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-            .disabled(isConnecting)
-        }
-        .padding(16)
-        .frame(width: 332, height: 326)
-        .onAppear { appeared = true }
-        .onChange(of: device.id) { _ in
-            appeared = false
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
-                appeared = true
+                .help("关闭弹窗")
             }
         }
     }
+
+    // MARK: - 电量微仪表区
 
     @ViewBuilder
     private var batterySection: some View {
         if device.capabilities.formFactor == .overEarSingle {
-            HStack(spacing: 8) {
-                BatteryPill(label: "电量", value: device.battery.single, charging: device.battery.chargingSingle)
-            }
+            OverEarBatteryWideCard(
+                percent: device.battery.single,
+                charging: device.battery.chargingSingle,
+                appearanceToken: model.appearanceToken,
+                reduceMotion: reduceMotion
+            )
         } else {
-            HStack(spacing: 8) {
-                BatteryPill(label: "左耳", value: device.battery.left, charging: device.battery.chargingLeft)
-                BatteryPill(label: "右耳", value: device.battery.right, charging: device.battery.chargingRight)
-                BatteryPill(label: "充电盒", value: device.battery.caseBox, charging: device.battery.chargingCase)
+            let wear = device.wear
+            let leftDimmed = (wear?.leftInEar == false && wear?.rightInEar == true)
+            let rightDimmed = (wear?.rightInEar == false && wear?.leftInEar == true)
+
+            HStack(spacing: 10) {
+                BatteryRingTile(
+                    label: "左耳",
+                    percent: device.battery.left,
+                    charging: device.battery.chargingLeft,
+                    dimmed: leftDimmed,
+                    appearanceToken: model.appearanceToken,
+                    reduceMotion: reduceMotion
+                )
+                BatteryRingTile(
+                    label: "右耳",
+                    percent: device.battery.right,
+                    charging: device.battery.chargingRight,
+                    dimmed: rightDimmed,
+                    appearanceToken: model.appearanceToken,
+                    reduceMotion: reduceMotion
+                )
+                BatteryRingTile(
+                    label: "充电盒",
+                    percent: device.battery.caseBox,
+                    charging: device.battery.chargingCase,
+                    dimmed: false,
+                    appearanceToken: model.appearanceToken,
+                    reduceMotion: reduceMotion
+                )
             }
         }
     }
 
+    // MARK: - 降噪控制区
+
     @ViewBuilder
     private var noiseControlSection: some View {
-        if let nc = device.capabilities.noiseControl {
+        if let nc = device.capabilities.noiseControl, !nc.modes.isEmpty {
             switch device.capabilities.controlTransport {
             case .none:
                 EmptyView()
             case .l2cap, .rfcomm, .bleGatt:
-                HStack(spacing: 4) {
-                    ForEach(Array(nc.modes.enumerated()), id: \.offset) { _, cap in
-                        let active = device.noiseControl?.mode == cap.mode
-                        Button {
-                            let target = pairedMatch?.address ?? device.classicMac ?? device.id
-                            state.setNoiseMode(target: target, label: displayTitle, mode: cap.mode)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: modeSymbol(cap.mode))
-                                    .font(.caption2)
-                                Text(modeLabel(cap.mode))
-                                    .font(.caption.bold())
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background {
-                                if active {
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(Color.accentColor.opacity(0.22))
-                                        .matchedGeometryEffect(id: "anc-pill", in: ancNamespace)
-                                }
-                            }
-                            .foregroundColor(active ? .accentColor : .primary.opacity(0.85))
-                        }
-                        .buttonStyle(.plain)
+                let modes = nc.modes.map(\.mode)
+                VStack(spacing: 5) {
+                    AncSegmentedControl(
+                        modes: modes,
+                        activeMode: effectiveNoiseMode,
+                        isSwitching: isSwitchingNoise,
+                        compact: false
+                    ) { selected in
+                        let target = isPreviewDevice
+                            ? device.id
+                            : (pairedMatch?.address ?? device.classicMac ?? device.id)
+                        state.setNoiseMode(
+                            target: target,
+                            label: displayTitle,
+                            mode: selected,
+                            deviceId: device.id
+                        )
                     }
-                    if isSwitchingNoise {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .padding(.trailing, 4)
+
+                    if let mode = effectiveNoiseMode {
+                        Text(mode.subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .transition(.opacity)
+                            .animation(.easeInOut(duration: 0.2), value: mode)
                     }
                 }
-                .padding(3)
-                .background(Color.primary.opacity(0.06))
-                .cornerRadius(10)
-                .animation(.spring(response: 0.30, dampingFraction: 0.78), value: device.noiseControl?.mode)
             }
         }
+    }
+
+    // MARK: - 状态化主操作按钮
+
+    private var primaryActionButton: some View {
+        Button {
+            if isPreviewDevice {
+                withAnimation(LidPopMotion.springSnappy) {
+                    state.togglePreviewOutput()
+                }
+                return
+            }
+            if isCurrentDefaultOutput {
+                state.switchToBuiltInSpeaker()
+            } else if device.connection == .connected {
+                let hint = pairedMatch?.address ?? device.classicMac ?? device.name
+                state.switchAudioOutput(hint: hint)
+            } else {
+                let target = pairedMatch?.address ?? device.id
+                state.connectAndSwitchOutput(target: target, label: displayTitle)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if isConnecting {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在连接…")
+                } else if isCurrentDefaultOutput {
+                    Image(systemName: "checkmark.circle.fill")
+                        .modifier(SymbolReplaceModifier())
+                    Text("已是默认输出（点击切回扬声器）")
+                } else if device.connection == .connected {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .modifier(SymbolReplaceModifier())
+                    Text("切换为默认输出")
+                } else {
+                    Image(systemName: "headphones")
+                        .modifier(SymbolReplaceModifier())
+                    Text("连接并切输出")
+                }
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .foregroundStyle(isCurrentDefaultOutput && !isConnecting ? LidPopPalette.batteryGreen : Color.white)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(
+                        isCurrentDefaultOutput && !isConnecting
+                            ? LidPopPalette.batteryGreen.opacity(0.16)
+                            : Color.accentColor
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isCurrentDefaultOutput && !isConnecting
+                            ? LidPopPalette.batteryGreen.opacity(0.32)
+                            : Color.clear,
+                        lineWidth: 0.75
+                    )
+            )
+            .animation(LidPopMotion.springSnappy, value: isCurrentDefaultOutput)
+        }
+        .buttonStyle(.plain)
+        .disabled(isConnecting)
     }
 
     private func wearLabel(_ w: FfiWearState?) -> String? {
@@ -242,129 +431,176 @@ struct PopupCardView: View {
         default: return nil
         }
     }
-
-    private func modeLabel(_ m: FfiAncMode) -> String {
-        switch m {
-        case .off: return "关闭"
-        case .noiseCancellation: return "降噪"
-        case .transparency: return "通透"
-        case .adaptive: return "自适应"
-        case .custom(let name): return name
-        }
-    }
-
-    private func modeSymbol(_ m: FfiAncMode) -> String {
-        switch m {
-        case .off: return "speaker.wave.1"
-        case .noiseCancellation: return "ear.badge.checkmark"
-        case .transparency: return "wave.3.right"
-        case .adaptive: return "sparkles"
-        case .custom: return "slider.horizontal.3"
-        }
-    }
 }
 
-/// 居中视觉主图：带柔和氛围光晕、弹性入场和轻柔悬浮呼吸感
-private struct HeadphoneHeroView: View {
-    let isOverEar: Bool
-    let noiseMode: FfiAncMode?
-    let isCharging: Bool
-    let appeared: Bool
+// MARK: - 独立倒计时子视图（隔离 50ms 刷新，避免影响 3D 主舞台）
 
-    @State private var floatUp = false
-
-    private var accentColor: Color {
-        if isCharging { return .green }
-        switch noiseMode {
-        case .noiseCancellation: return .indigo
-        case .transparency: return .teal
-        case .adaptive: return .blue
-        default: return .accentColor
-        }
-    }
+private struct PopupCountdownFooter: View {
+    @ObservedObject var countdown: PopupCountdownModel
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [accentColor.opacity(0.24), accentColor.opacity(0.0)],
-                        center: .center,
-                        startRadius: 4,
-                        endRadius: 52
-                    )
-                )
-                .frame(width: 104, height: 104)
-                .scaleEffect(floatUp ? 1.05 : 0.94)
-                .animation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true), value: floatUp)
-
-            Image(systemName: isOverEar ? "headphones" : "airpodspro")
-                .font(.system(size: 50, weight: .light))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(accentColor, .primary)
-                .scaleEffect(appeared ? 1.0 : 0.72)
-                .opacity(appeared ? 1.0 : 0.0)
-                .offset(y: (appeared ? 0 : 12) + (floatUp ? -2.5 : 2.5))
-                .animation(.spring(response: 0.46, dampingFraction: 0.68), value: appeared)
-                .animation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true), value: floatUp)
-
-            if isCharging {
-                Image(systemName: "bolt.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(.white, .green)
-                    .offset(x: 28, y: 20)
-                    .transition(.scale.combined(with: .opacity))
-            }
-        }
-        .frame(height: 82)
-        .onAppear { floatUp = true }
+        Text(countdown.isHovered ? "已暂停自动关闭 · 移出后继续" : "\(countdown.remainingSeconds) 秒后自动收起 · 悬停可保持")
+            .font(.system(size: 10.5))
+            .foregroundStyle(countdown.isHovered ? LidPopPalette.batteryAmber : .secondary)
+            .animation(.easeInOut(duration: 0.2), value: countdown.isHovered)
     }
 }
 
-private struct BatteryPill: View {
+// MARK: - TWS 环形电量微仪表
+
+private struct BatteryRingTile: View {
     let label: String
-    let value: UInt8?
+    let percent: UInt8?
     let charging: Bool
+    let dimmed: Bool
+    let appearanceToken: Int
+    let reduceMotion: Bool
 
-    private var barColor: Color {
-        if charging { return .green }
-        if let v = value, v <= 20 { return .red }
-        return .accentColor
+    @State private var animatedProgress: CGFloat = 0
+
+    private var targetProgress: CGFloat {
+        guard let p = percent else { return 0 }
+        return CGFloat(min(100, Int(p))) / 100.0
+    }
+
+    private var ringColor: Color {
+        LidPopPalette.batteryColor(percent: percent, charging: charging)
     }
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 6) {
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.10), lineWidth: 3.8)
+                Circle()
+                    .trim(from: 0, to: animatedProgress)
+                    .stroke(ringColor, style: StrokeStyle(lineWidth: 3.8, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+
+                Text(percent.map { "\($0)%" } ?? "-")
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .modifier(NumericContentModifier())
+            }
+            .frame(width: 46, height: 46)
+
             HStack(spacing: 2) {
-                Text(value.map { "\($0)%" } ?? "-")
-                    .font(.callout.bold().monospacedDigit())
+                Text(label)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
                 if charging {
                     Image(systemName: "bolt.fill")
-                        .font(.caption2)
-                        .foregroundColor(.green)
+                        .font(.system(size: 9))
+                        .foregroundStyle(LidPopPalette.batteryGreen)
                 }
             }
-            Text(label)
-                .font(.caption2)
-                .foregroundColor(.secondary)
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.08))
-                    if let v = value {
-                        Capsule()
-                            .fill(barColor.opacity(0.85))
-                            .frame(width: geo.size.width * CGFloat(min(100, Int(v))) / 100.0)
-                            .animation(.easeInOut(duration: 0.35), value: v)
-                    }
-                }
-            }
-            .frame(height: 3.5)
         }
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(Color.primary.opacity(0.06))
-        .cornerRadius(10)
+        .padding(.vertical, 10)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .opacity(dimmed ? 0.45 : 1.0)
+        .onAppear { drawRing(reset: true) }
+        .onChange(of: appearanceToken) { _ in drawRing(reset: true) }
+        .onChange(of: percent) { _ in drawRing(reset: false) }
+    }
+
+    private func drawRing(reset: Bool) {
+        if reduceMotion {
+            animatedProgress = targetProgress
+            return
+        }
+        if reset {
+            animatedProgress = 0
+        }
+        DispatchQueue.main.async {
+            withAnimation(LidPopMotion.easeDampingRing) {
+                animatedProgress = targetProgress
+            }
+        }
+    }
+}
+
+// MARK: - 头戴式横向宽体电量卡
+
+private struct OverEarBatteryWideCard: View {
+    let percent: UInt8?
+    let charging: Bool
+    let appearanceToken: Int
+    let reduceMotion: Bool
+
+    @State private var animatedProgress: CGFloat = 0
+
+    private var targetProgress: CGFloat {
+        guard let p = percent else { return 0 }
+        return CGFloat(min(100, Int(p))) / 100.0
+    }
+
+    private var ringColor: Color {
+        LidPopPalette.batteryColor(percent: percent, charging: charging)
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.10), lineWidth: 4.2)
+                Circle()
+                    .trim(from: 0, to: animatedProgress)
+                    .stroke(ringColor, style: StrokeStyle(lineWidth: 4.2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Text(percent.map { "\($0)%" } ?? "-")
+                    .font(.system(size: 12, weight: .bold).monospacedDigit())
+                    .modifier(NumericContentModifier())
+            }
+            .frame(width: 48, height: 48)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("耳机剩余电量")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    if charging {
+                        Label("充电中", systemImage: "bolt.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(LidPopPalette.batteryGreen)
+                    } else if let p = percent, p <= 20 {
+                        Text("电量偏低")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(LidPopPalette.batteryRed)
+                    }
+                }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(0.08))
+                        Capsule()
+                            .fill(ringColor.opacity(0.85))
+                            .frame(width: geo.size.width * animatedProgress)
+                    }
+                }
+                .frame(height: 5)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onAppear { drawRing(reset: true) }
+        .onChange(of: appearanceToken) { _ in drawRing(reset: true) }
+        .onChange(of: percent) { _ in drawRing(reset: false) }
+    }
+
+    private func drawRing(reset: Bool) {
+        if reduceMotion {
+            animatedProgress = targetProgress
+            return
+        }
+        if reset {
+            animatedProgress = 0
+        }
+        DispatchQueue.main.async {
+            withAnimation(LidPopMotion.easeDampingRing) {
+                animatedProgress = targetProgress
+            }
+        }
     }
 }

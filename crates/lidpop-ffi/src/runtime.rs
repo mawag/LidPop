@@ -299,14 +299,25 @@ impl LidPopRuntime {
     pub fn refresh_native_state(&self, device_id_or_address: String) -> Option<FfiStatePatch> {
         let paired = self.hal.list_paired_devices().ok()?;
         let (target, matched_dev) = self.resolve_target_with_state(&device_id_or_address, &paired).ok()?;
-        let patch = self.hal.query_native_state(target.address.clone())?;
-        let ffi_patch: FfiStatePatch = patch.clone().into();
-        self.apply_patch_for_target(
-            &target.address,
-            matched_dev.as_ref().map(|d| d.id.as_str()),
-            patch,
-        );
-        Some(ffi_patch)
+        let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
+
+        // Apple/Beats 原生控制路径：直接查询 CoreAudio 'lstm' / IOBluetooth 状态
+        if self.hal.supports_native_control(&transport) {
+            let patch = self.hal.query_native_state(target.address.clone())?;
+            let ffi_patch: FfiStatePatch = patch.clone().into();
+            self.apply_patch_for_target(
+                &target.address,
+                matched_dev.as_ref().map(|d| d.id.as_str()),
+                patch,
+            );
+            return Some(ffi_patch);
+        }
+
+        // 经典蓝牙控制通道（如小米 RFCOMM）：已连接时静默建立会话握手，触发耳机主动上报当前降噪与电量
+        if target.connected {
+            self.ensure_control_session_quietly(&target, &brand, transport);
+        }
+        None
     }
 
     pub fn dismiss_popup(&self, device_id: String, reason: FfiDismissReason) {
@@ -448,6 +459,47 @@ impl LidPopRuntime {
         let res = send_outputs(open_outs, Some(ch.as_ref()));
         st.channel = Some(ch);
         res
+    }
+
+    /// 静默确保控制会话已建立并发送握手帧，失败时不弹错，仅用于刚连接时拉取当前降噪状态
+    fn ensure_control_session_quietly(
+        &self,
+        target: &PairedDeviceInfo,
+        brand: &str,
+        transport: TransportKind,
+    ) {
+        if matches!(transport, TransportKind::None | TransportKind::BleGatt { .. }) {
+            return;
+        }
+        let mac_key = normalize_mac(&target.address);
+        if self.sessions.lock().unwrap().contains_key(&mac_key) {
+            return;
+        }
+        let Some(session) = DriverRegistry::with_builtins().create_session(brand, None) else {
+            return;
+        };
+        let entry = Arc::new(Mutex::new(ActiveControlSession {
+            session,
+            channel: None,
+            ready: false,
+            pending_cmds: VecDeque::new(),
+        }));
+        self.sessions.lock().unwrap().insert(mac_key.clone(), Arc::clone(&entry));
+
+        let cb = Box::new(SessionCallback {
+            mac_key: mac_key.clone(),
+            sessions: Arc::clone(&self.sessions),
+            engine: Arc::clone(&self.engine),
+            listener: Arc::clone(&self.listener),
+        });
+        let Ok(ch) = self.hal.open_channel(target.address.clone(), transport, cb) else {
+            self.sessions.lock().unwrap().remove(&mac_key);
+            return;
+        };
+        let mut st = entry.lock().unwrap();
+        let open_outs = st.session.on_open();
+        let _ = send_outputs(open_outs, Some(ch.as_ref()));
+        st.channel = Some(ch);
     }
 
     fn apply_patch_for_target(&self, address: &str, matched_id: Option<&str>, patch: StatePatch) {
@@ -824,6 +876,36 @@ mod tests {
         let name = rt.connect("02:00:00:11:22:33".into()).unwrap();
         assert_eq!(name, "My Headphones");
         assert_eq!(hal.audio_out.lock().unwrap().as_deref(), Some("02:00:00:11:22:33"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 经典蓝牙已连接设备_静默刷新会发起握手且失败不报错() {
+        let dir = temp_dir("quiet-sync");
+        let _ = std::fs::remove_dir_all(&dir);
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Redmi Buds 5 Pro".into(),
+            address: "02:00:00:44:55:66".into(),
+            connected: true,
+            vendor_id: None,
+            product_id: None,
+        }]);
+        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        assert!(rt.refresh_native_state("02:00:00:44:55:66".into()).is_none());
+        assert_eq!(hal.sent.lock().unwrap().len(), 1);
+
+        // 通道打开失败时静默返回，不 panic 不污染状态
+        let hal_fail = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Redmi Buds 5 Pro".into(),
+            address: "02:00:00:44:55:66".into(),
+            connected: true,
+            vendor_id: None,
+            product_id: None,
+        }]);
+        *hal_fail.fail_open.lock().unwrap() = true;
+        let rt_fail = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal_fail.clone(), MockListener::new()).unwrap();
+        assert!(rt_fail.refresh_native_state("02:00:00:44:55:66".into()).is_none());
+        assert!(hal_fail.sent.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

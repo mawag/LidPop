@@ -15,34 +15,114 @@ private final class ListenerBridge: FfiEventListener {
     }
 }
 
+/// 进行中的降噪模式切换保护窗口，防止硬件生效前到达的旧广播把 UI 弹回旧模式
+struct PendingNoiseSwitch {
+    let targetMode: FfiAncMode
+    let generation: UInt64
+    let deadline: Date
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var nearbyDevices: [FfiHeadphoneState] = []
     @Published var pairedDevices: [FfiPairedDevice] = []
     @Published var defaultOutput: String = "-"
+    @Published var defaultOutputUID: String = ""
     @Published var defaultInput: String = "-"
     @Published var isScanning: Bool = false
     @Published var statusMessage: String = "正在初始化…"
     @Published var logs: [String] = []
     @Published var bindings: [FfiDeviceBinding] = []
     @Published var nativeStates: [String: FfiStatePatch] = [:]
+    /// 进行中的降噪切换保护窗口（2.5 秒内屏蔽旧广播覆盖，避免滑块来回闪烁）
+    @Published var pendingNoiseSwitches: [String: PendingNoiseSwitch] = [:]
+    /// 已从设备端确认的最新真实降噪模式
+    @Published var confirmedNoiseModes: [String: FfiAncMode] = [:]
     @Published var activePopupError: String? = nil
     @Published var pendingNoiseDevice: String? = nil
     @Published var pendingConnectDevice: String? = nil
     @Published var preferredSettingsTab: Int = 0
     @Published var preselectedNearbyIdForBinding: String? = nil
+    @Published var showDeviceManagerSheet: Bool = false
+    /// 已忽略的陌生设备指纹集合（不再自动弹窗）
+    @Published var ignoredDeviceIds: Set<String> = []
+    /// 已忽略设备最近一次展示名称，方便在设置中查看恢复
+    @Published var ignoredDeviceNames: [String: String] = [:]
+    /// 投屏/独占全屏自动静默防打扰开关
+    @Published var quietDuringPresentation: Bool = true
+    /// 菜单栏展示风格偏好
+    @Published var menuBarDisplayStyle: MenuBarDisplayStyle = .iconAndBattery
+    /// 应用内动效开关偏好（默认始终开启）
+    @Published var motionPreference: MotionPreference = .alwaysEnabled
+
+    private static let ignoredIdsKey = "lidpop.ignoredDeviceIds"
+    private static let ignoredNamesKey = "lidpop.ignoredDeviceNames"
+    private static let quietPresentationKey = "lidpop.quietDuringPresentation"
 
     private let hal = MacPlatformHal()
     private var runtime: LidPopRuntime?
     private let popupController = PopupWindowController()
     private let settingsController = SettingsWindowController()
     private var errorClearGeneration: UInt64 = 0
+    private var noiseSwitchGeneration: UInt64 = 0
+    private var lastQuietSyncAt: [String: Date] = [:]
+    private var pendingDelayedSyncWork: DispatchWorkItem?
 
     init() {
         LidPopLogger.log("APP", "================ LidPop 启动 ================")
+        loadUserPreferences()
         refreshAudioNames()
         LidPopLogger.log("APP", "当前默认输出=\(defaultOutput) 默认输入=\(defaultInput) 日志=\(LidPopLogger.logURL.path)")
         setupRuntime()
+    }
+
+    private func loadUserPreferences() {
+        let defaults = UserDefaults.standard
+        if let savedIds = defaults.stringArray(forKey: Self.ignoredIdsKey) {
+            ignoredDeviceIds = Set(savedIds)
+        }
+        if let savedNames = defaults.dictionary(forKey: Self.ignoredNamesKey) as? [String: String] {
+            ignoredDeviceNames = savedNames
+        }
+        if defaults.object(forKey: Self.quietPresentationKey) != nil {
+            quietDuringPresentation = defaults.bool(forKey: Self.quietPresentationKey)
+        }
+        menuBarDisplayStyle = MenuBarDisplayStyle.current
+        motionPreference = MotionPreference.current
+    }
+
+    func setQuietDuringPresentation(_ enabled: Bool) {
+        quietDuringPresentation = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.quietPresentationKey)
+    }
+
+    func setMenuBarDisplayStyle(_ style: MenuBarDisplayStyle) {
+        menuBarDisplayStyle = style
+        MenuBarDisplayStyle.current = style
+    }
+
+    func setMotionPreference(_ pref: MotionPreference) {
+        motionPreference = pref
+        MotionPreference.current = pref
+    }
+
+    func ignoreDevice(id: String, name: String) {
+        ignoredDeviceIds.insert(id)
+        ignoredDeviceNames[id] = name
+        UserDefaults.standard.set(Array(ignoredDeviceIds), forKey: Self.ignoredIdsKey)
+        UserDefaults.standard.set(ignoredDeviceNames, forKey: Self.ignoredNamesKey)
+        popupController.dismiss(deviceId: id)
+        runtime?.dismissPopup(deviceId: id, reason: .userClosed)
+        appendLog("已忽略设备（不再自动弹窗）: \(name)")
+    }
+
+    func unignoreDevice(id: String) {
+        let name = ignoredDeviceNames[id] ?? id
+        ignoredDeviceIds.remove(id)
+        ignoredDeviceNames.removeValue(forKey: id)
+        UserDefaults.standard.set(Array(ignoredDeviceIds), forKey: Self.ignoredIdsKey)
+        UserDefaults.standard.set(ignoredDeviceNames, forKey: Self.ignoredNamesKey)
+        appendLog("已恢复提示设备: \(name)")
     }
 
     private func setupRuntime() {
@@ -77,27 +157,117 @@ final class AppState: ObservableObject {
 
     func refreshAudioNames() {
         defaultOutput = hal.coreAudio.defaultOutputDeviceName()
+        defaultOutputUID = hal.coreAudio.defaultOutputDeviceUID() ?? ""
         defaultInput = hal.coreAudio.defaultInputDeviceName()
     }
 
-    func refreshPaired() {
+    /// 精确判断指定设备当前是否为系统默认音频输出（优先匹配蓝牙 MAC UID，其次匹配名称）
+    func isDefaultOutput(mac: String?, names: [String]) -> Bool {
+        if let mac, !mac.isEmpty {
+            let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
+            if !defaultOutputUID.isEmpty && defaultOutputUID.uppercased().contains(macDash) {
+                return true
+            }
+        }
+        let currentOut = defaultOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return names.contains { name in
+            let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !n.isEmpty && currentOut.caseInsensitiveCompare(n) == .orderedSame
+        }
+    }
+
+    /// 菜单栏外露最低电量徽章（优先当前默认输出/已连接耳机）
+    var menuBarBatteryBadge: (percent: Int, isLow: Bool, isOverEar: Bool)? {
+        let connected = sortedPairedDevices.filter(\.connected)
+        guard !connected.isEmpty else { return nil }
+        let preferred = connected.first { p in
+            let adv = matchedNearby(for: p)
+            return isDefaultOutput(mac: p.address, names: [p.name, adv?.name ?? ""])
+        } ?? connected.first
+        guard let target = preferred else { return nil }
+        let adv = matchedNearby(for: target)
+        let native = nativeStates[Self.normMac(target.address)]
+        guard let bat = adv?.battery ?? native?.battery else { return nil }
+        let isOverEar = (adv?.capabilities.formFactor == .overEarSingle) || (bat.single != nil && bat.left == nil && bat.right == nil)
+        let minVal: UInt8?
+        if let s = bat.single {
+            minVal = s
+        } else {
+            let buds = [bat.left, bat.right].compactMap { $0 }
+            minVal = buds.min() ?? bat.caseBox
+        }
+        guard let pct = minVal else { return nil }
+        return (Int(pct), pct <= 20, isOverEar)
+    }
+
+    func refreshPaired(allowDelayedRetry: Bool = true) {
         guard let rt = self.runtime else { return }
+        let existingNative = self.nativeStates
+        let existingQuietSync = self.lastQuietSyncAt
+        let now = Date()
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let list = (try? rt.listPairedDevices()) ?? []
             var patches: [String: FfiStatePatch] = [:]
-            for dev in list where dev.connected && dev.vendorId == 0x004C {
-                if let patch = rt.refreshNativeState(deviceIdOrAddress: dev.address) {
-                    patches[Self.normMac(dev.address)] = patch
+            var syncedKeys: [String] = []
+
+            for dev in list where dev.connected {
+                let norm = Self.normMac(dev.address)
+                if dev.vendorId == 0x004C {
+                    if let patch = rt.refreshNativeState(deviceIdOrAddress: dev.address) {
+                        patches[norm] = patch
+                    }
+                } else {
+                    // 非 Apple 经典蓝牙设备（如小米 RFCOMM）：若尚未拿到降噪模式，按 8 秒节流静默握手拉取
+                    let hasMode = existingNative[norm]?.noiseControl != nil
+                    let lastTry = existingQuietSync[norm]
+                    let canSync = !hasMode && (lastTry == nil || now.timeIntervalSince(lastTry!) >= 8.0)
+                    if canSync {
+                        syncedKeys.append(norm)
+                        _ = rt.refreshNativeState(deviceIdOrAddress: dev.address)
+                    }
                 }
             }
+
             DispatchQueue.main.async {
-                self?.pairedDevices = list
-                for (k, v) in patches {
-                    self?.nativeStates[k] = v
+                guard let self else { return }
+                self.pairedDevices = list
+                for k in syncedKeys {
+                    self.lastQuietSyncAt[k] = Date()
                 }
-                self?.refreshAudioNames()
+                for (k, v) in patches {
+                    self.nativeStates[k] = v
+                    if let mode = v.noiseControl?.mode {
+                        let isPending = self.pendingNoiseSwitches[k].map { Date() < $0.deadline } ?? false
+                        if !isPending {
+                            self.confirmedNoiseModes[k] = mode
+                        }
+                    }
+                }
+                self.refreshAudioNames()
+
+                // 若刚连上的 Apple 设备尚未注册完 CoreAudio 'lstm'，1.2 秒后补查一次
+                if allowDelayedRetry {
+                    let missingAppleMode = list.contains { dev in
+                        guard dev.connected, dev.vendorId == 0x004C else { return false }
+                        let norm = Self.normMac(dev.address)
+                        return self.nativeStates[norm]?.noiseControl == nil && self.confirmedNoiseModes[norm] == nil
+                    }
+                    if missingAppleMode {
+                        self.scheduleDelayedPairedRefresh(delay: 1.2)
+                    }
+                }
             }
         }
+    }
+
+    private func scheduleDelayedPairedRefresh(delay: TimeInterval) {
+        pendingDelayedSyncWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.refreshPaired(allowDelayedRetry: false)
+        }
+        pendingDelayedSyncWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     nonisolated static func normMac(_ addr: String) -> String {
@@ -122,6 +292,8 @@ final class AppState: ObservableObject {
                     self.statusMessage = "已连接并切输出到 \(name)"
                     self.appendLog("连接并切输出: \(name)（输入保持不变: \(inputBefore) -> \(inputAfter)）")
                     self.refreshPaired()
+                    // 经典蓝牙建链后 CoreAudio 'lstm' 或 RFCOMM 就绪可能有 1~1.5s 延迟，补查一次当前降噪状态
+                    self.scheduleDelayedPairedRefresh(delay: 1.2)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -163,9 +335,37 @@ final class AppState: ObservableObject {
         }
     }
 
-    func setNoiseMode(target: String, label: String, mode: FfiAncMode) {
+    func setNoiseMode(target: String, label: String, mode: FfiAncMode, deviceId: String? = nil) {
+        // 纯模拟预览设备：直接在本地同步状态并驱动 3D 舞台声波环
+        if target.hasPrefix("preview:") || deviceId?.hasPrefix("preview:") == true {
+            confirmedNoiseModes[target] = mode
+            if let deviceId { confirmedNoiseModes[deviceId] = mode }
+            popupController.updatePreviewNoiseMode(mode)
+            statusMessage = "预览切换降噪: \(mode.displayTitle)"
+            appendLog("预览切换降噪(\(label)): \(mode.displayTitle)")
+            return
+        }
+
         guard let rt = self.runtime else { return }
         clearPopupError()
+
+        noiseSwitchGeneration &+= 1
+        let gen = noiseSwitchGeneration
+        let keys = noiseKeysFor(target: target, deviceId: deviceId)
+        let pending = PendingNoiseSwitch(
+            targetMode: mode,
+            generation: gen,
+            deadline: Date().addingTimeInterval(2.5)
+        )
+        for k in keys {
+            pendingNoiseSwitches[k] = pending
+        }
+
+        // 2.5 秒保护窗口兜底释放：若硬件未推送新状态，超时后对齐真实状态
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.clearPendingNoiseSwitch(keys: keys, generation: gen)
+        }
+
         pendingNoiseDevice = target
         statusMessage = "正在切换 \(label) 降噪…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -178,14 +378,42 @@ final class AppState: ObservableObject {
                     self.clearPopupError()
                     if let refreshed {
                         self.nativeStates[Self.normMac(target)] = refreshed
+                        if let actualMode = refreshed.noiseControl?.mode {
+                            for k in keys {
+                                self.confirmedNoiseModes[k] = actualMode
+                            }
+                            if actualMode == mode {
+                                // 硬件已确认生效，立即解除保护锁（无缝保持在目标态）
+                                self.clearPendingNoiseSwitch(keys: keys, generation: gen)
+                            }
+                        }
                     }
-                    self.statusMessage = "已请求切换降噪: \(label)"
-                    self.appendLog("已请求切换降噪(\(label)): \(mode)")
+                    self.statusMessage = "已请求切换降噪: \(label) (\(mode.displayTitle))"
+                    self.appendLog("已请求切换降噪(\(label)): \(mode.displayTitle)")
+
+                    // 对不主动推送降噪状态的设备，700ms 后补查一次原生状态
+                    let rtRef = rt
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                        let latePatch = rtRef.refreshNativeState(deviceIdOrAddress: target)
+                        DispatchQueue.main.async {
+                            guard let self, let latePatch else { return }
+                            self.nativeStates[Self.normMac(target)] = latePatch
+                            if let actual = latePatch.noiseControl?.mode {
+                                for k in keys {
+                                    self.confirmedNoiseModes[k] = actual
+                                }
+                                if actual == mode {
+                                    self.clearPendingNoiseSwitch(keys: keys, generation: gen)
+                                }
+                            }
+                        }
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.pendingNoiseDevice = nil
+                    self.clearPendingNoiseSwitch(keys: keys, generation: gen)
                     let friendly = self.friendlyErrorMessage(error, action: "降噪切换")
                     self.statusMessage = friendly
                     self.showPopupError(friendly)
@@ -195,9 +423,65 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func noiseKeysFor(target: String, deviceId: String?) -> [String] {
+        var result = Set<String>()
+        result.insert(Self.normMac(target))
+        result.insert(target)
+        if let deviceId {
+            result.insert(deviceId)
+            if let nearby = nearbyDevices.first(where: { $0.id == deviceId }),
+               let mac = nearby.classicMac {
+                result.insert(Self.normMac(mac))
+            }
+        }
+        if let paired = pairedDevices.first(where: { Self.normMac($0.address) == Self.normMac(target) }) {
+            result.insert(Self.normMac(paired.address))
+            if let adv = matchedNearby(for: paired) {
+                result.insert(adv.id)
+            }
+        }
+        return Array(result)
+    }
+
+    private func clearPendingNoiseSwitch(keys: [String], generation: UInt64) {
+        for k in keys {
+            if pendingNoiseSwitches[k]?.generation == generation {
+                pendingNoiseSwitches.removeValue(forKey: k)
+            }
+        }
+    }
+
+    /// 读取设备当前生效的降噪模式（保护期内优先锁定目标模式，屏蔽旧广播覆写防止闪烁）
+    func effectiveNoiseMode(deviceId: String?, mac: String?, adv: FfiHeadphoneState?, native: FfiStatePatch?) -> FfiAncMode? {
+        let now = Date()
+        if let mac {
+            let norm = Self.normMac(mac)
+            if let pending = pendingNoiseSwitches[norm], now < pending.deadline {
+                return pending.targetMode
+            }
+        }
+        if let deviceId, let pending = pendingNoiseSwitches[deviceId], now < pending.deadline {
+            return pending.targetMode
+        }
+        if let advMode = adv?.noiseControl?.mode {
+            return advMode
+        }
+        if let nativeMode = native?.noiseControl?.mode {
+            return nativeMode
+        }
+        if let mac, let confirmed = confirmedNoiseModes[Self.normMac(mac)] {
+            return confirmed
+        }
+        if let deviceId, let confirmed = confirmedNoiseModes[deviceId] {
+            return confirmed
+        }
+        return nil
+    }
+
     func openSettingsForBinding(nearbyDeviceId: String) {
         preferredSettingsTab = 1
         preselectedNearbyIdForBinding = nearbyDeviceId
+        showDeviceManagerSheet = true
         settingsController.show(state: self)
     }
 
@@ -241,34 +525,35 @@ final class AppState: ObservableObject {
         runtime?.dismissPopup(deviceId: deviceId, reason: .userClosed)
     }
 
-    func previewPopup() {
-        let candidate = sortedPairedDevices.compactMap { matchedNearby(for: $0) }.first
+    func previewPopup(for specifiedDevice: FfiHeadphoneState? = nil) {
+        let candidate = specifiedDevice
+            ?? sortedPairedDevices.compactMap { matchedNearby(for: $0) }.first
             ?? sortedNearbyDevices.first
             ?? FfiHeadphoneState(
                 id: "preview:redmi",
                 name: "Redmi Buds 5 Pro（预览）",
                 brand: "xiaomi",
                 modelId: "0x506C",
-                connection: .nearbyAdvertised,
+                connection: .connected,
                 rssi: -45,
-                lidOpen: nil,
+                lidOpen: true,
                 battery: FfiBatteryInfo(
-                    left: 90,
-                    right: 85,
-                    caseBox: 95,
+                    left: 75,
+                    right: 75,
+                    caseBox: 80,
                     single: nil,
-                    chargingLeft: true,
-                    chargingRight: true,
-                    chargingCase: false,
+                    chargingLeft: false,
+                    chargingRight: false,
+                    chargingCase: true,
                     chargingSingle: false
                 ),
-                wear: nil,
-                noiseControl: FfiNoiseControlState(mode: .noiseCancellation, level: nil, activeToggles: []),
+                wear: FfiWearState(leftInEar: true, rightInEar: true),
+                noiseControl: FfiNoiseControlState(mode: .transparency, level: nil, activeToggles: []),
                 toggles: [],
                 capabilities: FfiDeviceCapabilities(
                     formFactor: .twsWithCase,
-                    hasLidEvent: false,
-                    hasWearDetection: false,
+                    hasLidEvent: true,
+                    hasWearDetection: true,
                     noiseControl: FfiNoiseControlCapability(modes: [
                         FfiModeCapability(mode: .off, level: nil, subToggles: []),
                         FfiModeCapability(mode: .noiseCancellation, level: nil, subToggles: []),
@@ -282,7 +567,12 @@ final class AppState: ObservableObject {
                 classicMac: nil,
                 connectedHostTail: nil
             )
-        popupController.show(device: candidate, state: self)
+        let dismissSecs = Int(runtime?.getConfig().proximity.popupAutoDismissSecs ?? 6)
+        popupController.show(device: candidate, state: self, autoDismissSecs: dismissSecs)
+    }
+
+    func togglePreviewOutput() {
+        popupController.togglePreviewOutput()
     }
 
     func switchToBuiltInSpeaker() {
@@ -321,13 +611,40 @@ final class AppState: ObservableObject {
         appendLog("已解绑: \(deviceId)")
     }
 
-    /// 已连接的设备排前面，其次按名字排序
+    /// 已连接且为当前默认输出排最前 -> 其他已连接 -> 附近有实时广播的耳机 -> 按名字排序
+    /// 注意：此处不可调用 `matchedPaired` 避免循环递归
     var sortedPairedDevices: [FfiPairedDevice] {
         pairedDevices.sorted { a, b in
+            let aOut = a.connected && isDefaultOutput(mac: a.address, names: [a.name])
+            let bOut = b.connected && isDefaultOutput(mac: b.address, names: [b.name])
+            if aOut != bOut {
+                return aOut && !bOut
+            }
             if a.connected != b.connected {
                 return a.connected && !b.connected
             }
+            let aNearby = hasNearbyMatch(for: a)
+            let bNearby = hasNearbyMatch(for: b)
+            if aNearby != bNearby {
+                return aNearby && !bNearby
+            }
             return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
+    private func hasNearbyMatch(for paired: FfiPairedDevice) -> Bool {
+        let wantMac = Self.normMac(paired.address)
+        if nearbyDevices.contains(where: { $0.classicMac.map(Self.normMac) == wantMac }) {
+            return true
+        }
+        if let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == wantMac }),
+           nearbyDevices.contains(where: { $0.id == binding.deviceId }) {
+            return true
+        }
+        let pname = paired.name.lowercased()
+        return nearbyDevices.contains { dev in
+            let dname = dev.name.lowercased()
+            return dname == pname || pname.contains(dname) || dname.contains(pname)
         }
     }
 
@@ -385,12 +702,60 @@ final class AppState: ObservableObject {
         switch event {
         case .popupTriggered(let device):
             upsertDevice(device)
-            popupController.show(device: device, state: self)
-            appendLog("触发弹窗事件: \(device.name) RSSI=\(device.rssi.map(String.init) ?? "-")")
+            if ignoredDeviceIds.contains(device.id) {
+                runtime?.dismissPopup(deviceId: device.id, reason: .userClosed)
+                appendLog("已忽略设备，跳过弹窗: \(device.name)")
+                return
+            }
+            if quietDuringPresentation && PresentationGuard.isScreenCaptured() {
+                runtime?.dismissPopup(deviceId: device.id, reason: .userClosed)
+                appendLog("检测到投屏/全屏演示，已静默: \(device.name)")
+                return
+            }
+            let dismissSecs = Int(runtime?.getConfig().proximity.popupAutoDismissSecs ?? 6)
+            popupController.show(device: device, state: self, autoDismissSecs: dismissSecs)
+            appendLog("触发弹窗事件: \(device.name) (\(device.rssi.map { "\($0) dBm" } ?? "-"))")
+
+            // 已连接设备弹窗若尚未拿到当前降噪模式，静默补拉一次
+            if device.connection == .connected,
+               let target = matchedPaired(for: device)?.address ?? device.classicMac,
+               effectiveNoiseMode(deviceId: device.id, mac: target, adv: device, native: nativeStates[Self.normMac(target)]) == nil,
+               let rt = self.runtime {
+                let norm = Self.normMac(target)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    if let patch = rt.refreshNativeState(deviceIdOrAddress: target) {
+                        DispatchQueue.main.async {
+                            self?.nativeStates[norm] = patch
+                            if let mode = patch.noiseControl?.mode {
+                                self?.confirmedNoiseModes[norm] = mode
+                            }
+                        }
+                    }
+                }
+            }
         case .deviceUpdated(let device):
             upsertDevice(device)
+            if let actualMode = device.noiseControl?.mode {
+                let keys = noiseKeysFor(target: device.classicMac ?? device.id, deviceId: device.id)
+                for k in keys {
+                    confirmedNoiseModes[k] = actualMode
+                }
+                // 如果存在保护期内的切换请求：只有当硬件回包匹配目标模式时才解除保护；旧包一律忽略不弹回
+                let now = Date()
+                for k in keys {
+                    if let pending = pendingNoiseSwitches[k], now < pending.deadline {
+                        if actualMode == pending.targetMode {
+                            clearPendingNoiseSwitch(keys: keys, generation: pending.generation)
+                        }
+                    }
+                }
+            }
             popupController.update(device: device, state: self)
         case .popupDismissed(let deviceId, let reason):
+            // 鼠标正在悬停或悬停后剩余倒计时未走完时，忽略 Rust 引擎侧的自动超时关闭
+            if reason == .timeout && popupController.shouldDeferTimeoutDismiss(for: deviceId) {
+                return
+            }
             popupController.dismiss(deviceId: deviceId)
             appendLog("弹窗结束: \(deviceId) (\(reason))")
         case .diagnosticPacket:
@@ -402,6 +767,9 @@ final class AppState: ObservableObject {
         if let idx = nearbyDevices.firstIndex(where: { $0.id == device.id }) {
             let old = nearbyDevices[idx]
             nearbyDevices[idx] = device
+            if old.connection != .connected && device.connection == .connected {
+                refreshPaired()
+            }
             if old.battery != device.battery {
                 LidPopLogger.log("BLE", "电量更新: \(device.name) left=\(device.battery.left.map(String.init) ?? "-") right=\(device.battery.right.map(String.init) ?? "-") case=\(device.battery.caseBox.map(String.init) ?? "-") single=\(device.battery.single.map(String.init) ?? "-")")
             }
@@ -410,6 +778,9 @@ final class AppState: ObservableObject {
             }
         } else {
             nearbyDevices.append(device)
+            if device.connection == .connected {
+                refreshPaired()
+            }
             LidPopLogger.log("BLE", "发现设备: \(device.name) id=\(device.id) rssi=\(device.rssi.map(String.init) ?? "-") mac=\(device.classicMac ?? "-")")
         }
     }

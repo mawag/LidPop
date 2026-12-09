@@ -1,0 +1,583 @@
+import HalBridge
+import LidPopFFI
+import SwiftUI
+
+/// 菜单栏主面板：独立当前音频胶囊 + 我的设备手风琴 + 附近广播折叠 + 单行日志轮播与右侧滑出日志抽屉
+struct MenuBarPopoverView: View {
+    @ObservedObject var state: AppState
+
+    @State private var expandedAddress: String?
+    @State private var showNearby: Bool = false
+    @State private var showLogDrawer: Bool = false
+
+    var body: some View {
+        ZStack {
+            mainContent
+                .opacity(showLogDrawer ? 0.15 : 1.0)
+                .allowsHitTesting(!showLogDrawer)
+
+            if showLogDrawer {
+                logDrawerOverlay
+                    .transition(.move(edge: .trailing))
+            }
+        }
+        .frame(width: 368)
+        .animation(LidPopMotion.springSnappy, value: showLogDrawer)
+        .modifier(FocusRingHiddenModifier())
+        .onAppear {
+            // 每次点击打开菜单栏立即刷新音频路由和系统已配对设备状态
+            state.refreshAudioNames()
+            state.refreshPaired()
+            expandedAddress = preferredActiveAddress
+        }
+        .onChange(of: preferredActiveAddress) { newAddr in
+            guard let newAddr else { return }
+            if expandedAddress != newAddr {
+                withAnimation(LidPopMotion.springSnappy) {
+                    expandedAddress = newAddr
+                }
+            }
+        }
+    }
+
+    // MARK: - 主视图
+
+    private var mainContent: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            // 顶部标题与扫描状态
+            HStack(spacing: 6) {
+                Text("LidPop")
+                    .font(.system(size: 15, weight: .bold))
+                Circle()
+                    .fill(state.isScanning ? LidPopPalette.batteryGreen : Color.secondary)
+                    .frame(width: 6, height: 6)
+                Spacer()
+                Text(state.statusMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(state.statusMessage)
+            }
+
+            // 独立「当前音频」胶囊卡片（高清音质锁定显性化）
+            HStack(spacing: 10) {
+                Image(systemName: "speaker.wave.2.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 26, height: 26)
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("默认输出：\(state.defaultOutput)")
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    Text("输入：\(state.defaultInput)（保持独立 · 锁定高清音质）")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button("切回扬声器") {
+                    state.switchToBuiltInSpeaker()
+                }
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .buttonStyle(.plain)
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
+
+            // 我的设备标题行
+            HStack {
+                Text("我的设备 (\(state.pairedDevices.count))")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    state.refreshPaired()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            // 手风琴设备列表（当前活跃/已连接默认展开，其余折叠为单行胶囊）
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 7) {
+                    if state.sortedPairedDevices.isEmpty {
+                        Text("系统暂无已配对蓝牙耳机")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 16)
+                    } else {
+                        ForEach(state.sortedPairedDevices, id: \.address) { paired in
+                            deviceCard(for: paired)
+                        }
+                    }
+                }
+            }
+            .frame(height: deviceListHeight)
+            .animation(LidPopMotion.springSnappy, value: deviceListHeight)
+
+            // 次要区域：附近广播（默认收起 + 数字角标）
+            nearbyDisclosureSection
+
+            // 底部单行最新日志轮播条 + 滑出抽屉入口
+            HStack(spacing: 8) {
+                Text(state.logs.first ?? "等待蓝牙设备广播…")
+                    .font(.system(size: 10.5).monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Button("查看日志") {
+                    showLogDrawer = true
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            Divider()
+
+            // 底部工具栏
+            HStack(spacing: 10) {
+                Button {
+                    state.previewPopup()
+                } label: {
+                    Label("测试弹窗", systemImage: "sparkles")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    state.openSettings()
+                } label: {
+                    Label("设置与校准", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button("退出") {
+                    state.stopAndQuit()
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(LidPopPalette.batteryRed)
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+    }
+
+    // MARK: - 设备手风琴卡片
+
+    @ViewBuilder
+    private func deviceCard(for paired: FfiPairedDevice) -> some View {
+        let adv = state.matchedNearby(for: paired)
+        let native = state.nativeStates[AppState.normMac(paired.address)]
+        let displayBattery = adv?.battery ?? native?.battery
+        let displayWear = adv?.wear ?? native?.wear
+        let activeMode = state.effectiveNoiseMode(
+            deviceId: adv?.id,
+            mac: paired.address,
+            adv: adv,
+            native: native
+        )
+        let modes = ancModes(paired: paired, adv: adv, native: native)
+        let isExpanded = expandedAddress == paired.address
+        let isOut = state.isDefaultOutput(mac: paired.address, names: [paired.name, adv?.name ?? ""])
+        let isOverEar = (adv?.capabilities.formFactor == .overEarSingle)
+            || (displayBattery?.single != nil && displayBattery?.left == nil && displayBattery?.right == nil)
+        let isConnecting = state.pendingConnectDevice == paired.address || (adv != nil && state.pendingConnectDevice == adv?.id)
+        let isSwitchingNoise = state.pendingNoiseDevice == paired.address || (adv != nil && state.pendingNoiseDevice == adv?.id)
+
+        VStack(alignment: .leading, spacing: 9) {
+            // 卡片头部（点击整行展开/折叠）
+            Button {
+                withAnimation(LidPopMotion.springSnappy) {
+                    expandedAddress = isExpanded ? nil : paired.address
+                }
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: isOverEar ? "headphones" : "airpodspro")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(paired.connected ? Color.accentColor : Color.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(paired.connected ? LidPopPalette.batteryGreen : Color.secondary.opacity(0.45))
+                                .frame(width: 6, height: 6)
+                            Text(paired.name)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .lineLimit(1)
+                            if let wear = formatWear(displayWear) {
+                                Text(wear)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            }
+                        }
+
+                        if let bat = displayBattery {
+                            Text(formatBattery(bat))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(paired.connected ? "已连接" : paired.address)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let rssi = adv?.rssi {
+                        Text("\(rssi) dBm")
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // 展开内容区：降噪分段滑动条 + 状态化主按钮 + 弹窗预览入口
+            if isExpanded {
+                if !modes.isEmpty {
+                    AncSegmentedControl(
+                        modes: modes,
+                        activeMode: activeMode,
+                        isSwitching: isSwitchingNoise,
+                        compact: true
+                    ) { selected in
+                        state.setNoiseMode(
+                            target: paired.address,
+                            label: paired.name,
+                            mode: selected,
+                            deviceId: adv?.id
+                        )
+                    }
+                }
+
+                HStack(spacing: 7) {
+                    Button {
+                        if isOut {
+                            state.switchToBuiltInSpeaker()
+                        } else if paired.connected {
+                            state.switchAudioOutput(hint: paired.address)
+                        } else {
+                            state.connectAndSwitchOutput(target: paired.address, label: paired.name)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isConnecting {
+                                ProgressView().controlSize(.mini)
+                                Text("正在连接…")
+                            } else if isOut {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("当前默认输出")
+                            } else {
+                                Text(paired.connected ? "设为默认输出" : "连接并切输出")
+                            }
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6.5)
+                        .foregroundStyle(isOut && !isConnecting ? LidPopPalette.batteryGreen : Color.white)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                .fill(isOut && !isConnecting ? LidPopPalette.batteryGreen.opacity(0.16) : Color.accentColor)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isConnecting)
+
+                    Button("仅切输出") {
+                        state.switchAudioOutput(hint: paired.address)
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6.5)
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                    .buttonStyle(.plain)
+
+                    if let adv {
+                        Button {
+                            state.previewPopup(for: adv)
+                        } label: {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                                .font(.system(size: 11))
+                                .padding(6.5)
+                                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help("为此设备弹出 3D 卡片预览")
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isExpanded ? Color.primary.opacity(0.055) : Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isExpanded ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.06),
+                    lineWidth: isExpanded ? 1.0 : 0.5
+                )
+        )
+    }
+
+    // MARK: - 附近广播折叠区
+
+    private var nearbyDisclosureSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(LidPopMotion.springSnappy) {
+                    showNearby.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.accentColor)
+                    Text("附近广播")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("\(state.nearbyDevices.count)")
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(showNearby ? 90 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showNearby {
+                if state.nearbyDevices.isEmpty {
+                    Text("暂未收到附近耳机广播")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 5) {
+                            ForEach(state.sortedNearbyDevices, id: \.id) { dev in
+                                let isIgnored = state.ignoredDeviceIds.contains(dev.id)
+                                HStack(spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(dev.name)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .lineLimit(1)
+                                        Text(formatBattery(dev.battery))
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if let rssi = dev.rssi {
+                                        Text("\(rssi) dBm")
+                                            .font(.system(size: 10).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if state.matchedPaired(for: dev) == nil {
+                                        Button("绑定") {
+                                            state.openSettingsForBinding(nearbyDeviceId: dev.id)
+                                        }
+                                        .controlSize(.mini)
+                                    }
+                                    Button(isIgnored ? "已忽略" : "忽略") {
+                                        if isIgnored {
+                                            state.unignoreDevice(id: dev.id)
+                                        } else {
+                                            state.ignoreDevice(id: dev.id, name: dev.name)
+                                        }
+                                    }
+                                    .controlSize(.mini)
+                                    .tint(isIgnored ? .orange : nil)
+
+                                    Button("连接") {
+                                        state.connectAndSwitchOutput(target: dev.id, label: dev.name)
+                                    }
+                                    .controlSize(.mini)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                        }
+                    }
+                    .frame(height: 140)
+                }
+            }
+        }
+    }
+
+    // MARK: - 右侧滑出式完整运行日志抽屉
+
+    private var logDrawerOverlay: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("最近运行日志", systemImage: "terminal")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+                Button {
+                    NSWorkspace.shared.open(LidPopLogger.logURL)
+                } label: {
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.plain)
+                .help("在外部文本编辑器中打开完整日志文件")
+
+                Button("返回") {
+                    showLogDrawer = false
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+
+            if state.logs.isEmpty {
+                Spacer()
+                Text("暂无运行日志")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(state.logs, id: \.self) { line in
+                            Text(line)
+                                .font(.system(size: 10.5).monospaced())
+                                .foregroundStyle(line.contains("触发弹窗") ? Color.accentColor : Color.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.regularMaterial)
+    }
+
+    // MARK: - 辅助逻辑
+
+    /// 动态计算设备列表高度，避免 MenuBarExtra(.window) 中 ScrollView 理想高度为 0 导致列表坍缩
+    private var deviceListHeight: CGFloat {
+        let devices = state.sortedPairedDevices
+        guard !devices.isEmpty else { return 56 }
+        var total: CGFloat = 0
+        for paired in devices {
+            let isExpanded = expandedAddress == paired.address
+            if isExpanded {
+                let adv = state.matchedNearby(for: paired)
+                let native = state.nativeStates[AppState.normMac(paired.address)]
+                let hasAnc = !ancModes(paired: paired, adv: adv, native: native).isEmpty
+                total += hasAnc ? 158 : 114
+            } else {
+                total += 58
+            }
+        }
+        total += CGFloat(max(0, devices.count - 1)) * 7 + 8
+        return min(276, max(120, total))
+    }
+
+    /// 当前最活跃的设备地址：已连接且默认输出 -> 其他已连接 -> 排序首位
+    private var preferredActiveAddress: String? {
+        let devices = state.sortedPairedDevices
+        if let activeOut = devices.first(where: { p in
+            guard p.connected else { return false }
+            let adv = state.matchedNearby(for: p)
+            return state.isDefaultOutput(mac: p.address, names: [p.name, adv?.name ?? ""])
+        }) {
+            return activeOut.address
+        }
+        if let firstConnected = devices.first(where: \.connected) {
+            return firstConnected.address
+        }
+        return devices.first?.address
+    }
+
+    private func ancModes(
+        paired: FfiPairedDevice,
+        adv: FfiHeadphoneState?,
+        native: FfiStatePatch?
+    ) -> [FfiAncMode] {
+        if let caps = adv?.capabilities.noiseControl {
+            return caps.modes.map(\.mode)
+        }
+        if paired.connected, paired.vendorId == 0x004C, native?.noiseControl != nil {
+            return [.off, .noiseCancellation, .transparency]
+        }
+        let low = paired.name.lowercased()
+        if low.contains("redmi") || low.contains("xiaomi") || low.contains("buds") {
+            return [.off, .noiseCancellation, .transparency]
+        }
+        return []
+    }
+
+    private func formatWear(_ w: FfiWearState?) -> String? {
+        guard let w else { return nil }
+        switch (w.leftInEar, w.rightInEar) {
+        case (true?, true?): return "佩戴中"
+        case (true?, false?): return "左耳入耳"
+        case (false?, true?): return "右耳入耳"
+        case (true?, nil), (nil, true?): return "入耳中"
+        case (false?, false?): return "未佩戴"
+        default: return nil
+        }
+    }
+
+    private func formatBattery(_ b: FfiBatteryInfo) -> String {
+        if let s = b.single {
+            return "电量 \(s)%\(b.chargingSingle ? " ⚡" : "")"
+        }
+        let fmt: (UInt8?, Bool) -> String = { v, c in
+            guard let v else { return "-" }
+            return "\(v)%\(c ? "⚡" : "")"
+        }
+        return "左 \(fmt(b.left, b.chargingLeft)) · 右 \(fmt(b.right, b.chargingRight)) · 盒 \(fmt(b.caseBox, b.chargingCase))"
+    }
+}

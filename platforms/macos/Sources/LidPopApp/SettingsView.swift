@@ -16,7 +16,7 @@ final class SettingsWindowController {
         let host = NSHostingController(rootView: view)
         let w = NSWindow(contentViewController: host)
         w.title = "LidPop 设置与校准"
-        w.setContentSize(NSSize(width: 520, height: 520))
+        w.setContentSize(NSSize(width: 680, height: 590))
         w.styleMask = [.titled, .closable, .miniaturizable]
         w.center()
         w.isReleasedWhenClosed = false
@@ -39,21 +39,63 @@ struct SettingsView: View {
     @State private var hostMac: String = ""
     @State private var saveHint: String = ""
 
+    @State private var screenMode: PopupScreenMode = PopupScreenMode.current
+    @State private var isMonitorPaused: Bool = false
+    @State private var frozenSnapshot: [FfiHeadphoneState] = []
+
     @State private var selectedNearbyId: String = ""
     @State private var selectedPairedAddr: String = ""
-    @State private var screenMode: PopupScreenMode = PopupScreenMode.current
+
+    private var monitoredDevices: [FfiHeadphoneState] {
+        isMonitorPaused ? frozenSnapshot : state.sortedNearbyDevices
+    }
 
     var body: some View {
-        TabView(selection: $state.preferredSettingsTab) {
-            calibrationTab
-                .tag(0)
-                .tabItem { Label("近场校准", systemImage: "dot.radiowaves.left.and.right") }
-            bindingsTab
-                .tag(1)
-                .tabItem { Label("设备绑定", systemImage: "link") }
+        VStack(alignment: .leading, spacing: 14) {
+            // 上半区：实时附近信号监测（分区可视化）
+            signalMonitorCard
+
+            // 下半区：双栏卡片化参数布局
+            HStack(alignment: .top, spacing: 14) {
+                thresholdPolicyCard
+                rhythmAndDisplayCard
+            }
+
+            // 轻量偏好与管理入口行
+            preferencesStrip
+
+            Spacer(minLength: 0)
+
+            // 底部常驻操作栏
+            HStack {
+                Text(saveHint.isEmpty ? "参数保存后即时生效，无需重启 LidPop" : saveHint)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(saveHint.contains("失败") ? LidPopPalette.batteryRed : .secondary)
+
+                Spacer()
+
+                Button("恢复默认") {
+                    fastRssi = -46
+                    normalRssi = -56
+                    windowPackets = 3
+                    windowMaxMs = 2500
+                    dismissSecs = 6
+                    cooldownSecs = 25
+                    absenceSecs = 7
+                    saveHint = "已恢复默认参数（点击「保存并热更新」生效）"
+                }
+                .controlSize(.regular)
+
+                Button("保存并热更新") {
+                    saveToRuntime()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+            }
+            .modifier(FocusRingHiddenModifier())
         }
-        .padding(16)
-        .frame(width: 520, height: 550)
+        .padding(18)
+        .frame(width: 680, height: 590)
         .onAppear {
             loadFromRuntime()
             screenMode = PopupScreenMode.current
@@ -63,138 +105,359 @@ struct SettingsView: View {
         .onChange(of: state.preselectedNearbyIdForBinding) { _ in
             applyPreselectedNearby()
         }
+        .sheet(isPresented: $state.showDeviceManagerSheet) {
+            DeviceManagerSheet(
+                state: state,
+                selectedNearbyId: $selectedNearbyId,
+                selectedPairedAddr: $selectedPairedAddr
+            )
+        }
     }
 
-    private var calibrationTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("实时附近信号（点击保存后热更新）")
-                .font(.subheadline.bold())
+    // MARK: - 上半区：实时附近信号监测（分区可视化）
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(state.sortedNearbyDevices, id: \.id) { dev in
-                        let rssi = dev.rssi ?? -100
-                        HStack {
-                            Text(dev.name)
-                                .font(.caption.bold())
-                                .frame(width: 140, alignment: .leading)
-                                .lineLimit(1)
-                            ProgressView(value: Double(max(0, min(100, rssi + 100))), total: 70)
-                                .tint(rssi >= fastRssi ? .green : (rssi >= normalRssi ? .accentColor : .gray))
-                            Text("\(rssi) dBm")
-                                .font(.caption.monospacedDigit())
-                                .frame(width: 58, alignment: .trailing)
+    private var signalMonitorCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isMonitorPaused ? LidPopPalette.batteryAmber : LidPopPalette.batteryGreen)
+                    .frame(width: 7, height: 7)
+                Text("实时附近信号监测")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("(拖动下方阈值可实时预览分区)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                HStack(spacing: 10) {
+                    Label("快弹区 ≥ \(fastRssi)", systemImage: "circle.fill")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(LidPopPalette.batteryGreen)
+                    Label("普通区 ≥ \(normalRssi)", systemImage: "circle.fill")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                Button(isMonitorPaused ? "继续" : "暂停") {
+                    if !isMonitorPaused {
+                        frozenSnapshot = state.sortedNearbyDevices
+                    }
+                    isMonitorPaused.toggle()
+                }
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .buttonStyle(.plain)
+            }
+
+            if monitoredDevices.isEmpty {
+                VStack(spacing: 4) {
+                    Text("暂未检测到附近耳机广播")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text("打开耳机充电盒靠近 Mac，即可在此处看到实时信号强度与触发分区")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 112)
+            } else {
+                ScrollView {
+                    VStack(spacing: 7) {
+                        ForEach(monitoredDevices, id: \.id) { dev in
+                            let rssi = Int(dev.rssi ?? -100)
+                            let zone = zoneMeta(for: rssi)
+                            HStack(spacing: 10) {
+                                Text(dev.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(width: 140, alignment: .leading)
+                                    .lineLimit(1)
+
+                                // 信号条 + 两条阈值参考竖线
+                                SignalZoneBar(
+                                    rssi: rssi,
+                                    fastRssi: fastRssi,
+                                    normalRssi: normalRssi,
+                                    barColor: zone.color
+                                )
+
+                                Text(zone.label)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(zone.color)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(zone.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .frame(width: 40)
+
+                                Text("\(rssi) dBm")
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 56, alignment: .trailing)
+                            }
                         }
                     }
                 }
+                .frame(height: 116)
             }
-            .frame(height: 120)
-            .padding(8)
-            .background(Color.secondary.opacity(0.08))
-            .cornerRadius(8)
+        }
+        .padding(14)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .modifier(FocusRingHiddenModifier())
+    }
 
-            Form {
-                Stepper("强信号快弹阈值: \(fastRssi) dBm", value: $fastRssi, in: -80 ... -20)
-                Stepper("普通触发阈值: \(normalRssi) dBm", value: $normalRssi, in: -90 ... -30)
-                Stepper("普通通道包数: \(windowPackets) 包", value: $windowPackets, in: 1 ... 10)
-                Stepper("确认窗口时长: \(windowMaxMs) ms", value: $windowMaxMs, in: 500 ... 10000, step: 250)
-                Stepper("弹窗自动消失: \(dismissSecs) 秒", value: $dismissSecs, in: 2 ... 30)
-                Stepper("弹窗冷却时间: \(cooldownSecs) 秒", value: $cooldownSecs, in: 5 ... 120)
-                Stepper("离场解锁时间: \(absenceSecs) 秒", value: $absenceSecs, in: 3 ... 30)
-                Picker("弹窗显示屏幕:", selection: $screenMode) {
+    // MARK: - 下半区左卡：信号阈值与确认策略
+
+    private var thresholdPolicyCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Text("信号阈值与确认策略")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("强信号快弹阈值")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Text("\(fastRssi) dBm")
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(LidPopPalette.batteryGreen)
+                }
+                Slider(
+                    value: Binding(
+                        get: { Double(fastRssi) },
+                        set: { newVal in
+                            let v = Int(newVal)
+                            fastRssi = v
+                            if normalRssi > v { normalRssi = v }
+                        }
+                    ),
+                    in: -80 ... -20,
+                    step: 1
+                )
+                .tint(LidPopPalette.batteryGreen)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("普通触发阈值")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Text("\(normalRssi) dBm")
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Color.accentColor)
+                }
+                Slider(
+                    value: Binding(
+                        get: { Double(normalRssi) },
+                        set: { newVal in
+                            let v = Int(newVal)
+                            normalRssi = v
+                            if fastRssi < v { fastRssi = v }
+                        }
+                    ),
+                    in: -90 ... -30,
+                    step: 1
+                )
+            }
+
+            Divider().opacity(0.5)
+
+            CompactStepperRow(
+                title: "普通通道包数",
+                valueText: "\(windowPackets) 包",
+                canDecrement: windowPackets > 1,
+                canIncrement: windowPackets < 10,
+                onDecrement: { windowPackets = max(1, windowPackets - 1) },
+                onIncrement: { windowPackets = min(10, windowPackets + 1) }
+            )
+
+            CompactStepperRow(
+                title: "确认窗口时长",
+                valueText: "\(windowMaxMs) ms",
+                canDecrement: windowMaxMs > 500,
+                canIncrement: windowMaxMs < 10000,
+                onDecrement: { windowMaxMs = max(500, windowMaxMs - 250) },
+                onIncrement: { windowMaxMs = min(10000, windowMaxMs + 250) }
+            )
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .modifier(FocusRingHiddenModifier())
+    }
+
+    // MARK: - 下半区右卡：弹窗节奏与显示偏好
+
+    private var rhythmAndDisplayCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Text("弹窗节奏与显示偏好")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            CompactStepperRow(
+                title: "弹窗自动消失",
+                valueText: "\(dismissSecs) 秒",
+                canDecrement: dismissSecs > 2,
+                canIncrement: dismissSecs < 30,
+                onDecrement: { dismissSecs = max(2, dismissSecs - 1) },
+                onIncrement: { dismissSecs = min(30, dismissSecs + 1) }
+            )
+
+            CompactStepperRow(
+                title: "弹窗冷却时间",
+                valueText: "\(cooldownSecs) 秒",
+                canDecrement: cooldownSecs > 5,
+                canIncrement: cooldownSecs < 120,
+                onDecrement: { cooldownSecs = max(5, cooldownSecs - 1) },
+                onIncrement: { cooldownSecs = min(120, cooldownSecs + 1) }
+            )
+
+            CompactStepperRow(
+                title: "离场解锁时间",
+                valueText: "\(absenceSecs) 秒",
+                canDecrement: absenceSecs > 3,
+                canIncrement: absenceSecs < 30,
+                onDecrement: { absenceSecs = max(3, absenceSecs - 1) },
+                onIncrement: { absenceSecs = min(30, absenceSecs + 1) }
+            )
+
+            Divider().opacity(0.5)
+
+            HStack {
+                Text("弹窗显示屏幕")
+                    .font(.system(size: 12))
+                Spacer()
+                Picker("", selection: $screenMode) {
                     ForEach(PopupScreenMode.allCases) { m in
                         Text(m.title).tag(m)
                     }
                 }
+                .labelsHidden()
+                .frame(width: 138)
                 .onChange(of: screenMode) { newMode in
                     PopupScreenMode.current = newMode
                 }
-                TextField("本机蓝牙地址（可选）:", text: $hostMac)
             }
 
             HStack {
-                if !saveHint.isEmpty {
-                    Text(saveHint).font(.caption).foregroundColor(.secondary)
-                }
+                Text("本机蓝牙地址")
+                    .font(.system(size: 12))
                 Spacer()
-                Button("恢复默认") {
-                    fastRssi = -46
-                    normalRssi = -56
-                    windowPackets = 3
-                    windowMaxMs = 2500
-                    dismissSecs = 6
-                    cooldownSecs = 25
-                    absenceSecs = 7
-                }
-                Button("保存并热更新") {
-                    saveToRuntime()
-                }
-                .buttonStyle(.borderedProminent)
+                TextField("可选（如 aa:bb:cc）", text: $hostMac)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5).monospaced())
+                    .frame(width: 138)
             }
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .modifier(FocusRingHiddenModifier())
     }
 
-    private var bindingsTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("手动绑定（解决改名耳机或同款多副区分）")
-                    .font(.subheadline.bold())
-                Text("像自定义名称的 Beats / AirPods，绑定一次就能关联实时电量并一键切输出")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+    // MARK: - 轻量偏好与管理入口行
+
+    private var preferencesStrip: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 5) {
+                Text("菜单栏:")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { state.menuBarDisplayStyle },
+                        set: { state.setMenuBarDisplayStyle($0) }
+                    )
+                ) {
+                    ForEach(MenuBarDisplayStyle.allCases) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
             }
 
-            HStack {
-                Picker("广播设备", selection: $selectedNearbyId) {
-                    Text("请选择…").tag("")
-                    ForEach(state.sortedNearbyDevices, id: \.id) { d in
-                        Text("\(d.name) (\(d.rssi.map { "\($0)dBm" } ?? "-"))").tag(d.id)
+            HStack(spacing: 5) {
+                Text("动效:")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { state.motionPreference },
+                        set: { state.setMotionPreference($0) }
+                    )
+                ) {
+                    ForEach(MotionPreference.allCases) { pref in
+                        Text(pref.title).tag(pref)
                     }
                 }
-                Picker("系统已配对", selection: $selectedPairedAddr) {
-                    Text("请选择…").tag("")
-                    ForEach(state.sortedPairedDevices, id: \.address) { p in
-                        Text(p.name).tag(p.address)
-                    }
-                }
-                Button("绑定") {
-                    guard !selectedNearbyId.isEmpty,
-                          let paired = state.pairedDevices.first(where: { $0.address == selectedPairedAddr }) else {
-                        return
-                    }
-                    state.bindDevice(deviceId: selectedNearbyId, pairedAddress: paired.address, pairedName: paired.name)
-                }
-                .disabled(selectedNearbyId.isEmpty || selectedPairedAddr.isEmpty)
+                .labelsHidden()
+                .fixedSize()
             }
 
-            Divider()
+            Toggle(
+                "投屏防打扰",
+                isOn: Binding(
+                    get: { state.quietDuringPresentation },
+                    set: { state.setQuietDuringPresentation($0) }
+                )
+            )
+            .font(.system(size: 11.5))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .toggleStyle(.checkbox)
 
-            Text("已保存绑定 (\(state.bindings.count))")
-                .font(.subheadline.bold())
+            Spacer(minLength: 4)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(state.bindings, id: \.deviceId) { b in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(b.pairedName).font(.callout.bold())
-                                Text("\(b.deviceId) ↔ \(b.pairedAddress)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Button("解绑") {
-                                state.unbindDevice(deviceId: b.deviceId)
-                            }
-                            .controlSize(.small)
-                        }
-                        .padding(6)
-                        .background(Color.secondary.opacity(0.08))
-                        .cornerRadius(6)
-                    }
+            let managerCount = state.bindings.count + state.ignoredDeviceIds.count
+            Button {
+                state.showDeviceManagerSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "link")
+                    Text(managerCount > 0 ? "绑定与忽略 (\(managerCount))" : "绑定与忽略")
                 }
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .frame(height: 260)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .modifier(FocusRingHiddenModifier())
+    }
+
+    // MARK: - 辅助逻辑
+
+    private func zoneMeta(for rssi: Int) -> (label: String, color: Color) {
+        if rssi >= fastRssi {
+            return ("快弹", LidPopPalette.batteryGreen)
+        } else if rssi >= normalRssi {
+            return ("触发", Color.accentColor)
+        } else {
+            return ("忽略", Color.secondary)
         }
     }
 
@@ -230,6 +493,223 @@ struct SettingsView: View {
             localHostMac: hostMac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : hostMac,
             emitDiagnosticPackets: false
         )
-        saveHint = state.saveConfig(cfg) ? "已热更新并保存" : "保存失败，请检查 MAC 格式"
+        saveHint = state.saveConfig(cfg) ? "已保存并热更新至近场引擎" : "保存失败，请检查 MAC 地址格式"
+    }
+}
+
+// MARK: - 可视化信号条（带两条阈值参考竖线）
+
+private struct SignalZoneBar: View {
+    let rssi: Int
+    let fastRssi: Int
+    let normalRssi: Int
+    let barColor: Color
+
+    private let minRssi: Double = -85
+    private let maxRssi: Double = -30
+
+    private func ratio(for dbm: Int) -> CGFloat {
+        let clamped = min(maxRssi, max(minRssi, Double(dbm)))
+        return CGFloat((clamped - minRssi) / (maxRssi - minRssi))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let fillW = max(4, w * ratio(for: rssi))
+            let normalX = w * ratio(for: normalRssi)
+            let fastX = w * ratio(for: fastRssi)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 6)
+
+                Capsule()
+                    .fill(barColor.opacity(0.88))
+                    .frame(width: fillW, height: 6)
+                    .animation(LidPopMotion.easeDampingFast, value: fillW)
+                    .animation(LidPopMotion.easeDampingFast, value: barColor)
+
+                // 普通触发阈值参考竖线（蓝）
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.85))
+                    .frame(width: 1.5, height: 14)
+                    .offset(x: normalX)
+
+                // 快弹阈值参考竖线（绿）
+                Rectangle()
+                    .fill(LidPopPalette.batteryGreen.opacity(0.90))
+                    .frame(width: 1.5, height: 14)
+                    .offset(x: fastX)
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .frame(height: 16)
+    }
+}
+
+// MARK: - 紧凑型步进器行
+
+private struct CompactStepperRow: View {
+    let title: String
+    let valueText: String
+    let canDecrement: Bool
+    let canIncrement: Bool
+    let onDecrement: () -> Void
+    let onIncrement: () -> Void
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12))
+            Spacer()
+            HStack(spacing: 8) {
+                Button(action: onDecrement) {
+                    Image(systemName: "minus")
+                        .font(.system(size: 10, weight: .bold))
+                        .frame(width: 20, height: 20)
+                        .background(Color.primary.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canDecrement)
+                .opacity(canDecrement ? 1 : 0.4)
+
+                Text(valueText)
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .frame(minWidth: 56, alignment: .center)
+
+                Button(action: onIncrement) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .bold))
+                        .frame(width: 20, height: 20)
+                        .background(Color.primary.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canIncrement)
+                .opacity(canIncrement ? 1 : 0.4)
+            }
+        }
+        .modifier(FocusRingHiddenModifier())
+    }
+}
+
+// MARK: - 绑定与忽略设备管理 Sheet
+
+private struct DeviceManagerSheet: View {
+    @ObservedObject var state: AppState
+    @Binding var selectedNearbyId: String
+    @Binding var selectedPairedAddr: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("设备绑定与忽略列表")
+                    .font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Button("完成") {
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            // 手动绑定改名耳机
+            VStack(alignment: .leading, spacing: 8) {
+                Text("手动绑定（解决自定义改名耳机或同款多副区分）")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Picker("广播设备", selection: $selectedNearbyId) {
+                        Text("选择广播设备…").tag("")
+                        ForEach(state.sortedNearbyDevices, id: \.id) { d in
+                            Text("\(d.name) (\(d.rssi.map { "\($0)dBm" } ?? "-"))").tag(d.id)
+                        }
+                    }
+                    Picker("系统已配对", selection: $selectedPairedAddr) {
+                        Text("选择已配对…").tag("")
+                        ForEach(state.sortedPairedDevices, id: \.address) { p in
+                            Text(p.name).tag(p.address)
+                        }
+                    }
+                    Button("绑定") {
+                        guard !selectedNearbyId.isEmpty,
+                              let paired = state.pairedDevices.first(where: { $0.address == selectedPairedAddr }) else {
+                            return
+                        }
+                        state.bindDevice(deviceId: selectedNearbyId, pairedAddress: paired.address, pairedName: paired.name)
+                    }
+                    .disabled(selectedNearbyId.isEmpty || selectedPairedAddr.isEmpty)
+                }
+
+                if !state.bindings.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 5) {
+                            ForEach(state.bindings, id: \.deviceId) { b in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(b.pairedName).font(.system(size: 12, weight: .semibold))
+                                        Text("\(b.deviceId) ↔ \(b.pairedAddress)")
+                                            .font(.system(size: 10).monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("解绑") {
+                                        state.unbindDevice(deviceId: b.deviceId)
+                                    }
+                                    .controlSize(.mini)
+                                }
+                                .padding(6)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 110)
+                }
+            }
+
+            Divider()
+
+            // 已忽略的陌生设备黑名单
+            VStack(alignment: .leading, spacing: 8) {
+                Text("已忽略设备 (\(state.ignoredDeviceIds.count))")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                if state.ignoredDeviceIds.isEmpty {
+                    Text("暂无已忽略设备。在弹窗右上角菜单或附近广播中可一键忽略陌生耳机。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 5) {
+                            ForEach(Array(state.ignoredDeviceIds).sorted(), id: \.self) { devId in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(state.ignoredDeviceNames[devId] ?? devId)
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text(devId)
+                                            .font(.system(size: 10).monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("恢复弹窗") {
+                                        state.unignoreDevice(id: devId)
+                                    }
+                                    .controlSize(.mini)
+                                }
+                                .padding(6)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 120)
+                }
+            }
+        }
+        .padding(18)
+        .frame(width: 500, height: 390)
     }
 }

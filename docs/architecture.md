@@ -53,7 +53,7 @@ LidPop/
 │   ├── Resources/Info.plist
 │   └── Sources/
 │       ├── HalBridge/                 # IOBluetooth / CoreAudio / IORegistry / 文件日志
-│       ├── LidPopApp/                 # 菜单栏、无焦点悬浮面板、设置与校准窗口
+│       ├── LidPopApp/                 # 菜单栏(MenuBarPopoverView)、无焦点悬浮窗(PopupPanel/PopupCardView)、3D舞台(HeadphoneStageView)、校准页(SettingsView)、Token(DesignTokens)与状态(AppState)
 │       ├── LidPopFFI/                 # 构建脚本生成的 Swift 绑定（Git 忽略）
 │       └── LidPopFFIHeaders/          # C 头文件与 modulemap（构建时生成）
 ├── scripts/
@@ -76,6 +76,11 @@ LidPop/
 
 ### 3.3 Sans-I/O 驱动与回放测试
 协议驱动本身不碰 socket 或异步 I/O，只实现「输入字节流 -> 输出指令帧 / 状态补丁」。这样每一家耳机的握手、鉴权、拆包和电量解析都能直接用脱敏样本做离线单元测试，不依赖真机就能跑 CI。
+
+### 3.4 macOS 交互与状态同步
+- **低频主舞台与倒计时隔离**：弹窗内 `ActivePopupModel` 只承接设备与弹出状态，把 50ms 倒计时隔离进 `PopupCountdownModel`，避免高频刷新打断动画事务；3D 掀盖、头戴式展开与 60fps 声学波纹交由引用型 `StageAnimator` / `AcousticWaveDriver` 驱动，弹窗收起即停表，后台零空转。
+- **悬停交互与防打扰**：`TrackingVisualEffectView` 在非激活 `NSPanel` 上持续追踪鼠标移入/移动/移出，悬停时冻结自动收起倒计时并呈现轻量 3D 视差；接入 `PresentationGuard` 在镜像投屏或前台全屏演示时自动静默，同时支持陌生设备忽略名单与独立于系统的应用内动效开关（`MotionPreference`）。
+- **降噪防闪烁与静默同步**：切换降噪时启用带代际号的 2.5 秒保护窗口（`PendingNoiseSwitch`），屏蔽硬件生效前到达的旧广播回弹；设备刚连上刷新时，Apple/Beats 查 CoreAudio `'lstm'`，小米等经典蓝牙通过 `ensure_control_session_quietly` 静默建链握手拉取初始降噪态。
 
 ## 4. 后续演进方向
 - **声明式插件体系**：把广播特征、电量偏移、RCSP/RFCOMM 指令模板逐步下沉到 JSON Manifest，让社区给常见新机型做适配时不需要改 Rust 核心代码；
