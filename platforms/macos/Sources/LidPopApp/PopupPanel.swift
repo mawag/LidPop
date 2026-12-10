@@ -113,15 +113,18 @@ final class ActivePopupModel: ObservableObject {
 
     func prepareForShow(device: FfiHeadphoneState) {
         self.device = device
+        self.isPresented = false
         self.isHoveredForParallax = false
         self.hoverNormalizedPoint = .zero
     }
 
-    func beginPresentation(device: FfiHeadphoneState, autoDismissSecs: Int, onTimeout: @escaping (String) -> Void) {
-        self.device = device
+    func beginPresentation(device: FfiHeadphoneState? = nil, autoDismissSecs: Int, onTimeout: @escaping (String) -> Void) {
+        if let device {
+            self.device = device
+        }
         self.isPresented = true
         self.appearanceToken &+= 1
-        countdown.start(deviceId: device.id, autoDismissSecs: autoDismissSecs, onTimeout: onTimeout)
+        countdown.start(deviceId: self.device.id, autoDismissSecs: autoDismissSecs, onTimeout: onTimeout)
     }
 
     func updateDevice(_ newDevice: FfiHeadphoneState) {
@@ -314,9 +317,10 @@ final class PopupWindowController {
         }
 
         // 窗口已上屏并开始淡入（60ms 后）再触发 3D 开盖时间轴与倒计时，确保用户完整看到掀盖与耳机升起
+        // 不再传入 60ms 前捕获的旧 device，避免覆盖期间实时广播到达的最新电量等状态
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self, weak model] in
             guard let self, let model, self.animationGeneration == expectedGen else { return }
-            model.beginPresentation(device: device, autoDismissSecs: autoDismissSecs) { [weak self] devId in
+            model.beginPresentation(device: nil, autoDismissSecs: autoDismissSecs) { [weak self] devId in
                 self?.handleLocalTimeout(deviceId: devId)
             }
         }

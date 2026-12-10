@@ -278,7 +278,7 @@ struct PopupCardView: View {
             OverEarBatteryWideCard(
                 percent: device.battery.single,
                 charging: device.battery.chargingSingle,
-                appearanceToken: model.appearanceToken,
+                isPresented: model.isPresented,
                 reduceMotion: reduceMotion
             )
         } else {
@@ -292,7 +292,7 @@ struct PopupCardView: View {
                     percent: device.battery.left,
                     charging: device.battery.chargingLeft,
                     dimmed: leftDimmed,
-                    appearanceToken: model.appearanceToken,
+                    isPresented: model.isPresented,
                     reduceMotion: reduceMotion
                 )
                 BatteryRingTile(
@@ -300,7 +300,7 @@ struct PopupCardView: View {
                     percent: device.battery.right,
                     charging: device.battery.chargingRight,
                     dimmed: rightDimmed,
-                    appearanceToken: model.appearanceToken,
+                    isPresented: model.isPresented,
                     reduceMotion: reduceMotion
                 )
                 BatteryRingTile(
@@ -308,7 +308,7 @@ struct PopupCardView: View {
                     percent: device.battery.caseBox,
                     charging: device.battery.chargingCase,
                     dimmed: false,
-                    appearanceToken: model.appearanceToken,
+                    isPresented: model.isPresented,
                     reduceMotion: reduceMotion
                 )
             }
@@ -454,14 +454,17 @@ private struct BatteryRingTile: View {
     let percent: UInt8?
     let charging: Bool
     let dimmed: Bool
-    let appearanceToken: Int
+    let isPresented: Bool
     let reduceMotion: Bool
-
-    @State private var animatedProgress: CGFloat = 0
 
     private var targetProgress: CGFloat {
         guard let p = percent else { return 0 }
         return CGFloat(min(100, Int(p))) / 100.0
+    }
+
+    /// 圆环进度直接由当前电量与呈现状态派生，避免与文本状态脱节
+    private var displayedProgress: CGFloat {
+        (reduceMotion || isPresented) ? targetProgress : 0
     }
 
     private var ringColor: Color {
@@ -474,9 +477,13 @@ private struct BatteryRingTile: View {
                 Circle()
                     .stroke(Color.primary.opacity(0.10), lineWidth: 3.8)
                 Circle()
-                    .trim(from: 0, to: animatedProgress)
+                    .trim(from: 0, to: displayedProgress)
                     .stroke(ringColor, style: StrokeStyle(lineWidth: 3.8, lineCap: .round))
                     .rotationEffect(.degrees(-90))
+                    .animation(
+                        (reduceMotion || !isPresented) ? nil : LidPopMotion.easeDampingRing,
+                        value: displayedProgress
+                    )
 
                 Text(percent.map { "\($0)%" } ?? "-")
                     .font(.system(size: 11, weight: .bold).monospacedDigit())
@@ -499,24 +506,6 @@ private struct BatteryRingTile: View {
         .padding(.vertical, 10)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .opacity(dimmed ? 0.45 : 1.0)
-        .onAppear { drawRing(reset: true) }
-        .onChange(of: appearanceToken) { _ in drawRing(reset: true) }
-        .onChange(of: percent) { _ in drawRing(reset: false) }
-    }
-
-    private func drawRing(reset: Bool) {
-        if reduceMotion {
-            animatedProgress = targetProgress
-            return
-        }
-        if reset {
-            animatedProgress = 0
-        }
-        DispatchQueue.main.async {
-            withAnimation(LidPopMotion.easeDampingRing) {
-                animatedProgress = targetProgress
-            }
-        }
     }
 }
 
@@ -525,14 +514,17 @@ private struct BatteryRingTile: View {
 private struct OverEarBatteryWideCard: View {
     let percent: UInt8?
     let charging: Bool
-    let appearanceToken: Int
+    let isPresented: Bool
     let reduceMotion: Bool
-
-    @State private var animatedProgress: CGFloat = 0
 
     private var targetProgress: CGFloat {
         guard let p = percent else { return 0 }
         return CGFloat(min(100, Int(p))) / 100.0
+    }
+
+    /// 圆环与进度条直接由当前电量与呈现状态派生，避免与文本状态脱节
+    private var displayedProgress: CGFloat {
+        (reduceMotion || isPresented) ? targetProgress : 0
     }
 
     private var ringColor: Color {
@@ -545,9 +537,13 @@ private struct OverEarBatteryWideCard: View {
                 Circle()
                     .stroke(Color.primary.opacity(0.10), lineWidth: 4.2)
                 Circle()
-                    .trim(from: 0, to: animatedProgress)
+                    .trim(from: 0, to: displayedProgress)
                     .stroke(ringColor, style: StrokeStyle(lineWidth: 4.2, lineCap: .round))
                     .rotationEffect(.degrees(-90))
+                    .animation(
+                        (reduceMotion || !isPresented) ? nil : LidPopMotion.easeDampingRing,
+                        value: displayedProgress
+                    )
                 Text(percent.map { "\($0)%" } ?? "-")
                     .font(.system(size: 12, weight: .bold).monospacedDigit())
                     .modifier(NumericContentModifier())
@@ -576,7 +572,11 @@ private struct OverEarBatteryWideCard: View {
                             .fill(Color.primary.opacity(0.08))
                         Capsule()
                             .fill(ringColor.opacity(0.85))
-                            .frame(width: geo.size.width * animatedProgress)
+                            .frame(width: geo.size.width * displayedProgress)
+                            .animation(
+                                (reduceMotion || !isPresented) ? nil : LidPopMotion.easeDampingRing,
+                                value: displayedProgress
+                            )
                     }
                 }
                 .frame(height: 5)
@@ -585,23 +585,5 @@ private struct OverEarBatteryWideCard: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .onAppear { drawRing(reset: true) }
-        .onChange(of: appearanceToken) { _ in drawRing(reset: true) }
-        .onChange(of: percent) { _ in drawRing(reset: false) }
-    }
-
-    private func drawRing(reset: Bool) {
-        if reduceMotion {
-            animatedProgress = targetProgress
-            return
-        }
-        if reset {
-            animatedProgress = 0
-        }
-        DispatchQueue.main.async {
-            withAnimation(LidPopMotion.easeDampingRing) {
-                animatedProgress = targetProgress
-            }
-        }
     }
 }
