@@ -16,7 +16,9 @@
 - [x] **固定 Rust 工具链**（2026-12-10）
   新增 `rust-toolchain.toml`（1.96.0），CI 和 Release 都用 `rustup toolchain install` 读它，版本只维护一处。升级时改这一个文件，并确认 `clippy -D warnings` 仍然零告警。
   `.github/workflows/ci.yml` 加 `cargo fmt --check` 和 `cargo clippy ... -- -D warnings`。必须排在前两项之后，否则 CI 当场变红。
-- [ ] **App 图标**：补 `.icns`，`Info.plist` 加 `CFBundleIconFile`（现在 `Resources/` 下只有 Info.plist）。
+- [x] **App 图标**（2026-12-10）：源文件 `platforms/macos/Resources/AppIcon.svg`（Midnight 主题），`scripts/generate-app-icon.sh` 生成 `AppIcon.icns`（只用系统自带工具），`Info.plist` 已加 `CFBundleIconFile`，构建脚本会拷进 `.app`。
+  生成时按 Apple 图标模板套了圆角并留边，因为 macOS 13～15 不会给方形图标自动套圆角。
+  另外 3 套配色（Titanium / Studio / HiFi）、运行时切换图标、菜单栏单色模板图标这次没做：切换图标要用 `NSWorkspace.setIcon(forFile:)` 往 `.app` 里写文件，可能破坏 ad-hoc 签名（没实测）；菜单栏现在是 `MenuBarExtra` 加电量角标，换图标是另一个设计决定。
 - [x] **开机自启**（2026-12-10）：`LoginItem.swift` 封装 `SMAppService.mainApp`，开关在设置页底部栏，状态直接读系统。
   2026-12-10 真机验证：ad-hoc 签名下勾选后系统状态直接变 `enabled`，不需要再去系统设置里允许；取消勾选后变回 `disabled`。
   还没验证的：重启后是否真的自启，以及从 `/Applications` 安装（而不是 `target/`）时的表现。「需要允许」的橙色提示分支这次没触发到。

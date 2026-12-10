@@ -70,6 +70,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$SWIFT_BIN" "$APP/Contents/MacOS/LidPopApp"
 cp "$MAC_DIR/Resources/Info.plist" "$APP/Contents/Info.plist"
+cp "$MAC_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 # 从 Cargo.toml 读取统一版本号写入 Info.plist
 APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)"

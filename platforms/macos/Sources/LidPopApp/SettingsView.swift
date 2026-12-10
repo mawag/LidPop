@@ -12,7 +12,9 @@ final class SettingsWindowController {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let view = SettingsView(state: state)
+        let view = SettingsView(state: state, onClose: { [weak self] in
+            self?.window?.close()
+        })
         let host = NSHostingController(rootView: view)
         let w = NSWindow(contentViewController: host)
         w.title = "LidPop 设置与校准"
@@ -28,6 +30,8 @@ final class SettingsWindowController {
 
 struct SettingsView: View {
     @ObservedObject var state: AppState
+    /// 保存成功后关闭设置窗口，由窗口控制器传入
+    let onClose: () -> Void
 
     @State private var fastRssi: Int = -46
     @State private var normalRssi: Int = -56
@@ -84,12 +88,15 @@ struct SettingsView: View {
                     dismissSecs = 6
                     cooldownSecs = 25
                     absenceSecs = 7
-                    saveHint = "已恢复默认参数（点击「保存并热更新」生效）"
+                    saveHint = "已恢复默认参数（点击「保存」生效）"
                 }
                 .controlSize(.regular)
 
-                Button("保存并热更新") {
-                    saveToRuntime()
+                Button("保存") {
+                    // 失败时留在窗口里，让底部红字提示能被看到
+                    if saveToRuntime() {
+                        onClose()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -454,7 +461,7 @@ struct SettingsView: View {
 
     // MARK: - 开机自启
 
-    /// 立即生效，不走「保存并热更新」；失败信息复用底部提示（含“失败”会变红）
+    /// 立即生效，不走「保存」；失败信息复用底部提示（含“失败”会变红）
     private var launchAtLoginToggle: some View {
         HStack(spacing: 4) {
             Toggle(
@@ -514,7 +521,8 @@ struct SettingsView: View {
         hostMac = cfg.localHostMac ?? ""
     }
 
-    private func saveToRuntime() {
+    /// 保存并热更新到近场引擎。成功返回 true，失败返回 false 并在底部提示里写明原因。
+    private func saveToRuntime() -> Bool {
         let cfg = FfiAppConfig(
             proximity: FfiProximityConfig(
                 fastTriggerRssiDbm: Int16(fastRssi),
@@ -528,7 +536,13 @@ struct SettingsView: View {
             localHostMac: hostMac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : hostMac,
             emitDiagnosticPackets: false
         )
-        saveHint = state.saveConfig(cfg) ? "已保存并热更新至近场引擎" : "保存失败，请检查 MAC 地址格式"
+        guard state.saveConfig(cfg) else {
+            saveHint = "保存失败，请检查 MAC 地址格式"
+            return false
+        }
+        // 成功后窗口会关掉，清空提示，免得下次打开还挂着上一次的状态
+        saveHint = ""
+        return true
     }
 }
 
