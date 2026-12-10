@@ -271,7 +271,11 @@ impl ProximityEngine {
         let is_new_track = !self.tracks.contains_key(&dev_id);
         let absence_ms_for_log = self.effective_absence_ms();
 
-        let was_absent = self.tracks.get(&dev_id).map(|t| !t.present).unwrap_or(false);
+        let was_absent = self
+            .tracks
+            .get(&dev_id)
+            .map(|t| !t.present)
+            .unwrap_or(false);
 
         if let Some(track) = self.tracks.get_mut(&dev_id) {
             track.merge_adv(info, ts, &self.config);
@@ -1205,9 +1209,9 @@ mod tests {
 
         // 明确合盖：必须推送 DeviceUpdated（修复 G4），且之后再开盖能重新弹窗
         let ev_close = eng.handle_packet(&mock_lid_pkt(21_000, Some(false), -42));
-        assert!(ev_close
-            .iter()
-            .any(|e| matches!(e, EngineEvent::DeviceUpdated { device } if device.lid_open == Some(false))));
+        assert!(ev_close.iter().any(
+            |e| matches!(e, EngineEvent::DeviceUpdated { device } if device.lid_open == Some(false))
+        ));
 
         let ev_reopen = eng.handle_packet(&mock_lid_pkt(22_000, Some(true), -42));
         assert!(ev_reopen

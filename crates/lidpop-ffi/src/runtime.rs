@@ -104,16 +104,16 @@ fn apply_patch_and_notify(
             if let Some(paired) = paired_hint.or(owned_paired.as_deref()) {
                 let resolved_id = {
                     let st = store.lock().unwrap();
-                    devices.into_iter().find_map(|dev| {
-                        match st.resolve(&dev, paired) {
+                    devices
+                        .into_iter()
+                        .find_map(|dev| match st.resolve(&dev, paired) {
                             BindingResolution::Matched(p)
                                 if normalize_mac(&p.address) == norm_mac =>
                             {
                                 Some(dev.id)
                             }
                             _ => None,
-                        }
-                    })
+                        })
                 };
                 if let Some(dev_id) = resolved_id {
                     debug!("通过 BindingStore 解析补丁目标 addr={address} -> dev={dev_id}");
