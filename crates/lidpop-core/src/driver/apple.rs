@@ -82,14 +82,20 @@ fn capabilities_for(model: AppleModel) -> DeviceCapabilities {
             toggles: vec![],
             control_transport: transport,
         },
-        AppleModel::AirPodsMax | AppleModel::BeatsStudio3 | AppleModel::BeatsSoloPro => DeviceCapabilities {
-            form_factor: FormFactor::OverEarSingle,
-            has_lid_event: false,
-            has_wear_detection: false,
-            noise_control: anc_capability(&[AncMode::Off, AncMode::NoiseCancellation, AncMode::Transparency]),
-            toggles: vec![],
-            control_transport: transport,
-        },
+        AppleModel::AirPodsMax | AppleModel::BeatsStudio3 | AppleModel::BeatsSoloPro => {
+            DeviceCapabilities {
+                form_factor: FormFactor::OverEarSingle,
+                has_lid_event: false,
+                has_wear_detection: false,
+                noise_control: anc_capability(&[
+                    AncMode::Off,
+                    AncMode::NoiseCancellation,
+                    AncMode::Transparency,
+                ]),
+                toggles: vec![],
+                control_transport: transport,
+            }
+        }
         AppleModel::PowerbeatsPro | AppleModel::Unknown(_) => DeviceCapabilities {
             form_factor: FormFactor::TwsWithCase,
             has_lid_event: false,
@@ -141,7 +147,11 @@ impl AdvertisementParser for AppleDriver {
             name: p.model.display_name(),
             model_id: Some(format!("0x{:04X}", p.model_raw)),
             lid_open: None,
-            lid_counter: if caps.has_lid_event { Some(p.lid_byte) } else { None },
+            lid_counter: if caps.has_lid_event {
+                Some(p.lid_byte)
+            } else {
+                None
+            },
             battery,
             wear: None,
             capabilities: caps,
@@ -164,7 +174,10 @@ pub struct AppleAapSession {
 
 impl AppleAapSession {
     pub fn new() -> Self {
-        Self { buf: Vec::new(), ready: false }
+        Self {
+            buf: Vec::new(),
+            ready: false,
+        }
     }
 }
 
@@ -238,7 +251,9 @@ impl ControlSession for AppleAapSession {
                 }
                 match encode_listening_mode(&mode) {
                     Some(frame) => vec![DriverOutput::Send(frame)],
-                    None => vec![DriverOutput::Error(DriverError::Unsupported(format!("{mode:?}")))],
+                    None => vec![DriverOutput::Error(DriverError::Unsupported(format!(
+                        "{mode:?}"
+                    )))],
                 }
             }
             DeviceCommand::SetToggle { key, enabled } => {
@@ -282,7 +297,10 @@ mod tests {
     #[test]
     fn beats_广播解析() {
         let info = AppleDriver
-            .parse(&包("071901172000088007070404550f0faabbcc0000000000905cdbb2", "p1"))
+            .parse(&包(
+                "071901172000088007070404550f0faabbcc0000000000905cdbb2",
+                "p1",
+            ))
             .unwrap();
         assert_eq!(info.name, "Beats Studio Pro");
         assert_eq!(info.battery.single, Some(85));
@@ -293,7 +311,10 @@ mod tests {
         assert_eq!(info.capabilities.form_factor, FormFactor::OverEarSingle);
 
         let charging = AppleDriver
-            .parse(&包("071901172000089001070404d50f0faabbcc000000000017b3b038", "p1"))
+            .parse(&包(
+                "071901172000089001070404d50f0faabbcc000000000017b3b038",
+                "p1",
+            ))
             .unwrap();
         assert!(charging.battery.charging_single);
     }
@@ -302,9 +323,17 @@ mod tests {
     fn airpods2_无降噪能力() {
         // 手工构造：左 8 右 7 盒 5，status 0x20 不翻转
         let info = AppleDriver
-            .parse(&包("07190 10f20 20 78 05 04 00".replace(' ', "").as_str(), "p"))
+            .parse(&包(
+                "07190 10f20 20 78 05 04 00".replace(' ', "").as_str(),
+                "p",
+            ))
             .unwrap_or_else(|| {
-                AppleDriver.parse(&包("0719010f2020780504000000000000000000000000000000", "p")).unwrap()
+                AppleDriver
+                    .parse(&包(
+                        "0719010f2020780504000000000000000000000000000000",
+                        "p",
+                    ))
+                    .unwrap()
             });
         assert!(info.capabilities.noise_control.is_none());
         assert_eq!(info.battery.left, Some(80));
@@ -324,7 +353,10 @@ mod tests {
         assert_eq!(open, vec![DriverOutput::Send(AAP_HANDSHAKE.to_vec())]);
         // 没握手前不让发指令
         assert_eq!(
-            s.command(DeviceCommand::SetNoiseMode { mode: AncMode::Transparency, level: None }),
+            s.command(DeviceCommand::SetNoiseMode {
+                mode: AncMode::Transparency,
+                level: None
+            }),
             vec![DriverOutput::Error(DriverError::NotReady)]
         );
         // 握手应答分两段到，收到后下发特性开启 + 通知订阅 + Ready
@@ -337,10 +369,15 @@ mod tests {
                 DriverOutput::Ready,
             ]
         );
-        let out = s.command(DeviceCommand::SetNoiseMode { mode: AncMode::Transparency, level: None });
+        let out = s.command(DeviceCommand::SetNoiseMode {
+            mode: AncMode::Transparency,
+            level: None,
+        });
         assert_eq!(
             out,
-            vec![DriverOutput::Send(vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x03, 0, 0, 0])]
+            vec![DriverOutput::Send(vec![
+                0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x03, 0, 0, 0
+            ])]
         );
         let ca = s.command(DeviceCommand::SetToggle {
             key: "conversation_awareness".into(),
@@ -348,7 +385,9 @@ mod tests {
         });
         assert_eq!(
             ca,
-            vec![DriverOutput::Send(vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x28, 0x01, 0, 0, 0])]
+            vec![DriverOutput::Send(vec![
+                0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x28, 0x01, 0, 0, 0
+            ])]
         );
     }
 
@@ -356,14 +395,16 @@ mod tests {
     fn aap_降噪与电量入耳回报解析() {
         let mut s = AppleAapSession::new();
         let out = s.on_bytes(&[
-            0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x02, 0, 0, 0,
-            0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x01,
-            0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 90, 0x02, 0x00,
+            0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x02, 0, 0, 0, 0x04, 0x00, 0x04, 0x00, 0x06,
+            0x00, 0x00, 0x01, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 90, 0x02, 0x00,
         ]);
         assert_eq!(out.len(), 3);
         match &out[0] {
             DriverOutput::StateChanged(p) => {
-                assert_eq!(p.noise_control.as_ref().unwrap().mode, AncMode::NoiseCancellation)
+                assert_eq!(
+                    p.noise_control.as_ref().unwrap().mode,
+                    AncMode::NoiseCancellation
+                )
             }
             o => panic!("意外输出: {o:?}"),
         }

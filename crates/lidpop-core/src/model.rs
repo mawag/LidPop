@@ -132,7 +132,11 @@ pub struct ModeCapability {
 impl ModeCapability {
     /// 只有模式、没有等级和子开关的简单能力
     pub fn simple(mode: AncMode) -> Self {
-        Self { mode, level: None, sub_toggles: Vec::new() }
+        Self {
+            mode,
+            level: None,
+            sub_toggles: Vec::new(),
+        }
     }
 }
 
@@ -215,11 +219,20 @@ pub enum DismissReason {
 /// 引擎推送给 UI 的统一事件流
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EngineEvent {
-    PopupTriggered { device: HeadphoneState },
-    DeviceUpdated { device: HeadphoneState },
-    PopupDismissed { device_id: String, reason: DismissReason },
+    PopupTriggered {
+        device: HeadphoneState,
+    },
+    DeviceUpdated {
+        device: HeadphoneState,
+    },
+    PopupDismissed {
+        device_id: String,
+        reason: DismissReason,
+    },
     /// 调试用：原始广播包，供校准界面实时显示 RSSI
-    DiagnosticPacket { raw: RawBlePacketLite },
+    DiagnosticPacket {
+        raw: RawBlePacketLite,
+    },
 }
 
 /// DiagnosticPacket 里带的精简广播信息（RawBlePacket 含 BTreeMap，这里只留校准要用的）

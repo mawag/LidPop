@@ -14,9 +14,11 @@ cargo test --workspace
 如果只改了 Rust 核心逻辑，也顺手跑一下格式和静态检查：
 
 ```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+这两条和 CI 完全一致，本地过了，CI 就不会因为格式或告警红灯。
 
 ## 隐私与脱敏底线
 

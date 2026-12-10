@@ -28,7 +28,9 @@ impl From<HalError> for FfiError {
             HalError::Unsupported => Self::Unsupported { msg: e.to_string() },
             HalError::DeviceNotFound(m) => Self::DeviceNotFound { msg: m },
             HalError::ChannelOpenFailed(m) => Self::ChannelOpenFailed { msg: m },
-            HalError::ChannelClosed | HalError::Platform(_) => Self::Platform { msg: e.to_string() },
+            HalError::ChannelClosed | HalError::Platform(_) => {
+                Self::Platform { msg: e.to_string() }
+            }
         }
     }
 }
@@ -80,13 +82,23 @@ impl From<TransportKind> for FfiTransportKind {
     fn from(v: TransportKind) -> Self {
         match v {
             TransportKind::None => Self::None,
-            TransportKind::BleGatt { service_uuid, write_uuid, notify_uuid } => {
-                Self::BleGatt { service_uuid, write_uuid, notify_uuid }
-            }
+            TransportKind::BleGatt {
+                service_uuid,
+                write_uuid,
+                notify_uuid,
+            } => Self::BleGatt {
+                service_uuid,
+                write_uuid,
+                notify_uuid,
+            },
             TransportKind::L2cap { psm } => Self::L2cap { psm },
-            TransportKind::Rfcomm { service_uuid, fallback_channel } => {
-                Self::Rfcomm { service_uuid, fallback_channel }
-            }
+            TransportKind::Rfcomm {
+                service_uuid,
+                fallback_channel,
+            } => Self::Rfcomm {
+                service_uuid,
+                fallback_channel,
+            },
         }
     }
 }
@@ -141,13 +153,19 @@ pub struct FfiWearState {
 
 impl From<WearState> for FfiWearState {
     fn from(v: WearState) -> Self {
-        Self { left_in_ear: v.left_in_ear, right_in_ear: v.right_in_ear }
+        Self {
+            left_in_ear: v.left_in_ear,
+            right_in_ear: v.right_in_ear,
+        }
     }
 }
 
 impl From<FfiWearState> for WearState {
     fn from(v: FfiWearState) -> Self {
-        Self { left_in_ear: v.left_in_ear, right_in_ear: v.right_in_ear }
+        Self {
+            left_in_ear: v.left_in_ear,
+            right_in_ear: v.right_in_ear,
+        }
     }
 }
 
@@ -223,7 +241,9 @@ pub struct FfiNoiseControlCapability {
 
 impl From<NoiseControlCapability> for FfiNoiseControlCapability {
     fn from(v: NoiseControlCapability) -> Self {
-        Self { modes: v.modes.into_iter().map(Into::into).collect() }
+        Self {
+            modes: v.modes.into_iter().map(Into::into).collect(),
+        }
     }
 }
 
@@ -263,13 +283,21 @@ pub struct FfiFeatureToggle {
 
 impl From<FeatureToggle> for FfiFeatureToggle {
     fn from(v: FeatureToggle) -> Self {
-        Self { key: v.key, label: v.label, enabled: v.enabled }
+        Self {
+            key: v.key,
+            label: v.label,
+            enabled: v.enabled,
+        }
     }
 }
 
 impl From<FfiFeatureToggle> for FeatureToggle {
     fn from(v: FfiFeatureToggle) -> Self {
-        Self { key: v.key, label: v.label, enabled: v.enabled }
+        Self {
+            key: v.key,
+            label: v.label,
+            enabled: v.enabled,
+        }
     }
 }
 
@@ -437,20 +465,34 @@ impl From<RawBlePacketLite> for FfiRawBlePacketLite {
 
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum FfiEngineEvent {
-    PopupTriggered { device: FfiHeadphoneState },
-    DeviceUpdated { device: FfiHeadphoneState },
-    PopupDismissed { device_id: String, reason: FfiDismissReason },
-    DiagnosticPacket { raw: FfiRawBlePacketLite },
+    PopupTriggered {
+        device: FfiHeadphoneState,
+    },
+    DeviceUpdated {
+        device: FfiHeadphoneState,
+    },
+    PopupDismissed {
+        device_id: String,
+        reason: FfiDismissReason,
+    },
+    DiagnosticPacket {
+        raw: FfiRawBlePacketLite,
+    },
 }
 
 impl From<EngineEvent> for FfiEngineEvent {
     fn from(v: EngineEvent) -> Self {
         match v {
-            EngineEvent::PopupTriggered { device } => Self::PopupTriggered { device: device.into() },
-            EngineEvent::DeviceUpdated { device } => Self::DeviceUpdated { device: device.into() },
-            EngineEvent::PopupDismissed { device_id, reason } => {
-                Self::PopupDismissed { device_id, reason: reason.into() }
-            }
+            EngineEvent::PopupTriggered { device } => Self::PopupTriggered {
+                device: device.into(),
+            },
+            EngineEvent::DeviceUpdated { device } => Self::DeviceUpdated {
+                device: device.into(),
+            },
+            EngineEvent::PopupDismissed { device_id, reason } => Self::PopupDismissed {
+                device_id,
+                reason: reason.into(),
+            },
             EngineEvent::DiagnosticPacket { raw } => Self::DiagnosticPacket { raw: raw.into() },
         }
     }
@@ -507,7 +549,9 @@ impl From<AppConfig> for FfiAppConfig {
     fn from(v: AppConfig) -> Self {
         Self {
             proximity: v.proximity.into(),
-            local_host_mac: v.local_host_mac_tail.map(|t| format!("{:02x}:{:02x}:{:02x}", t[0], t[1], t[2])),
+            local_host_mac: v
+                .local_host_mac_tail
+                .map(|t| format!("{:02x}:{:02x}:{:02x}", t[0], t[1], t[2])),
             emit_diagnostic_packets: v.emit_diagnostic_packets,
         }
     }
@@ -517,10 +561,11 @@ impl TryFrom<FfiAppConfig> for AppConfig {
     type Error = FfiError;
     fn try_from(v: FfiAppConfig) -> Result<Self, Self::Error> {
         let local_host_mac_tail = match v.local_host_mac {
-            Some(ref s) if !s.trim().is_empty() => Some(
-                parse_mac_tail(s)
-                    .ok_or_else(|| FfiError::Config { msg: format!("无法解析本机 MAC: {s}") })?,
-            ),
+            Some(ref s) if !s.trim().is_empty() => {
+                Some(parse_mac_tail(s).ok_or_else(|| FfiError::Config {
+                    msg: format!("无法解析本机 MAC: {s}"),
+                })?)
+            }
             _ => None,
         };
         Ok(Self {

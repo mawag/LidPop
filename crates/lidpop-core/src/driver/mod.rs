@@ -6,7 +6,8 @@ pub mod declarative;
 pub mod xiaomi_mma;
 
 use crate::model::{
-    AncMode, BatteryInfo, DeviceCapabilities, FeatureToggle, NoiseControlState, RawBlePacket, WearState,
+    AncMode, BatteryInfo, DeviceCapabilities, FeatureToggle, NoiseControlState, RawBlePacket,
+    WearState,
 };
 
 pub use apple::{AppleAapSession, AppleDriver};
@@ -95,7 +96,9 @@ pub struct DriverRegistry {
 
 impl DriverRegistry {
     pub fn empty() -> Self {
-        Self { parsers: Vec::new() }
+        Self {
+            parsers: Vec::new(),
+        }
     }
 
     pub fn with_builtins() -> Self {
@@ -119,7 +122,11 @@ impl DriverRegistry {
     }
 
     /// 按品牌创建控制会话
-    pub fn create_session(&self, brand: &str, _model_id: Option<&str>) -> Option<Box<dyn ControlSession>> {
+    pub fn create_session(
+        &self,
+        brand: &str,
+        _model_id: Option<&str>,
+    ) -> Option<Box<dyn ControlSession>> {
         match brand.to_ascii_lowercase().as_str() {
             "apple" | "beats" => Some(Box::new(AppleAapSession::new())),
             "xiaomi" | "redmi" => Some(Box::new(XiaomiMmaSession::new_random())),
@@ -141,7 +148,10 @@ mod tests {
             rssi: Some(-50),
             tx_power: None,
             manufacturer_data: mfr.iter().map(|(k, v)| (*k, v.to_string())).collect(),
-            service_data: svc.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            service_data: svc
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             services: vec![],
         }
     }
@@ -149,11 +159,20 @@ mod tests {
     #[test]
     fn 注册表分发给对应驱动() {
         let r = DriverRegistry::with_builtins();
-        let beats = 包(&[(0x004C, "071901172000088007070404550f0faabbcc0000000000905cdbb2")], &[]);
+        let beats = 包(
+            &[(
+                0x004C,
+                "071901172000088007070404550f0faabbcc0000000000905cdbb2",
+            )],
+            &[],
+        );
         assert_eq!(r.parse_advertisement(&beats).unwrap().brand, "apple");
         let redmi = 包(
             &[],
-            &[("0000fd2d-0000-1000-8000-00805f9b34fb", "010106009005d4adf2057400d0da64066c5017277f800100")],
+            &[(
+                "0000fd2d-0000-1000-8000-00805f9b34fb",
+                "010106009005d4adf2057400d0da64066c5017277f800100",
+            )],
         );
         assert_eq!(r.parse_advertisement(&redmi).unwrap().brand, "xiaomi");
         assert!(r.parse_advertisement(&包(&[], &[])).is_none());

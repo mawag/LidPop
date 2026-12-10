@@ -1,0 +1,6 @@
+# 固定 Rust 版本：本地、CI、Release 共用这一个来源。
+# 升级时只改这里，并确认 clippy -D warnings 仍然零告警。
+[toolchain]
+channel = "1.96.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

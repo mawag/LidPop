@@ -14,8 +14,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+      - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: 构建 LidPop.app (release)
         run: ./scripts/build-macos.sh

@@ -80,7 +80,11 @@ impl BindingStore {
         self.bindings.values().cloned().collect()
     }
 
-    pub fn resolve(&self, device: &HeadphoneState, paired: &[PairedDeviceInfo]) -> BindingResolution {
+    pub fn resolve(
+        &self,
+        device: &HeadphoneState,
+        paired: &[PairedDeviceInfo],
+    ) -> BindingResolution {
         // 1. 广播自带的经典蓝牙 MAC，精确匹配
         if let Some(mac) = &device.classic_mac {
             let want = normalize_mac(mac);
@@ -100,7 +104,9 @@ impl BindingStore {
         if name.is_empty() {
             return BindingResolution::Unmatched;
         }
-        let non_headphone = ["watch", "手机", "iphone", "ipad", "keyboard", "mouse", "trackpad", "macbook"];
+        let non_headphone = [
+            "watch", "手机", "iphone", "ipad", "keyboard", "mouse", "trackpad", "macbook",
+        ];
         let cands: Vec<PairedDeviceInfo> = paired
             .iter()
             .filter(|p| {
@@ -154,12 +160,21 @@ mod tests {
     }
 
     fn 配对(name: &str, addr: &str) -> PairedDeviceInfo {
-        PairedDeviceInfo { name: name.into(), address: addr.into(), connected: true, vendor_id: None, product_id: None }
+        PairedDeviceInfo {
+            name: name.into(),
+            address: addr.into(),
+            connected: true,
+            vendor_id: None,
+            product_id: None,
+        }
     }
 
     #[test]
     fn 经典_mac_精确匹配() {
-        let paired = vec![配对("随便什么名字", "02-00-00-44-55-66"), 配对("别的", "11:22:33:44:55:66")];
+        let paired = vec![
+            配对("随便什么名字", "02-00-00-44-55-66"),
+            配对("别的", "11:22:33:44:55:66"),
+        ];
         let d = 设备("x", "Redmi Buds 5 Pro", "Xiaomi", Some("02:00:00:44:55:66"));
         let r = BindingStore::default().resolve(&d, &paired);
         assert_eq!(r, BindingResolution::Matched(paired[0].clone()));
@@ -169,16 +184,30 @@ mod tests {
     fn 名称唯一自动匹配_多台要手选() {
         let d = 设备("a", "AirPods 2", "Apple", None);
         let one = vec![配对("AirPods 2", "aa:aa:aa:aa:aa:01")];
-        assert!(matches!(BindingStore::default().resolve(&d, &one), BindingResolution::Matched(_)));
-        let two = vec![配对("AirPods 2", "aa:aa:aa:aa:aa:01"), 配对("AirPods 2", "aa:aa:aa:aa:aa:02")];
-        assert!(matches!(BindingStore::default().resolve(&d, &two), BindingResolution::Ambiguous(v) if v.len() == 2));
-        assert_eq!(BindingStore::default().resolve(&d, &[]), BindingResolution::Unmatched);
+        assert!(matches!(
+            BindingStore::default().resolve(&d, &one),
+            BindingResolution::Matched(_)
+        ));
+        let two = vec![
+            配对("AirPods 2", "aa:aa:aa:aa:aa:01"),
+            配对("AirPods 2", "aa:aa:aa:aa:aa:02"),
+        ];
+        assert!(
+            matches!(BindingStore::default().resolve(&d, &two), BindingResolution::Ambiguous(v) if v.len() == 2)
+        );
+        assert_eq!(
+            BindingStore::default().resolve(&d, &[]),
+            BindingResolution::Unmatched
+        );
     }
 
     #[test]
     fn 手动绑定优先于关键词() {
         let d = 设备("a", "AirPods 2", "Apple", None);
-        let two = vec![配对("AirPods 2", "aa:aa:aa:aa:aa:01"), 配对("AirPods 2", "aa:aa:aa:aa:aa:02")];
+        let two = vec![
+            配对("AirPods 2", "aa:aa:aa:aa:aa:01"),
+            配对("AirPods 2", "aa:aa:aa:aa:aa:02"),
+        ];
         let mut s = BindingStore::default();
         s.bind(DeviceBinding {
             device_id: "a".into(),
@@ -187,7 +216,10 @@ mod tests {
             custom_name: None,
             last_bound_ms: 0,
         });
-        assert_eq!(s.resolve(&d, &two), BindingResolution::Matched(two[1].clone()));
+        assert_eq!(
+            s.resolve(&d, &two),
+            BindingResolution::Matched(two[1].clone())
+        );
     }
 
     #[test]
@@ -198,12 +230,16 @@ mod tests {
             配对("My Headphones", "02:00:00:11:22:33"),
         ];
         // 自定义名字叫 My Headphones 时应返回 Unmatched（让用户手动绑定一次），绝不能匹配到 Apple Watch
-        assert_eq!(BindingStore::default().resolve(&d, &paired), BindingResolution::Unmatched);
+        assert_eq!(
+            BindingStore::default().resolve(&d, &paired),
+            BindingResolution::Unmatched
+        );
     }
 
     #[test]
     fn 绑定读写往返() {
-        let path = std::env::temp_dir().join(format!("lidpop-bindings-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("lidpop-bindings-{}.json", std::process::id()));
         let mut s = BindingStore::default();
         s.bind(DeviceBinding {
             device_id: "d1".into(),
@@ -214,7 +250,10 @@ mod tests {
         });
         s.save(&path).unwrap();
         let back = BindingStore::load_or_default(&path).unwrap();
-        assert_eq!(back.get("d1").unwrap().custom_name.as_deref(), Some("我的耳机"));
+        assert_eq!(
+            back.get("d1").unwrap().custom_name.as_deref(),
+            Some("我的耳机")
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

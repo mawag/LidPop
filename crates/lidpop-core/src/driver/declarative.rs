@@ -20,7 +20,9 @@ pub struct DeclarativeDriver {
 
 impl DeclarativeDriver {
     pub fn empty() -> Self {
-        Self { manifests: Vec::new() }
+        Self {
+            manifests: Vec::new(),
+        }
     }
 
     pub fn from_manifests(manifests: Vec<DeclarativeManifest>) -> Self {
@@ -29,8 +31,12 @@ impl DeclarativeDriver {
 
     fn find_match(&self, adv: &RawBlePacket) -> Option<(&DeclarativeManifest, Vec<u8>)> {
         for m in &self.manifests {
-            let Some(bytes) = adv.manufacturer_bytes(m.company_id) else { continue };
-            let Ok(prefix) = hex::decode(&m.payload_prefix_hex) else { continue };
+            let Some(bytes) = adv.manufacturer_bytes(m.company_id) else {
+                continue;
+            };
+            let Ok(prefix) = hex::decode(&m.payload_prefix_hex) else {
+                continue;
+            };
             if bytes.starts_with(&prefix) {
                 return Some((m, bytes));
             }

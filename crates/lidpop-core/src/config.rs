@@ -77,7 +77,7 @@ impl AppConfig {
 /// 解析 MAC 地址的尾 3 字节，支持 `02:00:00:aa:bb:cc`、`aa-bb-cc`、`aa:bb:cc`
 pub fn parse_mac_tail(s: &str) -> Option<[u8; 3]> {
     let parts: Vec<u8> = s
-        .split(|c| c == ':' || c == '-')
+        .split([':', '-'])
         .map(|p| u8::from_str_radix(p.trim(), 16))
         .collect::<Result<_, _>>()
         .ok()?;
@@ -116,7 +116,10 @@ mod tests {
 
     #[test]
     fn 解析_mac_尾部() {
-        assert_eq!(parse_mac_tail("02:00:00:aa:bb:cc"), Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(
+            parse_mac_tail("02:00:00:aa:bb:cc"),
+            Some([0xaa, 0xbb, 0xcc])
+        );
         assert_eq!(parse_mac_tail("aa-bb-cc"), Some([0xaa, 0xbb, 0xcc]));
         assert_eq!(parse_mac_tail("zz:00"), None);
         assert_eq!(parse_mac_tail("12:34"), None);

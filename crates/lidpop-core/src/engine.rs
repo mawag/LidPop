@@ -23,8 +23,12 @@ const BATTERY_NONE_CONFIRM_COUNT: u8 = 3;
 enum DebouncePhase {
     Idle,
     PendingConfirm,
-    PopupActive { shown_at_ms: u64 },
-    Cooldown { started_at_ms: u64 },
+    PopupActive {
+        shown_at_ms: u64,
+    },
+    Cooldown {
+        started_at_ms: u64,
+    },
     /// 本轮在场期间已弹窗并完成冷却，静默锁定直到设备离场或明确关盖
     Latched,
 }
@@ -65,7 +69,11 @@ fn merge_battery_field(
 impl DeviceTrack {
     fn from_adv(info: AdvertisementInfo, ts: u64, config: &AppConfig) -> Self {
         let connection = connection_from_adv(&info, config);
-        let primary_ms = if info.is_primary_battery_source { Some(ts) } else { None };
+        let primary_ms = if info.is_primary_battery_source {
+            Some(ts)
+        } else {
+            None
+        };
         Self {
             state: HeadphoneState {
                 id: info.device_id,
@@ -206,7 +214,9 @@ impl ProximityEngine {
     pub fn handle_packet(&mut self, pkt: &RawBlePacket) -> Vec<EngineEvent> {
         let mut events = Vec::new();
         if self.config.emit_diagnostic_packets {
-            events.push(EngineEvent::DiagnosticPacket { raw: RawBlePacketLite::from(pkt) });
+            events.push(EngineEvent::DiagnosticPacket {
+                raw: RawBlePacketLite::from(pkt),
+            });
         }
 
         let Some(info) = self.registry.parse_advertisement(pkt) else {
@@ -220,7 +230,8 @@ impl ProximityEngine {
             .get(&pkt.peripheral_id)
             .map(|&prev| ts.saturating_sub(prev) <= SAME_PERIPHERAL_MERGE_MS)
             .unwrap_or(false);
-        self.last_peripheral_ts.insert(pkt.peripheral_id.clone(), ts);
+        self.last_peripheral_ts
+            .insert(pkt.peripheral_id.clone(), ts);
 
         let dev_id = info.device_id.clone();
         let prev_lid = self.tracks.get(&dev_id).and_then(|t| t.last_lid_open);
@@ -229,8 +240,10 @@ impl ProximityEngine {
         if let Some(track) = self.tracks.get_mut(&dev_id) {
             track.merge_adv(info, ts, &self.config);
         } else {
-            self.tracks
-                .insert(dev_id.clone(), DeviceTrack::from_adv(info, ts, &self.config));
+            self.tracks.insert(
+                dev_id.clone(),
+                DeviceTrack::from_adv(info, ts, &self.config),
+            );
         }
 
         let track = self.tracks.get_mut(&dev_id).unwrap();
@@ -257,13 +270,17 @@ impl ProximityEngine {
                 .unwrap_or(false);
 
         if too_close_for_sample {
-            events.push(EngineEvent::DeviceUpdated { device: track.state.clone() });
+            events.push(EngineEvent::DeviceUpdated {
+                device: track.state.clone(),
+            });
             return events;
         }
 
         // 过滤蓝牙规范中的无效 RSSI 哨兵值（如 127），避免误触发强信号快弹
         let Some(rssi) = track.state.rssi.filter(|&r| (-120..=0).contains(&r)) else {
-            events.push(EngineEvent::DeviceUpdated { device: track.state.clone() });
+            events.push(EngineEvent::DeviceUpdated {
+                device: track.state.clone(),
+            });
             return events;
         };
 
@@ -282,7 +299,9 @@ impl ProximityEngine {
                 | DebouncePhase::Cooldown { .. }
                 | DebouncePhase::Latched
         ) {
-            events.push(EngineEvent::DeviceUpdated { device: track.state.clone() });
+            events.push(EngineEvent::DeviceUpdated {
+                device: track.state.clone(),
+            });
             return events;
         }
 
@@ -292,7 +311,9 @@ impl ProximityEngine {
         if rssi >= prox.fast_trigger_rssi_dbm && lid_trigger_ok {
             track.window.clear();
             track.phase = DebouncePhase::PopupActive { shown_at_ms: ts };
-            events.push(EngineEvent::PopupTriggered { device: track.state.clone() });
+            events.push(EngineEvent::PopupTriggered {
+                device: track.state.clone(),
+            });
             return events;
         }
 
@@ -316,13 +337,17 @@ impl ProximityEngine {
                 if avg >= prox.normal_trigger_rssi_dbm as i32 && lid_ready {
                     track.window.clear();
                     track.phase = DebouncePhase::PopupActive { shown_at_ms: ts };
-                    events.push(EngineEvent::PopupTriggered { device: track.state.clone() });
+                    events.push(EngineEvent::PopupTriggered {
+                        device: track.state.clone(),
+                    });
                     return events;
                 }
             }
         }
 
-        events.push(EngineEvent::DeviceUpdated { device: track.state.clone() });
+        events.push(EngineEvent::DeviceUpdated {
+            device: track.state.clone(),
+        });
         events
     }
 
@@ -337,7 +362,9 @@ impl ProximityEngine {
             // 先检查弹窗自动消失
             if let DebouncePhase::PopupActive { shown_at_ms } = track.phase {
                 if now_ms.saturating_sub(shown_at_ms) >= dismiss_ms {
-                    track.phase = DebouncePhase::Cooldown { started_at_ms: now_ms };
+                    track.phase = DebouncePhase::Cooldown {
+                        started_at_ms: now_ms,
+                    };
                     events.push(EngineEvent::PopupDismissed {
                         device_id: dev_id.clone(),
                         reason: DismissReason::Timeout,
@@ -380,7 +407,9 @@ impl ProximityEngine {
             return vec![];
         };
         if matches!(track.phase, DebouncePhase::PopupActive { .. }) {
-            track.phase = DebouncePhase::Cooldown { started_at_ms: now_ms };
+            track.phase = DebouncePhase::Cooldown {
+                started_at_ms: now_ms,
+            };
             vec![EngineEvent::PopupDismissed {
                 device_id: device_id.to_string(),
                 reason,
@@ -391,7 +420,11 @@ impl ProximityEngine {
     }
 
     /// 把控制通道（如 RFCOMM 0x0E/0xF4）上报的状态补丁写回设备状态
-    pub fn apply_state_patch(&mut self, device_id_or_mac: &str, patch: StatePatch) -> Option<EngineEvent> {
+    pub fn apply_state_patch(
+        &mut self,
+        device_id_or_mac: &str,
+        patch: StatePatch,
+    ) -> Option<EngineEvent> {
         let want_mac = normalize_mac(device_id_or_mac);
         let track = self.tracks.values_mut().find(|t| {
             t.state.id == device_id_or_mac
@@ -468,7 +501,9 @@ mod tests {
     fn 无效_rssi_127_不误弹窗() {
         let mut eng = ProximityEngine::with_builtins(AppConfig::default());
         let ev = eng.handle_packet(&beats_pkt(1000, "p1", 127, BEATS_UNCONN));
-        assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        assert!(!ev
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
     }
 
     #[test]
@@ -515,7 +550,10 @@ mod tests {
             .unwrap();
         match ev {
             EngineEvent::DeviceUpdated { device } => {
-                assert_eq!(device.noise_control.unwrap().mode, crate::model::AncMode::Transparency);
+                assert_eq!(
+                    device.noise_control.unwrap().mode,
+                    crate::model::AncMode::Transparency
+                );
             }
             _ => panic!(),
         }
@@ -526,7 +564,9 @@ mod tests {
         let mut eng = ProximityEngine::with_builtins(AppConfig::default());
         for i in 0..5 {
             let ev = eng.handle_packet(&beats_pkt(1000 + i * 300, "p1", -70, BEATS_UNCONN));
-            assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+            assert!(!ev
+                .iter()
+                .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
         }
     }
 
@@ -538,11 +578,19 @@ mod tests {
 
         // 6 秒自动消失 -> 进入 25 秒冷却
         let d = eng.tick(7000);
-        assert!(matches!(d[0], EngineEvent::PopupDismissed { reason: DismissReason::Timeout, .. }));
+        assert!(matches!(
+            d[0],
+            EngineEvent::PopupDismissed {
+                reason: DismissReason::Timeout,
+                ..
+            }
+        ));
 
         // 冷却期内再来强信号，不弹
         let ev2 = eng.handle_packet(&beats_pkt(12000, "p1", -42, BEATS_UNCONN));
-        assert!(!ev2.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        assert!(!ev2
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
 
         // 连续 7 秒收不到广播（12000 + 7000 = 19000）离场解锁
         eng.tick(19500);
@@ -556,11 +604,15 @@ mod tests {
         // 同一广播拆成 3 条 <= 10ms 事件，只能算 1 包，不能直接弹
         for dt in [0, 2, 4] {
             let ev = eng.handle_packet(&beats_pkt(1000 + dt, "p1", -52, BEATS_UNCONN));
-            assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+            assert!(!ev
+                .iter()
+                .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
         }
         // 第 2 包
         let ev = eng.handle_packet(&beats_pkt(1500, "p1", -52, BEATS_UNCONN));
-        assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        assert!(!ev
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
         // 第 3 包（在 2500ms 窗口内）-> 弹窗
         let ev = eng.handle_packet(&beats_pkt(2000, "p1", -52, BEATS_UNCONN));
         assert!(matches!(ev[0], EngineEvent::PopupTriggered { .. }));
@@ -587,8 +639,10 @@ mod tests {
 
     #[test]
     fn 已连本机仍可弹出电量卡片并标记为已连接() {
-        let mut cfg = AppConfig::default();
-        cfg.local_host_mac_tail = Some([0xaa, 0xbb, 0xcc]);
+        let cfg = AppConfig {
+            local_host_mac_tail: Some([0xaa, 0xbb, 0xcc]),
+            ..Default::default()
+        };
         let mut eng = ProximityEngine::with_builtins(cfg);
         let ev = eng.handle_packet(&beats_pkt(1000, "p1", -42, BEATS_CONN_MAC));
         assert!(matches!(ev[0], EngineEvent::PopupTriggered { .. }));
@@ -602,7 +656,7 @@ mod tests {
         let f = std::fs::File::open(path).unwrap();
         BufReader::new(f)
             .lines()
-            .filter_map(|l| l.ok())
+            .map_while(Result::ok)
             .filter_map(|l| serde_json::from_str::<RawBlePacket>(&l).ok())
             .collect()
     }
@@ -650,7 +704,8 @@ mod tests {
             eng.tick(ts);
             let ev = eng.handle_packet(&beats_pkt(ts, "p1", -44, BEATS_UNCONN));
             assert!(
-                !ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })),
+                !ev.iter()
+                    .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })),
                 "ts={ts} 不应反复弹窗"
             );
             ts += 2000;
@@ -669,7 +724,9 @@ mod tests {
         while ts <= 35_000 {
             eng.tick(ts);
             let ev = eng.handle_packet(&beats_pkt(ts, "p1", -44, BEATS_UNCONN));
-            assert!(!ev.iter().any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+            assert!(!ev
+                .iter()
+                .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
             ts += 2000;
         }
 

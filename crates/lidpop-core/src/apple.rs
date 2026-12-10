@@ -131,7 +131,12 @@ pub fn parse_apple_proximity(payload: &[u8]) -> Option<AppleProximityPreview> {
         (None, None, s, (payload[7] & 0x10) != 0)
     } else {
         // TWS：保持原有逻辑，AirPods 2 还没实测，不动
-        (nibble_to_percent(left_nib), nibble_to_percent(right_nib), None, false)
+        (
+            nibble_to_percent(left_nib),
+            nibble_to_percent(right_nib),
+            None,
+            false,
+        )
     };
 
     // Beats 的 [15..17] 在已连接状态（[10][11] = 04 04）下是主机地址尾 3 字节
@@ -230,7 +235,10 @@ mod tests {
 
     #[test]
     fn 忽略非_proximity_类型() {
-        assert!(parse_apple_proximity(&[0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).is_none());
+        assert!(
+            parse_apple_proximity(&[0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+                .is_none()
+        );
     }
 
     #[test]

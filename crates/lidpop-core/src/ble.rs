@@ -63,9 +63,10 @@ impl BleScanner {
                 let (id, kind, mfr_ev, svc_data_ev, svcs_ev) = match event {
                     CentralEvent::DeviceDiscovered(id) => (id, "discovered", None, None, None),
                     CentralEvent::DeviceUpdated(id) => (id, "updated", None, None, None),
-                    CentralEvent::ManufacturerDataAdvertisement { id, manufacturer_data } => {
-                        (id, "manufacturer_data", Some(manufacturer_data), None, None)
-                    }
+                    CentralEvent::ManufacturerDataAdvertisement {
+                        id,
+                        manufacturer_data,
+                    } => (id, "manufacturer_data", Some(manufacturer_data), None, None),
                     CentralEvent::ServiceDataAdvertisement { id, service_data } => {
                         (id, "service_data", None, Some(service_data), None)
                     }
