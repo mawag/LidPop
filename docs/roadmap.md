@@ -22,7 +22,9 @@
 - [x] **开机自启**（2026-12-10）：`LoginItem.swift` 封装 `SMAppService.mainApp`，开关在设置页底部栏，状态直接读系统。
   2026-12-10 真机验证：ad-hoc 签名下勾选后系统状态直接变 `enabled`，不需要再去系统设置里允许；取消勾选后变回 `disabled`。
   还没验证的：重启后是否真的自启，以及从 `/Applications` 安装（而不是 `target/`）时的表现。「需要允许」的橙色提示分支这次没触发到。
-- [ ] **README 加演示**：3D 掀盖弹窗、菜单栏面板各录一段 GIF 或短视频（README 现在一张图都没有）。
+- [x] **README 加演示**（2026-12-10）：放了一段弹窗 GIF（`docs/assets/popup-demo.gif`，约 0.9 MB），展示 3D 展开、电量和降噪模式。
+  菜单栏面板这段没录：面板里会列出周围真实设备的名称和蓝牙地址，不能进公开仓库。要补的话得先给面板加一个演示模式，用假设备数据。
+  弹窗用的是「测试弹窗」，数据是真实的 Beats Studio Pro 型号和电量；录制时在弹窗后垫了浅灰渐变，避开了壁纸和第三方窗口。背景选浅灰是因为弹窗是毛玻璃，蓝紫或深色背景会让绿色标签、电量条发灰发闷，重录过一次。
 - [x] **英文 README**（2026-12-10）：英文做主 `README.md`，中文挪到 `README_zh.md`，互相有切换链接。`docs/` 下的文档仍是纯中文，英文版里已标注。
 - [x] **补社区文件**（2026-12-10）：`CHANGELOG.md`、`SECURITY.md`（指向 GitHub 私密漏洞上报，仓库里已开启）、`CODE_OF_CONDUCT.md`、`.github/PULL_REQUEST_TEMPLATE.md`。
 - [x] **`.github/ISSUE_TEMPLATE/config.yml`**（2026-12-10）：咨询类问题导到 Discussions，漏洞导到私密上报。仓库已开启 Discussions。

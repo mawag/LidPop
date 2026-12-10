@@ -6,6 +6,8 @@ An open-source Bluetooth headphone companion that lives in the macOS menu bar. O
 
 > LidPop is in early preview (`v0.1.0`). It is built as a **Rust core engine + UniFFI + native SwiftUI / AppKit** app. The macOS experience comes first; more headphone brands and desktop platforms are planned.
 
+<p align="center"><img src="docs/assets/popup-demo.gif" alt="LidPop proximity popup: the headphones unfold in 3D with live battery and noise-control mode" width="340"></p>
+
 ## What it does
 
 - **Lid-open proximity popup with 3D motion.** LidPop listens passively to BLE advertisements and triggers on a signal-strength window plus a cooldown lock. The popup is a native frosted-glass floating panel that does not steal focus from full-screen IDEs or videos. For in-ear models it animates the 3D case opening and both earbuds rising; over-ear models unfold in 3D. You can click to flip the card 360°, hover for 3D parallax, and the auto-dismiss timer pauses while the pointer is over it. It stays quiet during screen sharing or full-screen presentations, and any unknown device can be ignored with one click.
