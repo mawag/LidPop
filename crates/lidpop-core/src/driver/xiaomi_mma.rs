@@ -310,8 +310,8 @@ pub fn safer_plus_encrypt_block_ex(input: &[u8; 16], key: &[u8; 16], modified: b
     let mut subkeys = [[0u8; 16]; 17];
     subkeys[0].copy_from_slice(key);
     for r in 1..=16 {
-        for j in 0..17 {
-            kreg[j] = kreg[j].rotate_left(3);
+        for b in kreg.iter_mut() {
+            *b = b.rotate_left(3);
         }
         for j in 0..16 {
             let ki = kreg[(j + r) % 17];

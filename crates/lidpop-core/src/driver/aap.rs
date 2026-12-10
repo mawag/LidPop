@@ -195,10 +195,8 @@ pub fn decode_next_frame(buf: &mut Vec<u8>) -> Option<AapEvent> {
                                 return Some(AapEvent::ListeningMode(mode));
                             }
                         }
-                        CTRL_CONVERSATION_AWARENESS => {
-                            if val == 0x01 || val == 0x02 {
-                                return Some(AapEvent::ConversationAwareness(val == 0x01));
-                            }
+                        CTRL_CONVERSATION_AWARENESS if val == 0x01 || val == 0x02 => {
+                            return Some(AapEvent::ConversationAwareness(val == 0x01));
                         }
                         _ => {}
                     }

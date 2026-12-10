@@ -587,8 +587,10 @@ mod tests {
 
     #[test]
     fn 已连本机仍可弹出电量卡片并标记为已连接() {
-        let mut cfg = AppConfig::default();
-        cfg.local_host_mac_tail = Some([0xaa, 0xbb, 0xcc]);
+        let cfg = AppConfig {
+            local_host_mac_tail: Some([0xaa, 0xbb, 0xcc]),
+            ..Default::default()
+        };
         let mut eng = ProximityEngine::with_builtins(cfg);
         let ev = eng.handle_packet(&beats_pkt(1000, "p1", -42, BEATS_CONN_MAC));
         assert!(matches!(ev[0], EngineEvent::PopupTriggered { .. }));
@@ -602,7 +604,7 @@ mod tests {
         let f = std::fs::File::open(path).unwrap();
         BufReader::new(f)
             .lines()
-            .filter_map(|l| l.ok())
+            .map_while(Result::ok)
             .filter_map(|l| serde_json::from_str::<RawBlePacket>(&l).ok())
             .collect()
     }
