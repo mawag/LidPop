@@ -54,6 +54,8 @@ final class AppState: ObservableObject {
     @Published var menuBarDisplayStyle: MenuBarDisplayStyle = .iconAndBattery
     /// 应用内动效开关偏好（默认始终开启）
     @Published var motionPreference: MotionPreference = .alwaysEnabled
+    /// 开机自启状态，以系统登录项为准（不写 UserDefaults）
+    @Published var launchAtLoginStatus: LoginItem.Status = .disabled
 
     private static let ignoredIdsKey = "lidpop.ignoredDeviceIds"
     private static let ignoredNamesKey = "lidpop.ignoredDeviceNames"
@@ -89,6 +91,25 @@ final class AppState: ObservableObject {
         }
         menuBarDisplayStyle = MenuBarDisplayStyle.current
         motionPreference = MotionPreference.current
+        refreshLaunchAtLogin()
+    }
+
+    /// 重新读取系统登录项状态（设置页打开时调用，避免用户在系统设置里改过后显示过期）
+    func refreshLaunchAtLogin() {
+        launchAtLoginStatus = LoginItem.status
+    }
+
+    /// 开关开机自启。失败时返回错误描述，并把状态拉回系统的真实值。
+    func setLaunchAtLogin(_ enabled: Bool) -> String? {
+        defer { refreshLaunchAtLogin() }
+        do {
+            try LoginItem.setEnabled(enabled)
+            LidPopLogger.log("APP", "开机自启已\(enabled ? "开启" : "关闭")，系统状态=\(LoginItem.status)")
+            return nil
+        } catch {
+            LidPopLogger.log("APP", "开机自启\(enabled ? "开启" : "关闭")失败：\(error.localizedDescription)")
+            return error.localizedDescription
+        }
     }
 
     func setQuietDuringPresentation(_ enabled: Bool) {
