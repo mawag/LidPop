@@ -46,10 +46,11 @@ struct PopupCardView: View {
     }
 
     private var effectiveNoiseMode: FfiAncMode? {
-        let native = pairedMatch.flatMap { state.nativeStates[AppState.normMac($0.address)] }
+        let targetMac = pairedMatch?.address ?? device.classicMac
+        let native = targetMac.flatMap { state.nativeStates[AppState.normMac($0)] }
         return state.effectiveNoiseMode(
             deviceId: device.id,
-            mac: pairedMatch?.address ?? device.classicMac,
+            mac: targetMac,
             adv: device,
             native: native
         )

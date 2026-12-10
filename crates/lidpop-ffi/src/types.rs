@@ -475,6 +475,14 @@ pub enum FfiEngineEvent {
         device_id: String,
         reason: FfiDismissReason,
     },
+    DeviceLost {
+        device_id: String,
+    },
+    /// 控制通道按经典蓝牙 MAC 推送的状态补丁（即使当前无活跃 BLE 轨迹也能直达 UI）
+    ControlStateChanged {
+        address: String,
+        patch: FfiStatePatch,
+    },
     DiagnosticPacket {
         raw: FfiRawBlePacketLite,
     },
@@ -493,6 +501,7 @@ impl From<EngineEvent> for FfiEngineEvent {
                 device_id,
                 reason: reason.into(),
             },
+            EngineEvent::DeviceLost { device_id } => Self::DeviceLost { device_id },
             EngineEvent::DiagnosticPacket { raw } => Self::DiagnosticPacket { raw: raw.into() },
         }
     }

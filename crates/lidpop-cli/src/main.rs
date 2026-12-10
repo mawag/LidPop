@@ -233,6 +233,9 @@ fn print_engine_event(ev: &EngineEvent, ts_ms: u64, verbose: bool) {
                 reason
             );
         }
+        EngineEvent::DeviceLost { device_id } => {
+            println!("[{}] --- 设备离场: {}", fmt_time(ts_ms), device_id);
+        }
         EngineEvent::DeviceUpdated { device } if verbose => {
             println!(
                 "[{}]     更新: {} RSSI={:?} 连接={:?} {}",

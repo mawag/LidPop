@@ -70,6 +70,9 @@ final class AppState: ObservableObject {
     private var noiseSwitchGeneration: UInt64 = 0
     private var lastQuietSyncAt: [String: Date] = [:]
     private var pendingDelayedSyncWork: DispatchWorkItem?
+    private var isRefreshingPaired: Bool = false
+    private var hasPendingPairedRefresh: Bool = false
+    private var pendingAllowDelayedRetry: Bool = false
 
     init() {
         // 先装 Rust 日志转发，运行时初始化阶段的日志才不会丢
@@ -175,7 +178,16 @@ final class AppState: ObservableObject {
 
             refreshPaired()
             refreshBindings()
-            connectionWatcher.start()
+            connectionWatcher.start { [weak self] in
+                DispatchQueue.main.async {
+                    self?.refreshPaired()
+                }
+            }
+            hal.appleControl.startListeningModeMonitor { [weak self] address, mode in
+                DispatchQueue.main.async {
+                    self?.handleNativeListeningModeChanged(address: address, mode: mode)
+                }
+            }
             try rt.start()
             isScanning = true
             statusMessage = "扫描中"
@@ -233,17 +245,27 @@ final class AppState: ObservableObject {
 
     func refreshPaired(allowDelayedRetry: Bool = true) {
         guard let rt = self.runtime else { return }
-        let existingNative = self.nativeStates
+        if isRefreshingPaired {
+            hasPendingPairedRefresh = true
+            pendingAllowDelayedRetry = pendingAllowDelayedRetry || allowDelayedRetry
+            return
+        }
+        isRefreshingPaired = true
         let existingQuietSync = self.lastQuietSyncAt
+        let appleControl = self.hal.appleControl
         let now = Date()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            appleControl.resyncListeningModeMonitor()
             let list: [FfiPairedDevice]
             do {
                 list = try rt.listPairedDevices()
             } catch {
                 LidPopLogger.error("APP", "读取已配对设备失败: \(error.localizedDescription)")
-                list = []
+                DispatchQueue.main.async {
+                    self?.finishPairedRefreshAndDrainPending()
+                }
+                return
             }
             var patches: [String: FfiStatePatch] = [:]
             var syncedKeys: [String] = []
@@ -255,10 +277,9 @@ final class AppState: ObservableObject {
                         patches[norm] = patch
                     }
                 } else {
-                    // 非 Apple 经典蓝牙设备（如小米 RFCOMM）：若尚未拿到降噪模式，按 8 秒节流静默握手拉取
-                    let hasMode = existingNative[norm]?.noiseControl != nil
+                    // 非 Apple 经典蓝牙设备（如小米 RFCOMM）：按 8 秒节流静默确保控制会话已建链（已建链在 Rust 侧直接短路）
                     let lastTry = existingQuietSync[norm]
-                    let canSync = !hasMode && (lastTry == nil || now.timeIntervalSince(lastTry!) >= 8.0)
+                    let canSync = lastTry == nil || now.timeIntervalSince(lastTry!) >= 8.0
                     if canSync {
                         syncedKeys.append(norm)
                         _ = rt.refreshNativeState(deviceIdOrAddress: dev.address)
@@ -268,7 +289,20 @@ final class AppState: ObservableObject {
 
             DispatchQueue.main.async {
                 guard let self else { return }
+                defer { self.finishPairedRefreshAndDrainPending() }
                 self.pairedDevices = list
+                // 清理已断开或已移除设备的本地缓存，防止关机后残留佩戴/电量/降噪旧状态
+                let connectedMacs = Set(list.filter(\.connected).map { Self.normMac($0.address) })
+                let disconnectedMacs = Set(list.filter { !$0.connected }.map { Self.normMac($0.address) })
+                for key in Array(self.nativeStates.keys) where !connectedMacs.contains(key) {
+                    self.nativeStates.removeValue(forKey: key)
+                }
+                for key in Array(self.lastQuietSyncAt.keys) where !connectedMacs.contains(key) {
+                    self.lastQuietSyncAt.removeValue(forKey: key)
+                }
+                for key in disconnectedMacs {
+                    self.confirmedNoiseModes.removeValue(forKey: key)
+                }
                 for k in syncedKeys {
                     self.lastQuietSyncAt[k] = Date()
                 }
@@ -296,6 +330,15 @@ final class AppState: ObservableObject {
                 }
             }
         }
+    }
+
+    private func finishPairedRefreshAndDrainPending() {
+        isRefreshingPaired = false
+        guard hasPendingPairedRefresh else { return }
+        let retry = pendingAllowDelayedRetry
+        hasPendingPairedRefresh = false
+        pendingAllowDelayedRetry = false
+        refreshPaired(allowDelayedRetry: retry)
     }
 
     private func scheduleDelayedPairedRefresh(delay: TimeInterval) {
@@ -500,11 +543,11 @@ final class AppState: ObservableObject {
         if let deviceId, let pending = pendingNoiseSwitches[deviceId], now < pending.deadline {
             return pending.targetMode
         }
-        if let advMode = adv?.noiseControl?.mode {
-            return advMode
-        }
         if let nativeMode = native?.noiseControl?.mode {
             return nativeMode
+        }
+        if let advMode = adv?.noiseControl?.mode {
+            return advMode
         }
         if let mac, let confirmed = confirmedNoiseModes[Self.normMac(mac)] {
             return confirmed
@@ -549,6 +592,8 @@ final class AppState: ObservableObject {
     }
 
     func stopAndQuit() {
+        hal.appleControl.stopListeningModeMonitor()
+        connectionWatcher.stop()
         runtime?.stop()
         NSApplication.shared.terminate(nil)
     }
@@ -797,8 +842,110 @@ final class AppState: ObservableObject {
             }
             popupController.dismiss(deviceId: deviceId)
             appendLog("弹窗结束: \(deviceId) (\(reason))")
+        case .deviceLost(let deviceId):
+            nearbyDevices.removeAll { $0.id == deviceId }
+            confirmedNoiseModes.removeValue(forKey: deviceId)
+            LidPopLogger.debug("BLE", "设备离场，已清理缓存: \(deviceId)")
+        case .controlStateChanged(let address, let patch):
+            applyControlStatePatch(address: address, patch: patch)
         case .diagnosticPacket:
             break
+        }
+    }
+
+    private func handleNativeListeningModeChanged(address: String, mode: FfiAncMode) {
+        let norm = Self.normMac(address)
+        let paired = pairedDevices.first(where: { Self.normMac($0.address) == norm })
+        let adv = paired.flatMap { matchedNearby(for: $0) }
+            ?? nearbyDevices.first(where: { $0.classicMac.map(Self.normMac) == norm })
+        let keys = noiseKeysFor(target: address, deviceId: adv?.id)
+        let prevMode = nativeStates[norm]?.noiseControl?.mode ?? confirmedNoiseModes[norm]
+
+        let existing = nativeStates[norm]
+        nativeStates[norm] = FfiStatePatch(
+            battery: existing?.battery,
+            noiseControl: FfiNoiseControlState(mode: mode, level: nil, activeToggles: []),
+            wear: existing?.wear,
+            toggles: existing?.toggles
+        )
+
+        let now = Date()
+        var blockedByPending = false
+        for k in keys {
+            if let pending = pendingNoiseSwitches[k], now < pending.deadline {
+                if mode == pending.targetMode {
+                    clearPendingNoiseSwitch(keys: keys, generation: pending.generation)
+                } else {
+                    blockedByPending = true
+                }
+            }
+        }
+        if !blockedByPending {
+            for k in keys {
+                confirmedNoiseModes[k] = mode
+            }
+        }
+
+        if let idx = nearbyDevices.firstIndex(where: { dev in
+            if let advId = adv?.id, dev.id == advId { return true }
+            return dev.classicMac.map(Self.normMac) == norm
+        }) {
+            if nearbyDevices[idx].noiseControl?.mode != mode {
+                var updated = nearbyDevices[idx]
+                updated.noiseControl = FfiNoiseControlState(mode: mode, level: nil, activeToggles: [])
+                nearbyDevices[idx] = updated
+                popupController.update(device: updated, state: self)
+            }
+        }
+
+        if prevMode != mode {
+            let label = paired?.name ?? adv?.name ?? address
+            appendLog("\(label) 降噪状态同步: \(mode.displayTitle)")
+            if let rt = self.runtime {
+                DispatchQueue.global(qos: .utility).async {
+                    _ = rt.refreshNativeState(deviceIdOrAddress: address)
+                }
+            }
+        }
+    }
+
+    private func applyControlStatePatch(address: String, patch: FfiStatePatch) {
+        let norm = Self.normMac(address)
+        let existing = nativeStates[norm]
+        nativeStates[norm] = FfiStatePatch(
+            battery: patch.battery ?? existing?.battery,
+            noiseControl: patch.noiseControl ?? existing?.noiseControl,
+            wear: patch.wear ?? existing?.wear,
+            toggles: patch.toggles ?? existing?.toggles
+        )
+
+        guard let actualMode = patch.noiseControl?.mode else { return }
+        let paired = pairedDevices.first(where: { Self.normMac($0.address) == norm })
+        let adv = paired.flatMap { matchedNearby(for: $0) }
+            ?? nearbyDevices.first(where: { $0.classicMac.map(Self.normMac) == norm })
+        let keys = noiseKeysFor(target: address, deviceId: adv?.id)
+        let alreadySynced = (existing?.noiseControl?.mode == actualMode)
+            || (confirmedNoiseModes[norm] == actualMode)
+
+        let now = Date()
+        var blockedByPending = false
+        for k in keys {
+            if let pending = pendingNoiseSwitches[k], now < pending.deadline {
+                if actualMode == pending.targetMode {
+                    clearPendingNoiseSwitch(keys: keys, generation: pending.generation)
+                } else {
+                    blockedByPending = true
+                }
+            }
+        }
+        if !blockedByPending {
+            for k in keys {
+                confirmedNoiseModes[k] = actualMode
+            }
+        }
+        if !alreadySynced {
+            let label = paired?.name ?? adv?.name ?? address
+            appendLog("\(label) 降噪状态同步: \(actualMode.displayTitle)")
         }
     }
 

@@ -1,3 +1,4 @@
+import AppKit
 import HalBridge
 import LidPopFFI
 import SwiftUI
@@ -25,11 +26,13 @@ struct MenuBarPopoverView: View {
         .frame(width: 368)
         .animation(LidPopMotion.springSnappy, value: showLogDrawer)
         .modifier(FocusRingHiddenModifier())
+        .background(
+            MenuBarWindowActivationObserver {
+                refreshOnPanelOpen()
+            }
+        )
         .onAppear {
-            // 每次点击打开菜单栏立即刷新音频路由和系统已配对设备状态
-            state.refreshAudioNames()
-            state.refreshPaired()
-            expandedAddress = preferredActiveAddress
+            refreshOnPanelOpen()
         }
         .onChange(of: preferredActiveAddress) { newAddr in
             guard let newAddr else { return }
@@ -193,7 +196,8 @@ struct MenuBarPopoverView: View {
         let adv = state.matchedNearby(for: paired)
         let native = state.nativeStates[AppState.normMac(paired.address)]
         let displayBattery = adv?.battery ?? native?.battery
-        let displayWear = adv?.wear ?? native?.wear
+        // 未连接时不展示佩戴状态，避免耳机刚关机、BLE 离场倒计时未到时短暂残留"佩戴中"
+        let displayWear = paired.connected ? (adv?.wear ?? native?.wear) : nil
         let activeMode = state.effectiveNoiseMode(
             deviceId: adv?.id,
             mac: paired.address,
@@ -578,6 +582,9 @@ struct MenuBarPopoverView: View {
             return caps.modes.map(\.mode)
         }
         if paired.connected, paired.vendorId == 0x004C, native?.noiseControl != nil {
+            if native?.noiseControl?.mode == .adaptive {
+                return [.off, .noiseCancellation, .transparency, .adaptive]
+            }
             return [.off, .noiseCancellation, .transparency]
         }
         let low = paired.name.lowercased()
@@ -608,5 +615,62 @@ struct MenuBarPopoverView: View {
             return "\(v)%\(c ? "⚡" : "")"
         }
         return "左 \(fmt(b.left, b.chargingLeft)) · 右 \(fmt(b.right, b.chargingRight)) · 盒 \(fmt(b.caseBox, b.chargingCase))"
+    }
+
+    private func refreshOnPanelOpen() {
+        // 每次点开菜单栏窗口立即刷新音频路由与系统已配对设备实时状态
+        state.refreshAudioNames()
+        state.refreshPaired()
+        expandedAddress = preferredActiveAddress
+    }
+}
+
+/// 监听 MenuBarExtra(.window) 宿主窗口每次激活展示。
+/// macOS 收起菜单栏窗口时仅隐藏 NSWindow 而不销毁视图树，后续点开不会再次触发 SwiftUI 的 onAppear。
+private struct MenuBarWindowActivationObserver: NSViewRepresentable {
+    var onActivate: () -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onActivate = onActivate
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onActivate = onActivate
+    }
+
+    final class ObserverView: NSView {
+        var onActivate: (() -> Void)?
+        private var keyObserver: NSObjectProtocol?
+        private weak var observedWindow: NSWindow?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attach(to: window)
+        }
+
+        private func attach(to newWindow: NSWindow?) {
+            if observedWindow === newWindow { return }
+            if let keyObserver {
+                NotificationCenter.default.removeObserver(keyObserver)
+                self.keyObserver = nil
+            }
+            observedWindow = newWindow
+            guard let win = newWindow else { return }
+            keyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                self?.onActivate?()
+            }
+        }
+
+        deinit {
+            if let keyObserver {
+                NotificationCenter.default.removeObserver(keyObserver)
+            }
+        }
     }
 }

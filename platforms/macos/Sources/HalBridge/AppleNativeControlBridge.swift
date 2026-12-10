@@ -32,7 +32,35 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         let rawHex: String
     }
 
+    private struct LstmListenerEntry {
+        let address: AudioObjectPropertyAddress
+        let block: AudioObjectPropertyListenerBlock
+        let mac: String
+        let readScope: AudioObjectPropertyScope
+        let label: String
+    }
+
+    private static let macRegex = try? NSRegularExpression(
+        pattern: "([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}"
+    )
+
+    private let monitorQueue = DispatchQueue(label: "lidpop.apple-lstm-monitor", qos: .utility)
+    private var isMonitoring: Bool = false
+    private var onListeningModeChanged: (@Sendable (_ address: String, _ mode: FfiAncMode) -> Void)?
+    private var deviceListListenerAddress: AudioObjectPropertyAddress?
+    private var deviceListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var lstmListeners: [AudioObjectID: LstmListenerEntry] = [:]
+
     public init() {}
+
+    deinit {
+        // 注销时同步清理（若外部未显式 stop）
+        if isMonitoring {
+            monitorQueue.sync {
+                removeAllListenersLocked()
+            }
+        }
+    }
 
     /// 读取系统已配对设备的 Vendor ID 与 Product ID（用于精确识别 Apple 0x004C 设备）
     public static func readDeviceIds(device: IOBluetoothDevice) -> (vendorId: UInt16?, productId: UInt16?) {
@@ -214,10 +242,209 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         )
     }
 
+    // MARK: - CoreAudio 'lstm' 实时事件监听（耳机端按键 / 控制中心切换模式）
+
+    /// 从 CoreAudio DeviceUID（如 "00-97-F1-CC-CB-D3:output"）中提取并归一化蓝牙 MAC 地址
+    internal static func extractMac(fromDeviceUID uid: String) -> String? {
+        guard let regex = macRegex else { return nil }
+        let range = NSRange(uid.startIndex..<uid.endIndex, in: uid)
+        guard let match = regex.firstMatch(in: uid, options: [], range: range),
+              let swiftRange = Range(match.range, in: uid) else {
+            return nil
+        }
+        return uid[swiftRange].lowercased().replacingOccurrences(of: "-", with: ":")
+    }
+
+    /// 启动 CoreAudio 设备列表与 'lstm' 属性变更监听，无需轮询即可感知耳机按键或系统控制中心切换降噪
+    public func startListeningModeMonitor(
+        onChange: @escaping @Sendable (_ address: String, _ mode: FfiAncMode) -> Void
+    ) {
+        monitorQueue.async { [weak self] in
+            guard let self else { return }
+            self.onListeningModeChanged = onChange
+            if !self.isMonitoring {
+                self.isMonitoring = true
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDevices,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                    self?.syncLstmListenersLocked(emitInitial: true)
+                }
+                let st = AudioObjectAddPropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &addr,
+                    self.monitorQueue,
+                    block
+                )
+                if st == noErr {
+                    self.deviceListListenerAddress = addr
+                    self.deviceListListenerBlock = block
+                    LidPopLogger.debug("APPLE", "已注册 CoreAudio 设备列表热插拔监听")
+                } else {
+                    LidPopLogger.error("APPLE", "注册 CoreAudio 设备列表监听失败 OSStatus=\(st)")
+                }
+            }
+            self.syncLstmListenersLocked(emitInitial: true)
+        }
+    }
+
+    /// 兜底重同步一次 'lstm' 监听器（用于捕捉蓝牙刚建链后延迟挂载的 Control/Stream 子对象）
+    public func resyncListeningModeMonitor() {
+        monitorQueue.async { [weak self] in
+            guard let self, self.isMonitoring else { return }
+            self.syncLstmListenersLocked(emitInitial: false)
+        }
+    }
+
+    /// 停止并注销全部 CoreAudio 属性监听器
+    public func stopListeningModeMonitor() {
+        monitorQueue.sync {
+            removeAllListenersLocked()
+            onListeningModeChanged = nil
+        }
+    }
+
+    private func removeAllListenersLocked() {
+        isMonitoring = false
+        if var addr = deviceListListenerAddress, let blk = deviceListListenerBlock {
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                monitorQueue,
+                blk
+            )
+        }
+        deviceListListenerAddress = nil
+        deviceListListenerBlock = nil
+
+        for (objId, entry) in lstmListeners {
+            var addr = entry.address
+            _ = AudioObjectRemovePropertyListenerBlock(objId, &addr, monitorQueue, entry.block)
+        }
+        lstmListeners.removeAll()
+    }
+
+    private func syncLstmListenersLocked(emitInitial: Bool) {
+        let scopes: [AudioObjectPropertyScope] = [
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyScopeInput,
+        ]
+        var desired: [AudioObjectID: (mac: String, readScope: AudioObjectPropertyScope, label: String)] = [:]
+
+        for devId in allAudioDeviceIDs() {
+            guard let uid = audioStringProp(devId, kAudioDevicePropertyDeviceUID),
+                  let mac = Self.extractMac(fromDeviceUID: uid) else {
+                continue
+            }
+            let name = audioStringProp(devId, kAudioObjectPropertyName) ?? "?"
+            let candidate = AudioCandidate(
+                id: devId,
+                uid: uid,
+                name: name,
+                hasOutput: deviceHasOutputStreams(devId)
+            )
+            for (objId, label) in collectSubObjects(for: candidate) {
+                if desired[objId] != nil { continue }
+                for scope in scopes {
+                    var pa = AudioObjectPropertyAddress(
+                        mSelector: Self.selectorLSTM,
+                        mScope: scope,
+                        mElement: kAudioObjectPropertyElementMain
+                    )
+                    guard AudioObjectHasProperty(objId, &pa) else { continue }
+                    var size: UInt32 = 0
+                    guard AudioObjectGetPropertyDataSize(objId, &pa, 0, nil, &size) == noErr,
+                          size > 0 else {
+                        continue
+                    }
+                    desired[objId] = (mac, scope, label)
+                    break
+                }
+            }
+        }
+
+        // 移除已断开或失效的监听对象（已销毁对象可能返回非零 OSStatus，直接忽略）
+        for (objId, entry) in lstmListeners where desired[objId] == nil {
+            var addr = entry.address
+            _ = AudioObjectRemovePropertyListenerBlock(objId, &addr, monitorQueue, entry.block)
+            lstmListeners.removeValue(forKey: objId)
+            LidPopLogger.debug("APPLE", "注销 'lstm' 监听 \(entry.label) mac=\(entry.mac)")
+        }
+
+        // 为新出现的包含 'lstm' 的对象挂上属性监听
+        for (objId, info) in desired where lstmListeners[objId] == nil {
+            var listenAddr = AudioObjectPropertyAddress(
+                mSelector: Self.selectorLSTM,
+                mScope: kAudioObjectPropertyScopeWildcard,
+                mElement: kAudioObjectPropertyElementWildcard
+            )
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.handleLstmPropertyChangedLocked(objectID: objId)
+            }
+            let st = AudioObjectAddPropertyListenerBlock(objId, &listenAddr, monitorQueue, block)
+            if st == noErr {
+                lstmListeners[objId] = LstmListenerEntry(
+                    address: listenAddr,
+                    block: block,
+                    mac: info.mac,
+                    readScope: info.readScope,
+                    label: info.label
+                )
+                let initialMode = readLstmMode(objectID: objId, preferredScope: info.readScope)
+                LidPopLogger.debug(
+                    "APPLE",
+                    "注册 'lstm' 监听成功 \(info.label) mac=\(info.mac) 初始模式=\(initialMode.map { "\($0)" } ?? "nil")"
+                )
+                if emitInitial, let initialMode {
+                    onListeningModeChanged?(info.mac, initialMode)
+                }
+            } else {
+                LidPopLogger.error(
+                    "APPLE",
+                    "注册 'lstm' 监听失败 \(info.label) mac=\(info.mac) OSStatus=\(st)"
+                )
+            }
+        }
+    }
+
+    private func handleLstmPropertyChangedLocked(objectID: AudioObjectID) {
+        guard let entry = lstmListeners[objectID] else { return }
+        guard let mode = readLstmMode(objectID: objectID, preferredScope: entry.readScope) else {
+            return
+        }
+        LidPopLogger.debug(
+            "APPLE",
+            "收到 CoreAudio 'lstm' 变更通知 \(entry.label) mac=\(entry.mac) mode=\(mode)"
+        )
+        onListeningModeChanged?(entry.mac, mode)
+    }
+
+    private func readLstmMode(
+        objectID: AudioObjectID,
+        preferredScope: AudioObjectPropertyScope
+    ) -> FfiAncMode? {
+        let scopes = [
+            preferredScope,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyScopeInput,
+        ]
+        var tried: Set<AudioObjectPropertyScope> = []
+        for scope in scopes where tried.insert(scope).inserted {
+            if let b = readLstmValue(objectID: objectID, scope: scope).byte,
+               let mode = Self.byteToAncMode(b) {
+                return mode
+            }
+        }
+        return nil
+    }
+
     // MARK: - CoreAudio HAL 全端点扫描与 'lstm' / 'lsms' 读写
 
-    private func findMatchingAudioDevices(address: String) -> [AudioCandidate] {
-        let macDash = address.uppercased().replacingOccurrences(of: ":", with: "-")
+    private func allAudioDeviceIDs() -> [AudioDeviceID] {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -233,6 +460,12 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
             return []
         }
+        return ids
+    }
+
+    private func findMatchingAudioDevices(address: String) -> [AudioCandidate] {
+        let macDash = address.uppercased().replacingOccurrences(of: ":", with: "-")
+        let ids = allAudioDeviceIDs()
 
         var matched: [AudioCandidate] = []
         for id in ids {

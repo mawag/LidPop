@@ -24,6 +24,9 @@ const SAME_DEVICE_SAMPLE_GAP_MS: u64 = 20;
 /// 这个上界再加一半余量，否则正在使用的设备会被误判成离场，随后又被当成新到场而重复弹窗。
 /// 配置里的 `absence_reset_secs` 低于它时按它算，这样旧配置文件里存的 7 秒也不会再踩坑。
 const PROTOCOL_MIN_ABSENCE_MS: u64 = 15_000;
+/// 软离场后彻底回收设备轨迹及去重表的静默时长（毫秒），避免长期驻留内存，
+/// 同时保证短时信号遮挡不会丢失 `last_lid_open` / `classic_mac` 等记忆
+const TRACK_HARD_EVICT_MS: u64 = 5 * 60 * 1000;
 /// 逐包 debug 日志只记录不弱于这个值的包，太远的设备对弹窗判断没意义，还会把日志刷爆
 const DEBUG_PACKET_MIN_RSSI: i16 = -80;
 /// 两次广播间隔超过这个值就记一条 debug，用来分析"广播稀疏导致误判离场"
@@ -48,6 +51,8 @@ enum DebouncePhase {
 struct DeviceTrack {
     state: HeadphoneState,
     phase: DebouncePhase,
+    /// 当前是否处于在场态（软离场后置 false，UI 不再展示，但短时保留轨迹记忆防误弹）
+    present: bool,
     /// 最近计入防抖窗口的时间戳与 RSSI
     window: VecDeque<(u64, i16)>,
     last_sample_counted_ms: Option<u64>,
@@ -106,6 +111,7 @@ impl DeviceTrack {
                 connected_host_tail: info.connected_host_tail,
             },
             phase: DebouncePhase::Idle,
+            present: true,
             window: VecDeque::new(),
             last_sample_counted_ms: None,
             last_lid_open: info.lid_open,
@@ -149,7 +155,9 @@ impl DeviceTrack {
     fn merge_adv(&mut self, info: AdvertisementInfo, ts: u64, config: &AppConfig) {
         self.state.name = info.name;
         self.state.rssi = info.rssi;
-        self.state.lid_open = info.lid_open;
+        if info.lid_open.is_some() {
+            self.state.lid_open = info.lid_open;
+        }
         if info.is_primary_battery_source {
             self.merge_battery_smoothed(info.battery);
             self.last_primary_battery_ms = Some(ts);
@@ -224,7 +232,12 @@ impl ProximityEngine {
     }
 
     pub fn devices(&self) -> Vec<HeadphoneState> {
-        let mut v: Vec<_> = self.tracks.values().map(|t| t.state.clone()).collect();
+        let mut v: Vec<_> = self
+            .tracks
+            .values()
+            .filter(|t| t.present)
+            .map(|t| t.state.clone())
+            .collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
     }
@@ -258,8 +271,11 @@ impl ProximityEngine {
         let is_new_track = !self.tracks.contains_key(&dev_id);
         let absence_ms_for_log = self.effective_absence_ms();
 
+        let was_absent = self.tracks.get(&dev_id).map(|t| !t.present).unwrap_or(false);
+
         if let Some(track) = self.tracks.get_mut(&dev_id) {
             track.merge_adv(info, ts, &self.config);
+            track.present = true;
         } else {
             self.tracks.insert(
                 dev_id.clone(),
@@ -268,7 +284,10 @@ impl ProximityEngine {
         }
 
         let track = self.tracks.get_mut(&dev_id).unwrap();
-        track.last_lid_open = new_lid;
+        // 仅在广播明确携带开合盖状态时更新记忆，避免多帧协议中夹杂的 None 帧冲掉已开盖状态
+        if new_lid.is_some() {
+            track.last_lid_open = new_lid;
+        }
 
         if is_new_track {
             debug!(
@@ -277,6 +296,11 @@ impl ProximityEngine {
                 track.state.name,
                 track.state.capabilities.has_lid_event,
                 track.state.capabilities.has_wear_detection
+            );
+        } else if was_absent {
+            debug!(
+                "软离场设备重新出现 dev={} name={} prev_lid={:?} new_lid={:?}",
+                dev_id, track.state.name, prev_lid, new_lid
             );
         } else if let Some(prev) = prev_seen_ms {
             let gap = ts.saturating_sub(prev);
@@ -290,7 +314,7 @@ impl ProximityEngine {
             }
         }
 
-        // 明确收到关盖信号：立即解锁并关闭弹窗
+        // 明确收到关盖信号：立即解锁并关闭弹窗，同时向 UI 推送合盖后的最新状态
         if new_lid == Some(false) {
             debug!(
                 "收到关盖信号 dev={} phase={:?}，重置为 Idle",
@@ -304,6 +328,9 @@ impl ProximityEngine {
                 });
             }
             track.phase = DebouncePhase::Idle;
+            events.push(EngineEvent::DeviceUpdated {
+                device: track.state.clone(),
+            });
             return events;
         }
 
@@ -485,13 +512,11 @@ impl ProximityEngine {
                 }
             }
 
-            // 再检查离场超时（任意非 Idle 状态）
-            if track.phase != DebouncePhase::Idle
-                && now_ms.saturating_sub(track.state.last_seen_ms) >= absence_ms
-            {
+            // 软离场超时：不再限于非 Idle，确保从未触发弹窗的远场设备也会按时离场
+            if track.present && now_ms.saturating_sub(track.state.last_seen_ms) >= absence_ms {
                 // 离场判定是"同一次在场却再次弹窗"的关键，info 级别就要能看到间隔
                 info!(
-                    "判定离场，重置为 Idle dev={} name={} 静默={}ms（生效阈值 {}ms，配置值 {}s，协议下限 {}ms）原状态={:?} 最后rssi={:?}",
+                    "判定软离场，重置为 Idle dev={} name={} 静默={}ms（生效阈值 {}ms，配置值 {}s，协议下限 {}ms）原状态={:?} 最后rssi={:?}",
                     dev_id,
                     track.state.name,
                     now_ms.saturating_sub(track.state.last_seen_ms),
@@ -507,8 +532,21 @@ impl ProximityEngine {
                         reason: DismissReason::DeviceLeft,
                     });
                 }
+                track.present = false;
                 track.phase = DebouncePhase::Idle;
                 track.window.clear();
+                // 清空瞬态实时字段，保留 classic_mac 与 last_lid_open 供短时重现复用
+                track.state.lid_open = None;
+                track.state.wear = None;
+                track.state.rssi = None;
+                track.state.battery = BatteryInfo::default();
+                track.state.noise_control = None;
+                track.state.connection = ConnectionState::Disconnected;
+                track.missing_bat_ticks = [0; 4];
+                track.last_primary_battery_ms = None;
+                events.push(EngineEvent::DeviceLost {
+                    device_id: dev_id.clone(),
+                });
                 continue;
             }
 
@@ -523,6 +561,24 @@ impl ProximityEngine {
                 }
             }
         }
+
+        // 延迟硬回收：长期未再出现的设备彻底移出内存，并同步清理外设去重表
+        let evict_ms = TRACK_HARD_EVICT_MS.max(absence_ms);
+        self.tracks.retain(|dev_id, track| {
+            let keep = track.present || now_ms.saturating_sub(track.state.last_seen_ms) < evict_ms;
+            if !keep {
+                debug!(
+                    "硬回收长期离场设备轨迹 dev={} name={} 静默={}ms",
+                    dev_id,
+                    track.state.name,
+                    now_ms.saturating_sub(track.state.last_seen_ms)
+                );
+            }
+            keep
+        });
+        self.last_peripheral_ts
+            .retain(|_, last_ts| now_ms.saturating_sub(*last_ts) < evict_ms);
+
         events
     }
 
@@ -565,12 +621,13 @@ impl ProximityEngine {
     ) -> Option<EngineEvent> {
         let want_mac = normalize_mac(device_id_or_mac);
         let Some(track) = self.tracks.values_mut().find(|t| {
-            t.state.id == device_id_or_mac
-                || t.state
-                    .classic_mac
-                    .as_deref()
-                    .map(|m| normalize_mac(m) == want_mac)
-                    .unwrap_or(false)
+            t.present
+                && (t.state.id == device_id_or_mac
+                    || t.state
+                        .classic_mac
+                        .as_deref()
+                        .map(|m| normalize_mac(m) == want_mac)
+                        .unwrap_or(false))
         }) else {
             debug!(
                 "状态补丁没找到对应设备 key={} patch={:?}",
@@ -980,5 +1037,181 @@ mod tests {
         );
         eng.handle_packet(&back);
         assert_eq!(eng.devices()[0].battery.right, Some(99));
+    }
+
+    #[test]
+    fn 远场_idle_设备超时也会软离场且不重复推送() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        // 弱信号设备停留在 Idle 阶段
+        eng.handle_packet(&beats_pkt(1000, "far1", -78, BEATS_UNCONN));
+        assert_eq!(eng.devices().len(), 1);
+        let dev_id = eng.devices()[0].id.clone();
+
+        // 15 秒后软离场：推 DeviceLost，devices() 不再包含它
+        let ev1 = eng.tick(16_000);
+        assert!(ev1
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DeviceLost { device_id } if device_id == &dev_id)));
+        assert!(eng.devices().is_empty());
+
+        // 后续 tick 不重复推 DeviceLost
+        let ev2 = eng.tick(20_000);
+        assert!(ev2.is_empty());
+    }
+
+    #[test]
+    fn 软离场清空佩戴与电量且_5_分钟后硬回收() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        eng.handle_packet(&beats_pkt(1000, "p1", -65, BEATS_UNCONN));
+        let dev_id = eng.devices()[0].id.clone();
+
+        // 通过控制通道写入佩戴状态（模拟 AppleNativeControlBridge 回写）
+        let patch_ev = eng.apply_state_patch(
+            &dev_id,
+            StatePatch {
+                wear: Some(crate::model::WearState {
+                    left_in_ear: Some(true),
+                    right_in_ear: Some(true),
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(patch_ev.is_some());
+        assert!(eng.devices()[0].wear.is_some());
+
+        // 15s 后软离场：推 DeviceLost、清空瞬态字段、且迟到补丁不再命中
+        let lost = eng.tick(16_000);
+        assert!(lost
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DeviceLost { device_id } if device_id == &dev_id)));
+        assert!(eng.devices().is_empty());
+        assert!(eng.tracks.contains_key(&dev_id));
+        assert!(eng
+            .apply_state_patch(
+                &dev_id,
+                StatePatch {
+                    wear: Some(crate::model::WearState {
+                        left_in_ear: Some(true),
+                        right_in_ear: Some(true),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .is_none());
+
+        // 短时重现后不会带出关机前残留的 wear
+        eng.handle_packet(&beats_pkt(20_000, "p1", -65, BEATS_UNCONN));
+        assert_eq!(eng.devices().len(), 1);
+        assert!(eng.devices()[0].wear.is_none());
+
+        // 再次静默超过 5 分钟 -> 彻底硬回收 track 和 last_peripheral_ts
+        eng.tick(35_000);
+        assert!(eng.tracks.contains_key(&dev_id));
+        eng.tick(20_000 + TRACK_HARD_EVICT_MS);
+        assert!(!eng.tracks.contains_key(&dev_id));
+        assert!(!eng.last_peripheral_ts.contains_key("p1"));
+    }
+
+    struct MockLidDriver;
+    impl crate::driver::AdvertisementParser for MockLidDriver {
+        fn matches(&self, adv: &RawBlePacket) -> bool {
+            adv.manufacturer_data.contains_key(&0xBEEF)
+        }
+        fn parse(&self, adv: &RawBlePacket) -> Option<AdvertisementInfo> {
+            let lid_open = match adv.manufacturer_data.get(&0xBEEF)?.as_str() {
+                "01" => Some(true),
+                "00" => Some(false),
+                _ => None,
+            };
+            Some(AdvertisementInfo {
+                device_id: format!("mock:lid:{}", adv.peripheral_id),
+                brand: "mock".into(),
+                name: "Mock Lid Buds".into(),
+                model_id: None,
+                lid_open,
+                lid_counter: None,
+                battery: BatteryInfo {
+                    left: Some(80),
+                    ..Default::default()
+                },
+                wear: None,
+                capabilities: crate::model::DeviceCapabilities {
+                    form_factor: crate::model::FormFactor::TwsWithCase,
+                    has_lid_event: true,
+                    has_wear_detection: false,
+                    noise_control: None,
+                    toggles: vec![],
+                    control_transport: crate::model::TransportKind::None,
+                },
+                classic_mac: None,
+                connected_host_tail: None,
+                rssi: adv.rssi,
+                is_primary_battery_source: true,
+            })
+        }
+    }
+
+    fn mock_lid_pkt(ts: u64, open: Option<bool>, rssi: i16) -> RawBlePacket {
+        let hex_val = match open {
+            Some(true) => "01",
+            Some(false) => "00",
+            None => "ff",
+        };
+        RawBlePacket {
+            timestamp_ms: ts,
+            event_kind: "manufacturer_data".into(),
+            peripheral_id: "lid1".into(),
+            local_name: None,
+            rssi: Some(rssi),
+            tx_power: None,
+            manufacturer_data: [(0xBEEF, hex_val.into())].into_iter().collect(),
+            service_data: Default::default(),
+            services: vec![],
+        }
+    }
+
+    #[test]
+    fn 关盖推送状态更新_且开盖设备软离场或夹空帧不误弹窗() {
+        let mut reg = DriverRegistry::empty();
+        reg.register(Box::new(MockLidDriver));
+        let mut eng = ProximityEngine::new(AppConfig::default(), reg);
+
+        // 首次开盖 -> 触发弹窗
+        let ev1 = eng.handle_packet(&mock_lid_pkt(1000, Some(true), -42));
+        assert!(ev1
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+
+        // 15 秒软离场，但保留 last_lid_open = Some(true)
+        let ev_lost = eng.tick(16_000);
+        assert!(ev_lost
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DeviceLost { .. })));
+
+        // 18 秒先来一帧不含开盖字段的广播（None），不应冲掉 last_lid_open 记忆
+        let ev_none = eng.handle_packet(&mock_lid_pkt(18_000, None, -42));
+        assert!(!ev_none
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+
+        // 20 秒再来开盖帧：因上次已知状态仍是开盖，UI 恢复显示但不应误触发第二次弹窗
+        let ev_back = eng.handle_packet(&mock_lid_pkt(20_000, Some(true), -42));
+        assert!(!ev_back
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+        assert!(ev_back
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DeviceUpdated { .. })));
+
+        // 明确合盖：必须推送 DeviceUpdated（修复 G4），且之后再开盖能重新弹窗
+        let ev_close = eng.handle_packet(&mock_lid_pkt(21_000, Some(false), -42));
+        assert!(ev_close
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DeviceUpdated { device } if device.lid_open == Some(false))));
+
+        let ev_reopen = eng.handle_packet(&mock_lid_pkt(22_000, Some(true), -42));
+        assert!(ev_reopen
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
     }
 }

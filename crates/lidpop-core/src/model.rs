@@ -229,6 +229,10 @@ pub enum EngineEvent {
         device_id: String,
         reason: DismissReason,
     },
+    /// 设备离场（超过静默阈值未再收到广播），UI 应移除实时缓存
+    DeviceLost {
+        device_id: String,
+    },
     /// 调试用：原始广播包，供校准界面实时显示 RSSI
     DiagnosticPacket {
         raw: RawBlePacketLite,

@@ -2,8 +2,8 @@
 
 use crate::hal_bridge::{FfiEventListener, FfiHalAdapter, FfiPlatformHal};
 use crate::types::{
-    FfiAncMode, FfiAppConfig, FfiDeviceBinding, FfiDismissReason, FfiError, FfiHeadphoneState,
-    FfiPairedDevice, FfiStatePatch,
+    FfiAncMode, FfiAppConfig, FfiDeviceBinding, FfiDismissReason, FfiEngineEvent, FfiError,
+    FfiHeadphoneState, FfiPairedDevice, FfiStatePatch,
 };
 use lidpop_core::ble::BleScanner;
 use lidpop_core::config::{default_data_dir, AppConfig};
@@ -40,7 +40,99 @@ struct SessionCallback {
     mac_key: String,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<ActiveControlSession>>>>>,
     engine: Arc<Mutex<ProximityEngine>>,
+    store: Arc<Mutex<BindingStore>>,
+    hal: Arc<dyn PlatformHal>,
     listener: Arc<dyn FfiEventListener>,
+}
+
+/// 统一应用状态补丁并通知 UI：先按候选 key/MAC 匹配活跃 BLE 轨迹，
+/// 未命中时再按 BindingStore（含设备名称自动解析）匹配并回写；注意全程不在持锁期间调用 HAL 或 listener。
+#[allow(clippy::too_many_arguments)]
+fn apply_patch_and_notify(
+    engine: &Arc<Mutex<ProximityEngine>>,
+    store: &Arc<Mutex<BindingStore>>,
+    hal: &Arc<dyn PlatformHal>,
+    listener: &Arc<dyn FfiEventListener>,
+    address: &str,
+    matched_id: Option<&str>,
+    paired_hint: Option<&[PairedDeviceInfo]>,
+    patch: StatePatch,
+    emit_control_event: bool,
+) {
+    let norm_mac = normalize_mac(address);
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(id) = matched_id {
+        keys.push(id.to_string());
+    }
+    if !keys.iter().any(|k| k == &norm_mac) {
+        keys.push(norm_mac.clone());
+    }
+    {
+        let st = store.lock().unwrap();
+        for b in st.list() {
+            if normalize_mac(&b.paired_address) == norm_mac && !keys.contains(&b.device_id) {
+                keys.push(b.device_id);
+            }
+        }
+    }
+    debug!("应用状态补丁 addr={address} 候选 key={keys:?}");
+
+    let (mut updated_event, present_devices) = {
+        let mut eng = engine.lock().unwrap();
+        let mut hit = None;
+        for key in &keys {
+            if let Some(ev) = eng.apply_state_patch(key, patch.clone()) {
+                hit = Some(ev);
+                break;
+            }
+        }
+        let devices = if hit.is_none() {
+            Some(eng.devices())
+        } else {
+            None
+        };
+        (hit, devices)
+    };
+
+    if updated_event.is_none() {
+        if let Some(devices) = present_devices.filter(|d| !d.is_empty()) {
+            let owned_paired = if paired_hint.is_some() {
+                None
+            } else {
+                hal.list_paired_devices().ok()
+            };
+            if let Some(paired) = paired_hint.or(owned_paired.as_deref()) {
+                let resolved_id = {
+                    let st = store.lock().unwrap();
+                    devices.into_iter().find_map(|dev| {
+                        match st.resolve(&dev, paired) {
+                            BindingResolution::Matched(p)
+                                if normalize_mac(&p.address) == norm_mac =>
+                            {
+                                Some(dev.id)
+                            }
+                            _ => None,
+                        }
+                    })
+                };
+                if let Some(dev_id) = resolved_id {
+                    debug!("通过 BindingStore 解析补丁目标 addr={address} -> dev={dev_id}");
+                    let mut eng = engine.lock().unwrap();
+                    updated_event = eng.apply_state_patch(&dev_id, patch.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(ev) = updated_event {
+        listener.on_event(ev.into());
+    }
+    if emit_control_event {
+        listener.on_event(FfiEngineEvent::ControlStateChanged {
+            address: norm_mac,
+            patch: patch.into(),
+        });
+    }
 }
 
 impl SessionCallback {
@@ -51,7 +143,8 @@ impl SessionCallback {
         ready_flag: &mut bool,
         pending: &mut VecDeque<DeviceCommand>,
         session: &mut dyn ControlSession,
-    ) {
+    ) -> Vec<StatePatch> {
+        let mut patches = Vec::new();
         for out in outputs {
             match out {
                 DriverOutput::Send(bytes) => {
@@ -72,32 +165,35 @@ impl SessionCallback {
                     // 握手/鉴权就绪后立刻把排队的指令发出去
                     while let Some(cmd) = pending.pop_front() {
                         for next_out in session.command(cmd) {
-                            if let DriverOutput::Send(bytes) = next_out {
-                                if let Some(ch) = channel {
-                                    if let Err(e) = ch.send(bytes) {
-                                        error!("排队指令发送失败 mac={}: {e}", self.mac_key);
+                            match next_out {
+                                DriverOutput::Send(bytes) => {
+                                    if let Some(ch) = channel {
+                                        if let Err(e) = ch.send(bytes) {
+                                            error!("排队指令发送失败 mac={}: {e}", self.mac_key);
+                                        }
                                     }
                                 }
+                                DriverOutput::StateChanged(patch) => {
+                                    patches.push(patch);
+                                }
+                                DriverOutput::Error(e) => {
+                                    error!("排队指令报错 mac={}: {e}", self.mac_key);
+                                }
+                                DriverOutput::Ready => {}
                             }
                         }
                     }
                 }
                 DriverOutput::StateChanged(patch) => {
                     debug!("控制会话上报状态 mac={} patch={:?}", self.mac_key, patch);
-                    if let Some(ev) = self
-                        .engine
-                        .lock()
-                        .unwrap()
-                        .apply_state_patch(&self.mac_key, patch)
-                    {
-                        self.listener.on_event(ev.into());
-                    }
+                    patches.push(patch);
                 }
                 DriverOutput::Error(e) => {
                     error!("控制会话报错 mac={}: {e}", self.mac_key);
                 }
             }
         }
+        patches
     }
 }
 
@@ -108,18 +204,34 @@ impl ChannelCallback for SessionCallback {
             guard.get(&self.mac_key).cloned()
         };
         let Some(entry) = entry else { return };
-        let mut st = entry.lock().unwrap();
-        let ActiveControlSession {
-            session,
-            channel,
-            ready,
-            pending_cmds,
-            ..
-        } = &mut *st;
-        debug!("控制通道收到 mac={} {} 字节", self.mac_key, data.len());
-        let outs = session.on_bytes(&data);
-        let ch_ref = channel.as_deref();
-        self.dispatch_outputs(outs, ch_ref, ready, pending_cmds, session.as_mut());
+        let patches = {
+            let mut st = entry.lock().unwrap();
+            let ActiveControlSession {
+                session,
+                channel,
+                ready,
+                pending_cmds,
+                ..
+            } = &mut *st;
+            debug!("控制通道收到 mac={} {} 字节", self.mac_key, data.len());
+            let outs = session.on_bytes(&data);
+            let ch_ref = channel.as_deref();
+            self.dispatch_outputs(outs, ch_ref, ready, pending_cmds, session.as_mut())
+        };
+        // 释放会话锁后再通知引擎与 UI，避免在持锁期间回调 HAL 或 listener
+        for patch in patches {
+            apply_patch_and_notify(
+                &self.engine,
+                &self.store,
+                &self.hal,
+                &self.listener,
+                &self.mac_key,
+                None,
+                None,
+                patch,
+                true,
+            );
+        }
     }
 
     fn on_closed(&self) {
@@ -341,6 +453,7 @@ impl LidPopRuntime {
                 self.apply_patch_for_target(
                     &target.address,
                     matched_dev.as_ref().map(|d| d.id.as_str()),
+                    &paired,
                     patch,
                 );
             }
@@ -381,6 +494,7 @@ impl LidPopRuntime {
                 self.apply_patch_for_target(
                     &target.address,
                     matched_dev.as_ref().map(|d| d.id.as_str()),
+                    &paired,
                     patch,
                 );
             }
@@ -416,6 +530,7 @@ impl LidPopRuntime {
             self.apply_patch_for_target(
                 &target.address,
                 matched_dev.as_ref().map(|d| d.id.as_str()),
+                &paired,
                 patch,
             );
             return Some(ffi_patch);
@@ -564,6 +679,8 @@ impl LidPopRuntime {
             mac_key: mac_key.clone(),
             sessions: Arc::clone(&self.sessions),
             engine: Arc::clone(&self.engine),
+            store: Arc::clone(&self.store),
+            hal: Arc::clone(&self.hal),
             listener: Arc::clone(&self.listener),
         });
         let ch = match self.hal.open_channel(target.address.clone(), transport, cb) {
@@ -617,6 +734,8 @@ impl LidPopRuntime {
             mac_key: mac_key.clone(),
             sessions: Arc::clone(&self.sessions),
             engine: Arc::clone(&self.engine),
+            store: Arc::clone(&self.store),
+            hal: Arc::clone(&self.hal),
             listener: Arc::clone(&self.listener),
         });
         debug!("静默建立控制会话 mac={mac_key} brand={brand}");
@@ -635,29 +754,24 @@ impl LidPopRuntime {
         st.channel = Some(ch);
     }
 
-    fn apply_patch_for_target(&self, address: &str, matched_id: Option<&str>, patch: StatePatch) {
-        let norm_mac = normalize_mac(address);
-        let mut keys: Vec<String> = Vec::new();
-        if let Some(id) = matched_id {
-            keys.push(id.to_string());
-        }
-        keys.push(norm_mac.clone());
-        {
-            let store = self.store.lock().unwrap();
-            for b in store.list() {
-                if normalize_mac(&b.paired_address) == norm_mac && !keys.contains(&b.device_id) {
-                    keys.push(b.device_id);
-                }
-            }
-        }
-        debug!("应用状态补丁 addr={address} 候选 key={keys:?}");
-        let mut eng = self.engine.lock().unwrap();
-        for key in keys {
-            if let Some(ev) = eng.apply_state_patch(&key, patch.clone()) {
-                self.listener.on_event(ev.into());
-                return;
-            }
-        }
+    fn apply_patch_for_target(
+        &self,
+        address: &str,
+        matched_id: Option<&str>,
+        paired: &[PairedDeviceInfo],
+        patch: StatePatch,
+    ) {
+        apply_patch_and_notify(
+            &self.engine,
+            &self.store,
+            &self.hal,
+            &self.listener,
+            address,
+            matched_id,
+            Some(paired),
+            patch,
+            false,
+        );
     }
 
     fn resolve_target(
@@ -1108,6 +1222,168 @@ mod tests {
             .refresh_native_state("02:00:00:44:55:66".into())
             .is_none());
         assert!(hal_fail.sent.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 原生刷新按设备名解析补丁回写_apple_轨迹() {
+        let dir = temp_dir("apple-resolve");
+        let _ = std::fs::remove_dir_all(&dir);
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Beats Studio Pro".into(),
+            address: "00:97:f1:cc:cb:d3".into(),
+            connected: true,
+            vendor_id: Some(0x004C),
+            product_id: Some(0x2017),
+        }]);
+        *hal.native_l2cap.lock().unwrap() = true;
+        *hal.native_state.lock().unwrap() = Some(FfiStatePatch {
+            noise_control: Some(crate::types::FfiNoiseControlState {
+                mode: FfiAncMode::Transparency,
+                level: None,
+                active_toggles: vec![],
+            }),
+            ..Default::default()
+        });
+        let listener = MockListener::new();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            listener.clone(),
+        )
+        .unwrap();
+
+        // 喂入一包 Beats BLE 广播（无 classic_mac、无手动绑定）
+        let pkt = lidpop_core::model::RawBlePacket {
+            timestamp_ms: 1000,
+            event_kind: "manufacturer_data".into(),
+            peripheral_id: "beats-uuid-1".into(),
+            local_name: Some("LE-Beats".into()),
+            rssi: Some(-60),
+            tx_power: None,
+            manufacturer_data: [(
+                0x004C,
+                "071901172000088007070404550f0faabbcc0000000000905cdbb2".into(),
+            )]
+            .into_iter()
+            .collect(),
+            service_data: Default::default(),
+            services: vec![],
+        };
+        rt.engine.lock().unwrap().handle_packet(&pkt);
+
+        let patch = rt.refresh_native_state("00:97:f1:cc:cb:d3".into());
+        assert!(patch.is_some());
+        let events = listener.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FfiEngineEvent::DeviceUpdated { device }
+                if device.noise_control.as_ref().map(|n| &n.mode) == Some(&FfiAncMode::Transparency)
+        )));
+        let devs = rt.list_devices();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(
+            devs[0].noise_control.as_ref().map(|n| &n.mode),
+            Some(&FfiAncMode::Transparency)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 控制通道推送模式变化_无_ble_轨迹也能发出_control_state_changed() {
+        let dir = temp_dir("ctrl-no-ble");
+        let _ = std::fs::remove_dir_all(&dir);
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Redmi Buds 5 Pro".into(),
+            address: "02:00:00:44:55:66".into(),
+            connected: true,
+            vendor_id: None,
+            product_id: None,
+        }]);
+        let listener = MockListener::new();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            listener.clone(),
+        )
+        .unwrap();
+
+        // 不喂任何 BLE 包，只静默建立 RFCOMM 控制会话
+        assert!(rt
+            .refresh_native_state("02:00:00:44:55:66".into())
+            .is_none());
+        let cb = hal.cb.lock().unwrap().clone().unwrap();
+        // 注入耳机主动上报的 0xF4 通透模式帧
+        let f4_transparency = hex::decode("fedcbac7f400060404000b0200ef").unwrap();
+        cb.on_data(f4_transparency);
+
+        let events = listener.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FfiEngineEvent::ControlStateChanged { address, patch }
+                if address == "02:00:00:44:55:66"
+                    && patch.noise_control.as_ref().map(|n| &n.mode) == Some(&FfiAncMode::Transparency)
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 控制通道推送模式变化_有_ble_轨迹无_mac_也能同步更新轨迹与控制事件() {
+        let dir = temp_dir("ctrl-ble-no-mac");
+        let _ = std::fs::remove_dir_all(&dir);
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Redmi Buds 5 Pro".into(),
+            address: "02:00:00:44:55:66".into(),
+            connected: true,
+            vendor_id: None,
+            product_id: None,
+        }]);
+        let listener = MockListener::new();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            listener.clone(),
+        )
+        .unwrap();
+
+        // 喂入一包仅含 0xFD2D 的广播（无 0xFF00，classic_mac 为 None）
+        let pkt = lidpop_core::model::RawBlePacket {
+            timestamp_ms: 1000,
+            event_kind: "service_data".into(),
+            peripheral_id: "redmi-uuid-1".into(),
+            local_name: None,
+            rssi: Some(-60),
+            tx_power: None,
+            manufacturer_data: Default::default(),
+            service_data: [(
+                "0000fd2d-0000-1000-8000-00805f9b34fb".into(),
+                "01010600b105d4adf2057400d0da64066c5017277f800100".into(),
+            )]
+            .into_iter()
+            .collect(),
+            services: vec![],
+        };
+        rt.engine.lock().unwrap().handle_packet(&pkt);
+
+        assert!(rt
+            .refresh_native_state("02:00:00:44:55:66".into())
+            .is_none());
+        let cb = hal.cb.lock().unwrap().clone().unwrap();
+        let f4_transparency = hex::decode("fedcbac7f400060404000b0200ef").unwrap();
+        cb.on_data(f4_transparency);
+
+        let events = listener.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FfiEngineEvent::DeviceUpdated { device }
+                if device.noise_control.as_ref().map(|n| &n.mode) == Some(&FfiAncMode::Transparency)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FfiEngineEvent::ControlStateChanged { address, patch }
+                if address == "02:00:00:44:55:66"
+                    && patch.noise_control.as_ref().map(|n| &n.mode) == Some(&FfiAncMode::Transparency)
+        )));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
