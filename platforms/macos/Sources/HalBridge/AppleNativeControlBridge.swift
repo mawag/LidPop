@@ -55,26 +55,26 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
 
         let devices = findMatchingAudioDevices(address: address)
         if devices.isEmpty {
-            LidPopLogger.log("APPLE", "切换失败 addr=\(address): CoreAudio 中未找到任何包含该 MAC 的音频端点")
+            LidPopLogger.error("APPLE", "切换失败 addr=\(address): CoreAudio 中未找到任何包含该 MAC 的音频端点")
             throw FfiError.Platform(msg: "未找到匹配的 CoreAudio 蓝牙音频端点，请确认耳机已作为音频设备连接")
         }
 
         let summary = devices.map { "\($0.id)(\($0.uid), out=\($0.hasOutput))" }.joined(separator: "; ")
-        LidPopLogger.log("APPLE", "开始扫描 CoreAudio 端点 addr=\(address) target=\(targetByte) 匹配=[\(summary)]")
+        LidPopLogger.debug("APPLE", "开始扫描 CoreAudio 端点 addr=\(address) target=\(targetByte) 匹配=[\(summary)]")
 
         let lstmTargets = scanLstmTargets(in: devices)
         let lsmsInfo = scanLsmsSummary(in: devices)
         if !lsmsInfo.isEmpty {
-            LidPopLogger.log("APPLE", "发现 'lsms' 属性: \(lsmsInfo.joined(separator: "; "))")
+            LidPopLogger.debug("APPLE", "发现 'lsms' 属性: \(lsmsInfo.joined(separator: "; "))")
         }
 
         if lstmTargets.isEmpty {
-            LidPopLogger.log("APPLE", "所有匹配 CoreAudio 端点及其 Control/Stream 均未暴露 'lstm' 属性")
+            LidPopLogger.error("APPLE", "所有匹配 CoreAudio 端点及其 Control/Stream 均未暴露 'lstm' 属性")
             throw FfiError.Platform(msg: "当前 macOS 音频端点未暴露 'lstm' 降噪控制属性，可运行 probe-apple 核对端点信息，或在系统控制中心切换")
         }
 
         for t in lstmTargets {
-            LidPopLogger.log(
+            LidPopLogger.debug(
                 "APPLE",
                 "扫描到 'lstm' \(t.label)[\(t.scopeName)] size=\(t.size) settable=\(t.settable) cur=\(t.currentByte.map(String.init) ?? "nil") hex=\(t.rawHex)"
             )
@@ -91,13 +91,13 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
             if st != noErr {
                 let errText = "\(t.label)[\(t.scopeName)] OSStatus=\(st)"
                 writeErrors.append(errText)
-                LidPopLogger.log("APPLE", "写入 'lstm' 失败: \(errText)")
+                LidPopLogger.error("APPLE", "写入 'lstm' 失败: \(errText)")
                 continue
             }
 
             Thread.sleep(forTimeInterval: 0.15)
             let readBack = readLstmValue(objectID: t.objectID, scope: t.scope)
-            LidPopLogger.log(
+            LidPopLogger.debug(
                 "APPLE",
                 "写入 'lstm' 返回 noErr \(t.label)[\(t.scopeName)] after=\(readBack.byte.map(String.init) ?? "nil") hex=\(readBack.hex)"
             )
@@ -108,7 +108,7 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         }
 
         let detail = writeErrors.joined(separator: "；")
-        LidPopLogger.log("APPLE", "CoreAudio 'lstm' 切换未生效: \(detail)")
+        LidPopLogger.error("APPLE", "CoreAudio 'lstm' 切换未生效: \(detail)")
         throw FfiError.Platform(msg: "macOS CoreAudio 切换降噪未生效（\(detail)），请先用系统控制中心切换")
     }
 

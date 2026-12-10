@@ -14,6 +14,7 @@ use lidpop_core::engine::ProximityEngine;
 use lidpop_core::hal::{ChannelCallback, ClassicChannel, HalError, PairedDeviceInfo, PlatformHal};
 use lidpop_core::model::{DismissReason, HeadphoneState, TransportKind};
 use lidpop_core::store::{normalize_mac, BindingResolution, BindingStore, DeviceBinding};
+use log::{debug, error, info};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -55,23 +56,34 @@ impl SessionCallback {
             match out {
                 DriverOutput::Send(bytes) => {
                     if let Some(ch) = channel {
-                        let _ = ch.send(bytes);
+                        debug!("控制通道发送 mac={} {} 字节", self.mac_key, bytes.len());
+                        if let Err(e) = ch.send(bytes) {
+                            error!("控制通道发送失败 mac={}: {e}", self.mac_key);
+                        }
                     }
                 }
                 DriverOutput::Ready => {
+                    info!(
+                        "控制会话就绪 mac={}，待发指令 {} 条",
+                        self.mac_key,
+                        pending.len()
+                    );
                     *ready_flag = true;
                     // 握手/鉴权就绪后立刻把排队的指令发出去
                     while let Some(cmd) = pending.pop_front() {
                         for next_out in session.command(cmd) {
                             if let DriverOutput::Send(bytes) = next_out {
                                 if let Some(ch) = channel {
-                                    let _ = ch.send(bytes);
+                                    if let Err(e) = ch.send(bytes) {
+                                        error!("排队指令发送失败 mac={}: {e}", self.mac_key);
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 DriverOutput::StateChanged(patch) => {
+                    debug!("控制会话上报状态 mac={} patch={:?}", self.mac_key, patch);
                     if let Some(ev) = self
                         .engine
                         .lock()
@@ -81,7 +93,9 @@ impl SessionCallback {
                         self.listener.on_event(ev.into());
                     }
                 }
-                DriverOutput::Error(_) => {}
+                DriverOutput::Error(e) => {
+                    error!("控制会话报错 mac={}: {e}", self.mac_key);
+                }
             }
         }
     }
@@ -102,12 +116,14 @@ impl ChannelCallback for SessionCallback {
             pending_cmds,
             ..
         } = &mut *st;
+        debug!("控制通道收到 mac={} {} 字节", self.mac_key, data.len());
         let outs = session.on_bytes(&data);
         let ch_ref = channel.as_deref();
         self.dispatch_outputs(outs, ch_ref, ready, pending_cmds, session.as_mut());
     }
 
     fn on_closed(&self) {
+        info!("控制通道已关闭 mac={}", self.mac_key);
         self.sessions.lock().unwrap().remove(&self.mac_key);
     }
 }
@@ -145,6 +161,12 @@ impl LidPopRuntime {
         let store = BindingStore::load_or_default(&bindings_path)
             .map_err(|e| FfiError::Config { msg: e.to_string() })?;
 
+        info!(
+            "运行时初始化 配置目录={} 已有绑定={}",
+            dir.display(),
+            store.list().len()
+        );
+        debug!("当前配置: {:?}", config);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -166,13 +188,14 @@ impl LidPopRuntime {
     pub fn start(&self) -> Result<(), FfiError> {
         let mut slot = self.scan_task.lock().unwrap();
         if slot.is_some() {
+            debug!("扫描任务已在运行，忽略重复启动");
             return Ok(());
         }
 
-        let (mut rx, handle) = self
-            .rt
-            .block_on(BleScanner::start_scan())
-            .map_err(|e| FfiError::Runtime { msg: e.to_string() })?;
+        let (mut rx, handle) = self.rt.block_on(BleScanner::start_scan()).map_err(|e| {
+            error!("启动扫描失败: {e}");
+            FfiError::Runtime { msg: e.to_string() }
+        })?;
 
         let engine = Arc::clone(&self.engine);
         let listener = Arc::clone(&self.listener);
@@ -188,7 +211,10 @@ impl LidPopRuntime {
                         }
                     }
                     maybe = rx.recv() => {
-                        let Some(pkt) = maybe else { break };
+                        let Some(pkt) = maybe else {
+                            error!("广播通道意外关闭，扫描任务退出");
+                            break;
+                        };
                         let ts = pkt.timestamp_ms;
                         let mut events = {
                             let mut eng = engine.lock().unwrap();
@@ -210,6 +236,7 @@ impl LidPopRuntime {
     }
 
     pub fn stop(&self) {
+        info!("停止运行时：中止扫描并关闭所有控制通道");
         if let Some(task) = self.scan_task.lock().unwrap().take() {
             task.abort();
         }
@@ -228,9 +255,22 @@ impl LidPopRuntime {
     }
 
     pub fn connect(&self, device_id_or_address: String) -> Result<String, FfiError> {
-        let paired = self.hal.list_paired_devices()?;
-        let (target, popup_id) = self.resolve_target(&device_id_or_address, &paired)?;
-        self.hal.connect_classic(target.address.clone())?;
+        info!("连接请求: {device_id_or_address}");
+        let paired = self
+            .hal
+            .list_paired_devices()
+            .inspect_err(|e| error!("连接失败，读取已配对列表出错: {e}"))?;
+        debug!("已配对设备 {} 台", paired.len());
+        let (target, popup_id) = self
+            .resolve_target(&device_id_or_address, &paired)
+            .inspect_err(|e| error!("连接失败，解析目标 {device_id_or_address}: {e}"))?;
+        debug!(
+            "连接目标 name={} addr={} connected={} popup_id={:?}",
+            target.name, target.address, target.connected, popup_id
+        );
+        self.hal
+            .connect_classic(target.address.clone())
+            .inspect_err(|e| error!("经典蓝牙连接失败 {}: {e}", target.name))?;
         // 经典蓝牙刚连上时 macOS 注册 CoreAudio A2DP 设备有 1~2 秒延迟，最多等 3 秒（每 300ms 试一次）
         let mut last_err = None;
         for attempt in 0..=10 {
@@ -240,15 +280,21 @@ impl LidPopRuntime {
                     break;
                 }
                 Err(HalError::DeviceNotFound(m)) if attempt < 10 => {
+                    debug!("切输出第 {attempt} 次未找到音频端点，300ms 后重试: {m}");
                     last_err = Some(HalError::DeviceNotFound(m));
                     std::thread::sleep(Duration::from_millis(300));
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    error!("连接后切换输出失败 {}: {e}", target.name);
+                    return Err(e.into());
+                }
             }
         }
         if let Some(e) = last_err {
+            error!("连接后切换输出超时 {}: {e}", target.name);
             return Err(e.into());
         }
+        info!("连接并切换输出成功: {}", target.name);
 
         if let Some(dev_id) = popup_id {
             self.dismiss_popup(dev_id, FfiDismissReason::Connected);
@@ -257,8 +303,10 @@ impl LidPopRuntime {
     }
 
     pub fn set_audio_output(&self, device_hint: String) -> Result<(), FfiError> {
+        info!("切换输出请求: {device_hint}");
         self.hal
-            .set_default_audio_output(device_hint)
+            .set_default_audio_output(device_hint.clone())
+            .inspect_err(|e| error!("切换输出失败 {device_hint}: {e}"))
             .map_err(Into::into)
     }
 
@@ -267,17 +315,28 @@ impl LidPopRuntime {
         device_id_or_address: String,
         mode: FfiAncMode,
     ) -> Result<(), FfiError> {
-        let paired = self.hal.list_paired_devices()?;
-        let (target, matched_dev) =
-            self.resolve_target_with_state(&device_id_or_address, &paired)?;
+        info!("切换降噪请求: {device_id_or_address} -> {mode:?}");
+        let paired = self
+            .hal
+            .list_paired_devices()
+            .inspect_err(|e| error!("切换降噪失败，读取已配对列表出错: {e}"))?;
+        let (target, matched_dev) = self
+            .resolve_target_with_state(&device_id_or_address, &paired)
+            .inspect_err(|e| error!("切换降噪失败，解析目标 {device_id_or_address}: {e}"))?;
         let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
         let core_mode = mode.into();
+        debug!(
+            "降噪目标 name={} addr={} brand={} transport={:?}",
+            target.name, target.address, brand, transport
+        );
 
         // 平台原生适配优先（例如 macOS 上由系统控制中心/bluetoothd 独占 L2CAP 0x1001 时）
         if self.hal.supports_native_control(&transport) {
+            debug!("走平台原生降噪路径");
             if let Some(patch) = self
                 .hal
-                .set_native_noise_mode(target.address.clone(), core_mode)?
+                .set_native_noise_mode(target.address.clone(), core_mode)
+                .inspect_err(|e| error!("原生切换降噪失败 {}: {e}", target.name))?
             {
                 self.apply_patch_for_target(
                     &target.address,
@@ -288,11 +347,13 @@ impl LidPopRuntime {
             return Ok(());
         }
 
+        debug!("走经典蓝牙控制通道降噪路径");
         let cmd = DeviceCommand::SetNoiseMode {
             mode: core_mode,
             level: None,
         };
         self.send_channel_command(&target, &brand, transport, cmd)
+            .inspect_err(|e| error!("通道切换降噪失败 {}: {e}", target.name))
     }
 
     pub fn set_toggle(
@@ -301,15 +362,21 @@ impl LidPopRuntime {
         key: String,
         enabled: bool,
     ) -> Result<(), FfiError> {
-        let paired = self.hal.list_paired_devices()?;
-        let (target, matched_dev) =
-            self.resolve_target_with_state(&device_id_or_address, &paired)?;
+        info!("切换开关请求: {device_id_or_address} {key}={enabled}");
+        let paired = self
+            .hal
+            .list_paired_devices()
+            .inspect_err(|e| error!("切换开关失败，读取已配对列表出错: {e}"))?;
+        let (target, matched_dev) = self
+            .resolve_target_with_state(&device_id_or_address, &paired)
+            .inspect_err(|e| error!("切换开关失败，解析目标 {device_id_or_address}: {e}"))?;
         let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
 
         if self.hal.supports_native_control(&transport) {
             if let Some(patch) = self
                 .hal
-                .set_native_toggle(target.address.clone(), key, enabled)?
+                .set_native_toggle(target.address.clone(), key.clone(), enabled)
+                .inspect_err(|e| error!("原生切换开关失败 {} {key}: {e}", target.name))?
             {
                 self.apply_patch_for_target(
                     &target.address,
@@ -326,18 +393,25 @@ impl LidPopRuntime {
             transport,
             DeviceCommand::SetToggle { key, enabled },
         )
+        .inspect_err(|e| error!("通道切换开关失败 {}: {e}", target.name))
     }
 
     pub fn refresh_native_state(&self, device_id_or_address: String) -> Option<FfiStatePatch> {
+        debug!("刷新原生状态: {device_id_or_address}");
         let paired = self.hal.list_paired_devices().ok()?;
         let (target, matched_dev) = self
             .resolve_target_with_state(&device_id_or_address, &paired)
+            .inspect_err(|e| debug!("刷新原生状态跳过，解析目标失败: {e}"))
             .ok()?;
         let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
 
         // Apple/Beats 原生控制路径：直接查询 CoreAudio 'lstm' / IOBluetooth 状态
         if self.hal.supports_native_control(&transport) {
-            let patch = self.hal.query_native_state(target.address.clone())?;
+            let Some(patch) = self.hal.query_native_state(target.address.clone()) else {
+                debug!("原生状态查询无结果 {}", target.name);
+                return None;
+            };
+            debug!("原生状态 {}: {:?}", target.name, patch);
             let ffi_patch: FfiStatePatch = patch.clone().into();
             self.apply_patch_for_target(
                 &target.address,
@@ -367,10 +441,14 @@ impl LidPopRuntime {
     }
 
     pub fn update_config(&self, config: FfiAppConfig) -> Result<(), FfiError> {
-        let core_cfg: AppConfig = config.try_into()?;
-        core_cfg
-            .save(&self.config_path)
-            .map_err(|e| FfiError::Config { msg: e.to_string() })?;
+        let core_cfg: AppConfig = config
+            .try_into()
+            .inspect_err(|e| error!("配置校验失败: {e}"))?;
+        core_cfg.save(&self.config_path).map_err(|e| {
+            error!("保存配置失败 {}: {e}", self.config_path.display());
+            FfiError::Config { msg: e.to_string() }
+        })?;
+        info!("配置已保存: {}", self.config_path.display());
         self.engine.lock().unwrap().update_config(core_cfg);
         Ok(())
     }
@@ -412,6 +490,7 @@ impl LidPopRuntime {
         paired_address: String,
         paired_name: String,
     ) -> Result<(), FfiError> {
+        info!("绑定设备 {device_id} <-> {paired_name} ({paired_address})");
         let mut store = self.store.lock().unwrap();
         store.bind(DeviceBinding {
             device_id,
@@ -426,6 +505,7 @@ impl LidPopRuntime {
     }
 
     pub fn unbind_device(&self, device_id: String) -> Result<(), FfiError> {
+        info!("解绑设备 {device_id}");
         let mut store = self.store.lock().unwrap();
         store.unbind(&device_id);
         store
@@ -448,6 +528,7 @@ impl LidPopRuntime {
         let existing = self.sessions.lock().unwrap().get(&mac_key).cloned();
         if let Some(entry) = existing {
             let mut st = entry.lock().unwrap();
+            debug!("复用控制会话 mac={mac_key} ready={}", st.ready);
             if st.ready {
                 let outs = st.session.command(cmd);
                 return send_outputs(outs, st.channel.as_deref());
@@ -457,7 +538,9 @@ impl LidPopRuntime {
         }
 
         // 未建链：创建会话并打开经典通道
+        debug!("新建控制会话 mac={mac_key} brand={brand} transport={transport:?}");
         let Some(session) = DriverRegistry::with_builtins().create_session(brand, None) else {
+            error!("不支持的品牌，无法创建控制会话: {brand}");
             return Err(FfiError::Unsupported {
                 msg: format!("暂不支持 {brand} 的控制会话"),
             });
@@ -486,6 +569,7 @@ impl LidPopRuntime {
         let ch = match self.hal.open_channel(target.address.clone(), transport, cb) {
             Ok(ch) => ch,
             Err(e) => {
+                error!("打开控制通道失败 mac={mac_key}: {e}");
                 self.sessions.lock().unwrap().remove(&mac_key);
                 return Err(e.into());
             }
@@ -535,9 +619,15 @@ impl LidPopRuntime {
             engine: Arc::clone(&self.engine),
             listener: Arc::clone(&self.listener),
         });
-        let Ok(ch) = self.hal.open_channel(target.address.clone(), transport, cb) else {
-            self.sessions.lock().unwrap().remove(&mac_key);
-            return;
+        debug!("静默建立控制会话 mac={mac_key} brand={brand}");
+        let ch = match self.hal.open_channel(target.address.clone(), transport, cb) {
+            Ok(ch) => ch,
+            Err(e) => {
+                // 静默路径不打扰用户，但失败原因要留在日志里
+                error!("静默建立控制通道失败 mac={mac_key}: {e}");
+                self.sessions.lock().unwrap().remove(&mac_key);
+                return;
+            }
         };
         let mut st = entry.lock().unwrap();
         let open_outs = st.session.on_open();
@@ -560,6 +650,7 @@ impl LidPopRuntime {
                 }
             }
         }
+        debug!("应用状态补丁 addr={address} 候选 key={keys:?}");
         let mut eng = self.engine.lock().unwrap();
         for key in keys {
             if let Some(ev) = eng.apply_state_patch(&key, patch.clone()) {

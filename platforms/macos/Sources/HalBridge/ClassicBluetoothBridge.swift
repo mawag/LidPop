@@ -24,12 +24,12 @@ private final class ChannelDelegate: NSObject, IOBluetoothL2CAPChannelDelegate, 
     @objc func l2capChannelData(_ l2capChannel: IOBluetoothL2CAPChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
         guard dataLength > 0, let ptr = dataPointer else { return }
         let d = Data(bytes: ptr, count: dataLength)
-        LidPopLogger.log("BT RX", "L2CAP 收到 \(dataLength) 字节: \(d.map { String(format: "%02x", $0) }.joined())")
+        LidPopLogger.debug("BT RX", "L2CAP 收到 \(dataLength) 字节: \(d.map { String(format: "%02x", $0) }.joined())")
         callback.onData(data: d)
     }
 
     @objc func l2capChannelClosed(_ l2capChannel: IOBluetoothL2CAPChannel!) {
-        LidPopLogger.log("BT", "L2CAP 通道被对端/系统关闭")
+        LidPopLogger.debug("BT", "L2CAP 通道被对端/系统关闭")
         callback.onClosed()
         onChannelClosed?()
     }
@@ -43,12 +43,12 @@ private final class ChannelDelegate: NSObject, IOBluetoothL2CAPChannelDelegate, 
     @objc func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
         guard dataLength > 0, let ptr = dataPointer else { return }
         let d = Data(bytes: ptr, count: dataLength)
-        LidPopLogger.log("BT RX", "RFCOMM 收到 \(dataLength) 字节: \(d.map { String(format: "%02x", $0) }.joined())")
+        LidPopLogger.debug("BT RX", "RFCOMM 收到 \(dataLength) 字节: \(d.map { String(format: "%02x", $0) }.joined())")
         callback.onData(data: d)
     }
 
     @objc func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
-        LidPopLogger.log("BT", "RFCOMM 通道被对端/系统关闭")
+        LidPopLogger.debug("BT", "RFCOMM 通道被对端/系统关闭")
         callback.onClosed()
         onChannelClosed?()
     }
@@ -83,6 +83,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
 
     public func listPairedDevices() -> [FfiPairedDevice] {
         let list = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
+        LidPopLogger.debug("BT", "已配对设备 \(list.count) 台，已连接 \(list.filter { $0.isConnected() }.map { $0.name ?? "?" })")
         return list.map { d in
             let ids = AppleNativeControlBridge.readDeviceIds(device: d)
             return FfiPairedDevice(
@@ -100,8 +101,10 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
             throw FfiError.DeviceNotFound(msg: "未在已配对列表中找到: \(address)")
         }
         if device.isConnected() {
+            LidPopLogger.debug("BT", "设备已连接，跳过 openConnection: \(address)")
             return
         }
+        LidPopLogger.info("BT", "发起经典蓝牙连接: \(address)")
         let r = device.openConnection()
         if r != kIOReturnSuccess {
             throw FfiError.Platform(msg: "经典蓝牙连接失败: 0x\(String(UInt32(bitPattern: r), radix: 16))")
@@ -136,7 +139,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         switch transport {
         case .l2cap(let psm):
             isL2cap = true
-            LidPopLogger.log("BT", "打开 L2CAP: addr=\(address) psm=0x\(String(psm, radix: 16))")
+            LidPopLogger.debug("BT", "打开 L2CAP: addr=\(address) psm=0x\(String(psm, radix: 16))")
             DispatchQueue.main.sync {
                 initResult = device.openL2CAPChannelAsync(&rawL2cap, withPSM: psm, delegate: delegate)
                 if let ch = rawL2cap {
@@ -147,10 +150,10 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         case .rfcomm(let serviceUuid, let fallbackChannel):
             isL2cap = false
             guard let chId = resolveRfcommChannel(device: device, serviceUuid: serviceUuid, fallback: fallbackChannel) else {
-                LidPopLogger.log("BT", "RFCOMM 未找到通道: addr=\(address) uuid=\(serviceUuid)")
+                LidPopLogger.error("BT", "RFCOMM 未找到通道: addr=\(address) uuid=\(serviceUuid)")
                 throw FfiError.ChannelOpenFailed(msg: "SDP 未找到匹配通道且没有兜底通道号")
             }
-            LidPopLogger.log("BT", "打开 RFCOMM: addr=\(address) ch=\(chId) uuid=\(serviceUuid)")
+            LidPopLogger.debug("BT", "打开 RFCOMM: addr=\(address) ch=\(chId) uuid=\(serviceUuid)")
             DispatchQueue.main.sync {
                 initResult = device.openRFCOMMChannelAsync(&rawRfcomm, withChannelID: chId, delegate: delegate)
                 if let ch = rawRfcomm {
@@ -162,14 +165,14 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         }
 
         if initResult != kIOReturnSuccess {
-            LidPopLogger.log("BT", "异步打开直接返回失败: 0x\(String(UInt32(bitPattern: initResult), radix: 16))")
+            LidPopLogger.error("BT", "异步打开直接返回失败: 0x\(String(UInt32(bitPattern: initResult), radix: 16))")
             throw FfiError.ChannelOpenFailed(msg: "发起异步打开失败: 0x\(String(UInt32(bitPattern: initResult), radix: 16))")
         }
 
         // 最长等 5 秒 openComplete（和 Phase 0 实测一致）
         let waitRes = delegate.openSemaphore.wait(timeout: .now() + 5.0)
         if waitRes == .timedOut {
-            LidPopLogger.log("BT", "等待 openComplete 超时（5s）: addr=\(address) isL2cap=\(isL2cap)")
+            LidPopLogger.error("BT", "等待 openComplete 超时（5s）: addr=\(address) isL2cap=\(isL2cap)")
             let hint = isL2cap
                 ? "等待 L2CAP 通道超时（5s），可能被系统音频服务占用"
                 : "通道打开超时（5s）：耳机可能正连着手机（双连会占用控制通道），请断开手机蓝牙或单连本机后重试"
@@ -177,10 +180,10 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         }
         guard delegate.openStatus == kIOReturnSuccess else {
             let code = delegate.openStatus ?? kIOReturnError
-            LidPopLogger.log("BT", "openComplete 失败: 0x\(String(UInt32(bitPattern: code), radix: 16))")
+            LidPopLogger.error("BT", "openComplete 失败: 0x\(String(UInt32(bitPattern: code), radix: 16))")
             throw FfiError.ChannelOpenFailed(msg: "通道打开失败: 0x\(String(UInt32(bitPattern: code), radix: 16))")
         }
-        LidPopLogger.log("BT", "通道打开成功: addr=\(address)")
+        LidPopLogger.debug("BT", "通道打开成功: addr=\(address)")
 
         let handle: OpenChannelHandle
         if isL2cap, let ch = delegate.l2cap ?? rawL2cap {
@@ -212,7 +215,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         guard let entry else {
             throw FfiError.Platform(msg: "通道已关闭或不存在: \(channelId)")
         }
-        LidPopLogger.log("BT TX", "chId=\(channelId) 发送 \(data.count) 字节: \(data.map { String(format: "%02x", $0) }.joined())")
+        LidPopLogger.debug("BT TX", "chId=\(channelId) 发送 \(data.count) 字节: \(data.map { String(format: "%02x", $0) }.joined())")
         var bytes = [UInt8](data)
         let r: IOReturn = bytes.withUnsafeMutableBytes { buf in
             guard let ptr = buf.baseAddress else { return kIOReturnBadArgument }
@@ -233,7 +236,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         let entry = channels.removeValue(forKey: channelId)
         lock.unlock()
         guard let entry else { return }
-        LidPopLogger.log("BT", "主动关闭通道 chId=\(channelId)")
+        LidPopLogger.debug("BT", "主动关闭通道 chId=\(channelId)")
         switch entry.handle {
         case .l2cap(let ch): _ = ch.close()
         case .rfcomm(let ch): _ = ch.close()

@@ -63,6 +63,7 @@ final class AppState: ObservableObject {
 
     private let hal = MacPlatformHal()
     private var runtime: LidPopRuntime?
+    private let connectionWatcher = BluetoothConnectionWatcher()
     private let popupController = PopupWindowController()
     private let settingsController = SettingsWindowController()
     private var errorClearGeneration: UInt64 = 0
@@ -71,10 +72,13 @@ final class AppState: ObservableObject {
     private var pendingDelayedSyncWork: DispatchWorkItem?
 
     init() {
-        LidPopLogger.log("APP", "================ LidPop 启动 ================")
+        // 先装 Rust 日志转发，运行时初始化阶段的日志才不会丢
+        LogBridge.install()
+        LidPopLogger.announceLevel()
+        LidPopLogger.info("APP", "================ LidPop 启动 ================")
         loadUserPreferences()
         refreshAudioNames()
-        LidPopLogger.log("APP", "当前默认输出=\(defaultOutput) 默认输入=\(defaultInput) 日志=\(LidPopLogger.logURL.path)")
+        LidPopLogger.info("APP", "当前默认输出=\(defaultOutput) 默认输入=\(defaultInput) 日志=\(LidPopLogger.logURL.path)")
         setupRuntime()
     }
 
@@ -104,10 +108,10 @@ final class AppState: ObservableObject {
         defer { refreshLaunchAtLogin() }
         do {
             try LoginItem.setEnabled(enabled)
-            LidPopLogger.log("APP", "开机自启已\(enabled ? "开启" : "关闭")，系统状态=\(LoginItem.status)")
+            LidPopLogger.info("APP", "开机自启已\(enabled ? "开启" : "关闭")，系统状态=\(LoginItem.status)")
             return nil
         } catch {
-            LidPopLogger.log("APP", "开机自启\(enabled ? "开启" : "关闭")失败：\(error.localizedDescription)")
+            LidPopLogger.error("APP", "开机自启\(enabled ? "开启" : "关闭")失败：\(error.localizedDescription)")
             return error.localizedDescription
         }
     }
@@ -158,21 +162,27 @@ final class AppState: ObservableObject {
 
             // 若尚未配置本机蓝牙尾号，尝试读取本机地址写入配置，方便识别耳机是否已连本机
             var cfg = rt.getConfig()
+            LidPopLogger.info("APP", "本机蓝牙地址(系统)=\(hal.classic.localHostAddress() ?? "-") 配置里的本机地址=\(cfg.localHostMac ?? "-")")
             if cfg.localHostMac == nil, let hostMac = hal.classic.localHostAddress() {
                 cfg.localHostMac = hostMac
-                try? rt.updateConfig(config: cfg)
-                appendLog("已写入本机蓝牙地址: \(hostMac)")
+                do {
+                    try rt.updateConfig(config: cfg)
+                    appendLog("已写入本机蓝牙地址: \(hostMac)")
+                } catch {
+                    appendLog(level: .error, "写入本机蓝牙地址失败: \(error.localizedDescription)")
+                }
             }
 
             refreshPaired()
             refreshBindings()
+            connectionWatcher.start()
             try rt.start()
             isScanning = true
             statusMessage = "扫描中"
             appendLog("BLE 扫描已启动")
         } catch {
             statusMessage = "初始化失败: \(error.localizedDescription)"
-            appendLog("错误: \(error.localizedDescription)")
+            appendLog(level: .error, "错误: \(error.localizedDescription)")
         }
     }
 
@@ -228,7 +238,13 @@ final class AppState: ObservableObject {
         let now = Date()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let list = (try? rt.listPairedDevices()) ?? []
+            let list: [FfiPairedDevice]
+            do {
+                list = try rt.listPairedDevices()
+            } catch {
+                LidPopLogger.error("APP", "读取已配对设备失败: \(error.localizedDescription)")
+                list = []
+            }
             var patches: [String: FfiStatePatch] = [:]
             var syncedKeys: [String] = []
 
@@ -323,7 +339,7 @@ final class AppState: ObservableObject {
                     let friendly = self.friendlyErrorMessage(error, action: "连接")
                     self.statusMessage = friendly
                     self.showPopupError(friendly)
-                    self.appendLog("连接失败(\(label)): \(error.localizedDescription)")
+                    self.appendLog(level: .error, "连接失败(\(label)): \(error.localizedDescription)")
                 }
             }
         }
@@ -350,7 +366,7 @@ final class AppState: ObservableObject {
                     let friendly = self.friendlyErrorMessage(error, action: "切输出")
                     self.statusMessage = friendly
                     self.showPopupError(friendly)
-                    self.appendLog("切输出失败(\(hint)): \(error.localizedDescription)")
+                    self.appendLog(level: .error, "切输出失败(\(hint)): \(error.localizedDescription)")
                 }
             }
         }
@@ -438,7 +454,7 @@ final class AppState: ObservableObject {
                     let friendly = self.friendlyErrorMessage(error, action: "降噪切换")
                     self.statusMessage = friendly
                     self.showPopupError(friendly)
-                    self.appendLog("降噪失败(\(label)): \(error.localizedDescription)")
+                    self.appendLog(level: .error, "降噪失败(\(label)): \(error.localizedDescription)")
                 }
             }
         }
@@ -611,7 +627,7 @@ final class AppState: ObservableObject {
             appendLog("配置已热更新: fast=\(cfg.proximity.fastTriggerRssiDbm) normal=\(cfg.proximity.normalTriggerRssiDbm)")
             return true
         } catch {
-            appendLog("保存配置失败: \(error.localizedDescription)")
+            appendLog(level: .error, "保存配置失败: \(error.localizedDescription)")
             return false
         }
     }
@@ -734,6 +750,7 @@ final class AppState: ObservableObject {
                 return
             }
             let dismissSecs = Int(runtime?.getConfig().proximity.popupAutoDismissSecs ?? 6)
+            LidPopLogger.debug("APP", "弹窗触发详情 id=\(device.id) conn=\(device.connection) rssi=\(device.rssi.map(String.init) ?? "-") lidOpen=\(device.lidOpen.map(String.init) ?? "-") battery=\(device.battery) anc=\(device.noiseControl.map { "\($0.mode)" } ?? "-") 自动收起=\(dismissSecs)s")
             popupController.show(device: device, state: self, autoDismissSecs: dismissSecs)
             appendLog("触发弹窗事件: \(device.name) (\(device.rssi.map { "\($0) dBm" } ?? "-"))")
 
@@ -775,6 +792,7 @@ final class AppState: ObservableObject {
         case .popupDismissed(let deviceId, let reason):
             // 鼠标正在悬停或悬停后剩余倒计时未走完时，忽略 Rust 引擎侧的自动超时关闭
             if reason == .timeout && popupController.shouldDeferTimeoutDismiss(for: deviceId) {
+                LidPopLogger.debug("APP", "忽略引擎超时关闭（悬停中或本地倒计时未走完）: \(deviceId)")
                 return
             }
             popupController.dismiss(deviceId: deviceId)
@@ -792,7 +810,7 @@ final class AppState: ObservableObject {
                 refreshPaired()
             }
             if old.battery != device.battery {
-                LidPopLogger.log("BLE", "电量更新: \(device.name) left=\(device.battery.left.map(String.init) ?? "-") right=\(device.battery.right.map(String.init) ?? "-") case=\(device.battery.caseBox.map(String.init) ?? "-") single=\(device.battery.single.map(String.init) ?? "-")")
+                LidPopLogger.debug("BLE", "电量更新: \(device.name) left=\(device.battery.left.map(String.init) ?? "-") right=\(device.battery.right.map(String.init) ?? "-") case=\(device.battery.caseBox.map(String.init) ?? "-") single=\(device.battery.single.map(String.init) ?? "-")")
             }
             if old.noiseControl?.mode != device.noiseControl?.mode, let mode = device.noiseControl?.mode {
                 appendLog("\(device.name) 降噪状态同步: \(mode)")
@@ -802,12 +820,18 @@ final class AppState: ObservableObject {
             if device.connection == .connected {
                 refreshPaired()
             }
-            LidPopLogger.log("BLE", "发现设备: \(device.name) id=\(device.id) rssi=\(device.rssi.map(String.init) ?? "-") mac=\(device.classicMac ?? "-")")
+            LidPopLogger.debug("BLE", "发现设备: \(device.name) id=\(device.id) rssi=\(device.rssi.map(String.init) ?? "-") mac=\(device.classicMac ?? "-")")
         }
     }
 
-    private func appendLog(_ text: String) {
-        LidPopLogger.log("APP", text)
+    private func appendLog(level: LidPopLogLevel = .info, _ text: String) {
+        // 低于当前级别的不写文件，也不进界面里的最近日志
+        guard LidPopLogger.isEnabled(level) else { return }
+        switch level {
+        case .debug: LidPopLogger.debug("APP", text)
+        case .info: LidPopLogger.info("APP", text)
+        case .error: LidPopLogger.error("APP", text)
+        }
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
         logs.insert("[\(fmt.string(from: Date()))] \(text)", at: 0)

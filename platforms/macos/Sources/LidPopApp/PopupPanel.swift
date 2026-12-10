@@ -214,6 +214,7 @@ final class PopupWindowController {
         isDismissing = false
 
         if currentDeviceId == device.id, let panel, panel.isVisible, let model = popupModel {
+            LidPopLogger.debug("UI", "弹窗已在显示，重置倒计时: \(device.name)")
             model.beginPresentation(device: device, autoDismissSecs: autoDismissSecs) { [weak self] devId in
                 self?.handleLocalTimeout(deviceId: devId)
             }
@@ -301,7 +302,7 @@ final class PopupWindowController {
         p.alphaValue = 0
         // 关键：只 orderFrontRegardless，绝不 activate 应用，避免切走全屏
         p.orderFrontRegardless()
-        LidPopLogger.log("UI", "显示悬浮弹窗: \(device.name) frame=\(Int(targetFrame.origin.x)),\(Int(targetFrame.origin.y))")
+        LidPopLogger.info("UI", "显示悬浮弹窗: \(device.name) frame=\(Int(targetFrame.origin.x)),\(Int(targetFrame.origin.y))")
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = reduceMotion ? 0.15 : 0.24
@@ -348,8 +349,12 @@ final class PopupWindowController {
     }
 
     func dismiss(deviceId: String?) {
-        guard let panel, panel.isVisible, !isDismissing else { return }
+        guard let panel, panel.isVisible, !isDismissing else {
+            LidPopLogger.debug("UI", "收起请求被忽略（窗口不可见或正在收起）: \(deviceId ?? "all")")
+            return
+        }
         if let deviceId, let cur = currentDeviceId, deviceId != cur {
+            LidPopLogger.debug("UI", "收起请求被忽略（不是当前弹窗设备）: 请求=\(deviceId) 当前=\(cur)")
             return
         }
         isDismissing = true
@@ -365,7 +370,7 @@ final class PopupWindowController {
         animationGeneration += 1
         let expectedGen = animationGeneration
         currentDeviceId = nil
-        LidPopLogger.log("UI", "收起悬浮弹窗: \(deviceId ?? "all")")
+        LidPopLogger.info("UI", "收起悬浮弹窗: \(deviceId ?? "all")")
 
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = reduceMotion ? 0.15 : 0.22

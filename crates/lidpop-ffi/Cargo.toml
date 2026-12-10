@@ -21,3 +21,4 @@ uniffi = { version = "0.29", features = ["cli"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 thiserror = "2"
 hex = "0.4"
+log = { version = "0.4", features = ["std"] }

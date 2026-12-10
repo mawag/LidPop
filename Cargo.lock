@@ -632,6 +632,7 @@ dependencies = [
  "btleplug",
  "futures",
  "hex",
+ "log",
  "serde",
  "serde_json",
  "thiserror",
@@ -645,6 +646,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "lidpop-core",
+ "log",
  "thiserror",
  "tokio",
  "uniffi",

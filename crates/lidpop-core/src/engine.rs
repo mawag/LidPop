@@ -10,12 +10,17 @@ use crate::model::{
     RawBlePacketLite,
 };
 use crate::store::normalize_mac;
+use log::{debug, info};
 use std::collections::{HashMap, VecDeque};
 
 /// 同一个 peripheral_id 在这个时间内的多次事件视为同一次广播拆分，不重复计包
 const SAME_PERIPHERAL_MERGE_MS: u64 = 10;
 /// 同一个逻辑设备（如 Redmi 的 3 个 ID）在这个时间内只记 1 个防抖样本
 const SAME_DEVICE_SAMPLE_GAP_MS: u64 = 20;
+/// 逐包 debug 日志只记录不弱于这个值的包，太远的设备对弹窗判断没意义，还会把日志刷爆
+const DEBUG_PACKET_MIN_RSSI: i16 = -80;
+/// 两次广播间隔超过这个值就记一条 debug，用来分析"广播稀疏导致误判离场"
+const DEBUG_GAP_LOG_MS: u64 = 3000;
 /// 单路电量从有值跳为 None 时，连续几次才真正清空（防蓝牙广播瞬态毛刺）
 const BATTERY_NONE_CONFIRM_COUNT: u8 = 3;
 
@@ -198,6 +203,7 @@ impl ProximityEngine {
     }
 
     pub fn update_config(&mut self, config: AppConfig) {
+        info!("引擎配置已更新: {:?}", config.proximity);
         self.config = config;
     }
 
@@ -235,7 +241,10 @@ impl ProximityEngine {
 
         let dev_id = info.device_id.clone();
         let prev_lid = self.tracks.get(&dev_id).and_then(|t| t.last_lid_open);
+        let prev_seen_ms = self.tracks.get(&dev_id).map(|t| t.state.last_seen_ms);
         let new_lid = info.lid_open;
+        let is_new_track = !self.tracks.contains_key(&dev_id);
+        let absence_ms_for_log = (self.config.proximity.absence_reset_secs as u64) * 1000;
 
         if let Some(track) = self.tracks.get_mut(&dev_id) {
             track.merge_adv(info, ts, &self.config);
@@ -249,8 +258,32 @@ impl ProximityEngine {
         let track = self.tracks.get_mut(&dev_id).unwrap();
         track.last_lid_open = new_lid;
 
+        if is_new_track {
+            debug!(
+                "新建设备轨迹 dev={} name={} caps.lid_event={} caps.wear={}",
+                dev_id,
+                track.state.name,
+                track.state.capabilities.has_lid_event,
+                track.state.capabilities.has_wear_detection
+            );
+        } else if let Some(prev) = prev_seen_ms {
+            let gap = ts.saturating_sub(prev);
+            if gap >= DEBUG_GAP_LOG_MS
+                && track.state.rssi.is_some_and(|r| r >= DEBUG_PACKET_MIN_RSSI)
+            {
+                debug!(
+                    "广播间隔 {}ms dev={} name={} phase={:?}（离场阈值 {}ms）",
+                    gap, dev_id, track.state.name, track.phase, absence_ms_for_log
+                );
+            }
+        }
+
         // 明确收到关盖信号：立即解锁并关闭弹窗
         if new_lid == Some(false) {
+            debug!(
+                "收到关盖信号 dev={} phase={:?}，重置为 Idle",
+                dev_id, track.phase
+            );
             track.window.clear();
             if matches!(track.phase, DebouncePhase::PopupActive { .. }) {
                 events.push(EngineEvent::PopupDismissed {
@@ -269,6 +302,23 @@ impl ProximityEngine {
                 .map(|prev| ts.saturating_sub(prev) < SAME_DEVICE_SAMPLE_GAP_MS)
                 .unwrap_or(false);
 
+        if track.state.rssi.is_some_and(|r| r >= DEBUG_PACKET_MIN_RSSI) {
+            debug!(
+                "收包 dev={} name={} rssi={:?} lid={:?} conn={:?} host_tail={:?} local_tail={:?} split={} dedup={} phase={:?} window={}",
+                dev_id,
+                track.state.name,
+                track.state.rssi,
+                new_lid,
+                track.state.connection,
+                track.state.connected_host_tail,
+                self.config.local_host_mac_tail,
+                is_split_event,
+                too_close_for_sample,
+                track.phase,
+                track.window.len()
+            );
+        }
+
         if too_close_for_sample {
             events.push(EngineEvent::DeviceUpdated {
                 device: track.state.clone(),
@@ -278,6 +328,10 @@ impl ProximityEngine {
 
         // 过滤蓝牙规范中的无效 RSSI 哨兵值（如 127），避免误触发强信号快弹
         let Some(rssi) = track.state.rssi.filter(|&r| (-120..=0).contains(&r)) else {
+            debug!(
+                "RSSI 无效，忽略防抖 dev={} rssi={:?}",
+                dev_id, track.state.rssi
+            );
             events.push(EngineEvent::DeviceUpdated {
                 device: track.state.clone(),
             });
@@ -309,6 +363,15 @@ impl ProximityEngine {
 
         // 强信号快速通道
         if rssi >= prox.fast_trigger_rssi_dbm && lid_trigger_ok {
+            info!(
+                "触发弹窗(强信号快速通道) dev={} name={} rssi={} 阈值={} has_lid_event={} lid={:?}",
+                dev_id,
+                track.state.name,
+                rssi,
+                prox.fast_trigger_rssi_dbm,
+                track.state.capabilities.has_lid_event,
+                new_lid
+            );
             track.window.clear();
             track.phase = DebouncePhase::PopupActive { shown_at_ms: ts };
             events.push(EngineEvent::PopupTriggered {
@@ -317,7 +380,20 @@ impl ProximityEngine {
             return events;
         }
 
+        if rssi >= prox.fast_trigger_rssi_dbm && !lid_trigger_ok {
+            debug!(
+                "强信号但开盖条件不满足，不走快速通道 dev={} rssi={} lid={:?} prev_lid={:?}",
+                dev_id, rssi, new_lid, prev_lid
+            );
+        }
+
         // 普通通道
+        if rssi < prox.normal_trigger_rssi_dbm {
+            debug!(
+                "信号弱于普通阈值，不计入防抖 dev={} rssi={} 阈值={}",
+                dev_id, rssi, prox.normal_trigger_rssi_dbm
+            );
+        }
         if rssi >= prox.normal_trigger_rssi_dbm {
             track.phase = DebouncePhase::PendingConfirm;
             track.window.push_back((ts, rssi));
@@ -334,7 +410,25 @@ impl ProximityEngine {
                 let sum: i32 = track.window.iter().map(|&(_, r)| r as i32).sum();
                 let avg = sum / (track.window.len() as i32);
                 let lid_ready = !track.state.capabilities.has_lid_event || new_lid == Some(true);
+                debug!(
+                    "普通通道确认窗口 dev={} 包数={}/{} 平均={}dBm 阈值={} lid_ready={}",
+                    dev_id,
+                    track.window.len(),
+                    min_pkts,
+                    avg,
+                    prox.normal_trigger_rssi_dbm,
+                    lid_ready
+                );
                 if avg >= prox.normal_trigger_rssi_dbm as i32 && lid_ready {
+                    info!(
+                        "触发弹窗(普通通道) dev={} name={} 平均rssi={} 包数={} has_lid_event={} lid={:?}",
+                        dev_id,
+                        track.state.name,
+                        avg,
+                        track.window.len(),
+                        track.state.capabilities.has_lid_event,
+                        new_lid
+                    );
                     track.window.clear();
                     track.phase = DebouncePhase::PopupActive { shown_at_ms: ts };
                     events.push(EngineEvent::PopupTriggered {
@@ -362,6 +456,13 @@ impl ProximityEngine {
             // 先检查弹窗自动消失
             if let DebouncePhase::PopupActive { shown_at_ms } = track.phase {
                 if now_ms.saturating_sub(shown_at_ms) >= dismiss_ms {
+                    info!(
+                        "弹窗超时收起 dev={} name={} 已显示={}ms，进入冷却 {}s",
+                        dev_id,
+                        track.state.name,
+                        now_ms.saturating_sub(shown_at_ms),
+                        prox.cooldown_secs
+                    );
                     track.phase = DebouncePhase::Cooldown {
                         started_at_ms: now_ms,
                     };
@@ -376,6 +477,16 @@ impl ProximityEngine {
             if track.phase != DebouncePhase::Idle
                 && now_ms.saturating_sub(track.state.last_seen_ms) >= absence_ms
             {
+                // 离场判定是"同一次在场却再次弹窗"的关键，info 级别就要能看到间隔
+                info!(
+                    "判定离场，重置为 Idle dev={} name={} 静默={}ms（阈值 {}ms）原状态={:?} 最后rssi={:?}",
+                    dev_id,
+                    track.state.name,
+                    now_ms.saturating_sub(track.state.last_seen_ms),
+                    absence_ms,
+                    track.phase,
+                    track.state.rssi
+                );
                 if matches!(track.phase, DebouncePhase::PopupActive { .. }) {
                     events.push(EngineEvent::PopupDismissed {
                         device_id: dev_id.clone(),
@@ -390,6 +501,10 @@ impl ProximityEngine {
             // 最后检查冷却结束：转入 Latched，静置持续广播不再反复弹窗，等离场或关盖才回 Idle
             if let DebouncePhase::Cooldown { started_at_ms } = track.phase {
                 if now_ms.saturating_sub(started_at_ms) >= cooldown_ms {
+                    debug!(
+                        "冷却结束，转入静默锁定 dev={} name={}（等离场或关盖才会再弹）",
+                        dev_id, track.state.name
+                    );
                     track.phase = DebouncePhase::Latched;
                 }
             }
@@ -404,9 +519,14 @@ impl ProximityEngine {
         now_ms: u64,
     ) -> Vec<EngineEvent> {
         let Some(track) = self.tracks.get_mut(device_id) else {
+            debug!("关闭弹窗被忽略：找不到设备 dev={}", device_id);
             return vec![];
         };
         if matches!(track.phase, DebouncePhase::PopupActive { .. }) {
+            info!(
+                "弹窗被关闭 dev={} name={} reason={:?}，进入冷却",
+                device_id, track.state.name, reason
+            );
             track.phase = DebouncePhase::Cooldown {
                 started_at_ms: now_ms,
             };
@@ -415,6 +535,10 @@ impl ProximityEngine {
                 reason,
             }]
         } else {
+            debug!(
+                "关闭弹窗被忽略：当前不在弹窗状态 dev={} phase={:?} reason={:?}",
+                device_id, track.phase, reason
+            );
             vec![]
         }
     }
@@ -426,14 +550,24 @@ impl ProximityEngine {
         patch: StatePatch,
     ) -> Option<EngineEvent> {
         let want_mac = normalize_mac(device_id_or_mac);
-        let track = self.tracks.values_mut().find(|t| {
+        let Some(track) = self.tracks.values_mut().find(|t| {
             t.state.id == device_id_or_mac
                 || t.state
                     .classic_mac
                     .as_deref()
                     .map(|m| normalize_mac(m) == want_mac)
                     .unwrap_or(false)
-        })?;
+        }) else {
+            debug!(
+                "状态补丁没找到对应设备 key={} patch={:?}",
+                device_id_or_mac, patch
+            );
+            return None;
+        };
+        debug!(
+            "应用控制通道状态补丁 dev={} name={} patch={:?}",
+            track.state.id, track.state.name, patch
+        );
 
         if let Some(bat) = patch.battery {
             track.merge_battery_smoothed(bat);

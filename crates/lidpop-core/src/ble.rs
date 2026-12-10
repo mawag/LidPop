@@ -6,6 +6,7 @@ use crate::model::RawBlePacket;
 use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter};
 use btleplug::platform::{Adapter, Manager, PeripheralId};
 use futures::StreamExt;
+use log::{debug, error, info};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -27,6 +28,7 @@ pub struct ScanHandle {
 
 impl ScanHandle {
     pub async fn stop(self) {
+        info!("停止 BLE 扫描");
         let _ = self.adapter.stop_scan().await;
         self.task.abort();
     }
@@ -44,17 +46,29 @@ fn now_ms() -> u64 {
 impl BleScanner {
     /// 启动扫描，返回广播记录接收端与停止句柄
     pub async fn start_scan() -> Result<(mpsc::Receiver<RawBlePacket>, ScanHandle), BleError> {
-        let manager = Manager::new().await?;
-        let adapter = manager
-            .adapters()
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(BleError::NoAdapter)?;
+        let manager = Manager::new().await.inspect_err(|e| {
+            error!("创建蓝牙 Manager 失败: {e}");
+        })?;
+        let adapters = manager.adapters().await.inspect_err(|e| {
+            error!("枚举蓝牙适配器失败: {e}");
+        })?;
+        debug!("发现 {} 个蓝牙适配器", adapters.len());
+        let adapter = adapters.into_iter().next().ok_or_else(|| {
+            error!("未找到可用的蓝牙适配器");
+            BleError::NoAdapter
+        })?;
 
-        let mut events = adapter.events().await?;
+        let mut events = adapter.events().await.inspect_err(|e| {
+            error!("订阅蓝牙事件失败: {e}");
+        })?;
         // 默认过滤器即不过滤；重复广播是否上报取决于系统后端，Phase 0 要实测这一点
-        adapter.start_scan(ScanFilter::default()).await?;
+        adapter
+            .start_scan(ScanFilter::default())
+            .await
+            .inspect_err(|e| {
+                error!("启动 BLE 扫描失败: {e}");
+            })?;
+        info!("BLE 扫描已启动");
 
         let (tx, rx) = mpsc::channel(1024);
         let task_adapter = adapter.clone();
@@ -79,10 +93,12 @@ impl BleScanner {
                     build_packet(&task_adapter, id, kind, mfr_ev, svc_data_ev, svcs_ev).await
                 {
                     if tx.send(pkt).await.is_err() {
+                        debug!("广播接收端已关闭，停止转发");
                         break;
                     }
                 }
             }
+            info!("BLE 事件流结束");
         });
 
         Ok((rx, ScanHandle { adapter, task }))

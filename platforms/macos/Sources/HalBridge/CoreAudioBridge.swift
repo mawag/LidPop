@@ -44,7 +44,10 @@ public final class CoreAudioBridge: @unchecked Sendable {
             guard let name = deviceName($0) else { return false }
             return name.localizedCaseInsensitiveContains(hint) || hint.localizedCaseInsensitiveContains(name)
         }
+        let strategy = byUid != nil ? "MAC UID" : (exact != nil ? "名称精确" : "名称模糊")
+        LidPopLogger.debug("AUDIO", "切换默认输出 hint=\(hint) 候选=\(candidates.count) 匹配方式=\(strategy)")
         guard var targetId = byUid ?? exact ?? fuzzy else {
+            LidPopLogger.error("AUDIO", "没找到输出设备 hint=\(hint) 候选=\(candidates.compactMap { deviceName($0) })")
             throw FfiError.DeviceNotFound(msg: "CoreAudio 里没找到输出设备: \(hint)")
         }
 
@@ -63,8 +66,10 @@ public final class CoreAudioBridge: @unchecked Sendable {
             &targetId
         )
         if status != noErr {
+            LidPopLogger.error("AUDIO", "切换默认输出失败 hint=\(hint) OSStatus=\(status)")
             throw FfiError.Platform(msg: "切换默认输出失败 (OSStatus \(status))")
         }
+        LidPopLogger.info("AUDIO", "默认输出已切换: \(deviceName(targetId) ?? hint)")
     }
 
     private func allAudioDeviceIDs() -> [AudioDeviceID] {

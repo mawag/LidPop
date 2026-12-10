@@ -140,6 +140,19 @@ pub fn parse_apple_proximity(payload: &[u8]) -> Option<AppleProximityPreview> {
     };
 
     // Beats 的 [15..17] 在已连接状态（[10][11] = 04 04）下是主机地址尾 3 字节
+    // 诊断：日志里 Beats 一直显示"未连本机"，但系统认为已连接。把判断用到的原始字节打出来，
+    // 方便对照本机蓝牙地址，定位是标志位不成立还是尾号不是本机
+    if model == AppleModel::BeatsStudioPro && payload.len() >= 18 {
+        log::debug!(
+            "Beats 载荷 flags[10][11]={:02x}{:02x} tail[15..18]={:02x}:{:02x}:{:02x} 满足已连接标志={}",
+            payload[10],
+            payload[11],
+            payload[15],
+            payload[16],
+            payload[17],
+            payload[10] == 0x04 && payload[11] == 0x04
+        );
+    }
     let connected_host_tail = if model == AppleModel::BeatsStudioPro
         && payload.len() >= 18
         && payload[10] == 0x04

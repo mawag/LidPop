@@ -9,6 +9,7 @@ struct MenuBarPopoverView: View {
     @State private var expandedAddress: String?
     @State private var showNearby: Bool = false
     @State private var showLogDrawer: Bool = false
+    @State private var logLevel: LidPopLogLevel = LidPopLogger.level
 
     var body: some View {
         ZStack {
@@ -474,14 +475,42 @@ struct MenuBarPopoverView: View {
                 .buttonStyle(.plain)
             }
 
+            // 日志级别：默认 error，排查问题时调到 debug。选择后立即生效并记住
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("日志级别")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Picker("日志级别", selection: $logLevel) {
+                        ForEach(LidPopLogLevel.allCases.reversed()) { level in
+                            Text(level.name).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .onChange(of: logLevel) { newValue in
+                        LidPopLogger.level = newValue
+                    }
+                }
+                Text(logLevel.hint)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
             Divider()
 
             if state.logs.isEmpty {
                 Spacer()
-                Text("暂无运行日志")
+                Text(logLevel == .error ? "暂无错误日志" : "暂无运行日志")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
+                if logLevel == .error {
+                    Text("当前是 error 级别，只记录失败。要看弹窗、连接等过程，请调到 info 或 debug。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
                 Spacer()
             } else {
                 ScrollView {
