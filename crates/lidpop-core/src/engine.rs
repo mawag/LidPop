@@ -17,6 +17,13 @@ use std::collections::{HashMap, VecDeque};
 const SAME_PERIPHERAL_MERGE_MS: u64 = 10;
 /// 同一个逻辑设备（如 Redmi 的 3 个 ID）在这个时间内只记 1 个防抖样本
 const SAME_DEVICE_SAMPLE_GAP_MS: u64 = 20;
+/// 离场判定的协议下限（毫秒）。
+///
+/// 蓝牙规范里广播间隔的上限是 10.24s，设备发了广播、但我们隔了 10s 才收到下一个包是正常现象
+/// （真机日志里 Beats Studio Pro 戴着使用时最大间隔 10.2s）。所以"静默多久算离场"不能低于
+/// 这个上界再加一半余量，否则正在使用的设备会被误判成离场，随后又被当成新到场而重复弹窗。
+/// 配置里的 `absence_reset_secs` 低于它时按它算，这样旧配置文件里存的 7 秒也不会再踩坑。
+const PROTOCOL_MIN_ABSENCE_MS: u64 = 15_000;
 /// 逐包 debug 日志只记录不弱于这个值的包，太远的设备对弹窗判断没意义，还会把日志刷爆
 const DEBUG_PACKET_MIN_RSSI: i16 = -80;
 /// 两次广播间隔超过这个值就记一条 debug，用来分析"广播稀疏导致误判离场"
@@ -202,6 +209,11 @@ impl ProximityEngine {
         Self::new(config, DriverRegistry::with_builtins())
     }
 
+    /// 实际生效的离场静默阈值（毫秒）：配置值与协议下限取大
+    fn effective_absence_ms(&self) -> u64 {
+        ((self.config.proximity.absence_reset_secs as u64) * 1000).max(PROTOCOL_MIN_ABSENCE_MS)
+    }
+
     pub fn update_config(&mut self, config: AppConfig) {
         info!("引擎配置已更新: {:?}", config.proximity);
         self.config = config;
@@ -244,7 +256,7 @@ impl ProximityEngine {
         let prev_seen_ms = self.tracks.get(&dev_id).map(|t| t.state.last_seen_ms);
         let new_lid = info.lid_open;
         let is_new_track = !self.tracks.contains_key(&dev_id);
-        let absence_ms_for_log = (self.config.proximity.absence_reset_secs as u64) * 1000;
+        let absence_ms_for_log = self.effective_absence_ms();
 
         if let Some(track) = self.tracks.get_mut(&dev_id) {
             track.merge_adv(info, ts, &self.config);
@@ -447,10 +459,10 @@ impl ProximityEngine {
 
     pub fn tick(&mut self, now_ms: u64) -> Vec<EngineEvent> {
         let mut events = Vec::new();
+        let absence_ms = self.effective_absence_ms();
         let prox = &self.config.proximity;
         let dismiss_ms = (prox.popup_auto_dismiss_secs as u64) * 1000;
         let cooldown_ms = (prox.cooldown_secs as u64) * 1000;
-        let absence_ms = (prox.absence_reset_secs as u64) * 1000;
 
         for (dev_id, track) in self.tracks.iter_mut() {
             // 先检查弹窗自动消失
@@ -479,11 +491,13 @@ impl ProximityEngine {
             {
                 // 离场判定是"同一次在场却再次弹窗"的关键，info 级别就要能看到间隔
                 info!(
-                    "判定离场，重置为 Idle dev={} name={} 静默={}ms（阈值 {}ms）原状态={:?} 最后rssi={:?}",
+                    "判定离场，重置为 Idle dev={} name={} 静默={}ms（生效阈值 {}ms，配置值 {}s，协议下限 {}ms）原状态={:?} 最后rssi={:?}",
                     dev_id,
                     track.state.name,
                     now_ms.saturating_sub(track.state.last_seen_ms),
                     absence_ms,
+                    prox.absence_reset_secs,
+                    PROTOCOL_MIN_ABSENCE_MS,
                     track.phase,
                     track.state.rssi
                 );
@@ -726,9 +740,9 @@ mod tests {
             .iter()
             .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
 
-        // 连续 7 秒收不到广播（12000 + 7000 = 19000）离场解锁
-        eng.tick(19500);
-        let ev3 = eng.handle_packet(&beats_pkt(20000, "p1", -44, BEATS_UNCONN));
+        // 连续 15 秒（协议下限）收不到广播（12000 + 15000 = 27000）离场解锁
+        eng.tick(27500);
+        let ev3 = eng.handle_packet(&beats_pkt(28000, "p1", -44, BEATS_UNCONN));
         assert!(matches!(ev3[0], EngineEvent::PopupTriggered { .. }));
     }
 
@@ -864,10 +878,66 @@ mod tests {
             ts += 2000;
         }
 
-        // 停播超过 7s（35s -> 43s）离场解锁 -> 再回来应重新弹窗
-        eng.tick(43_000);
-        let ev_back = eng.handle_packet(&beats_pkt(44_000, "p1", -44, BEATS_UNCONN));
+        // 停播超过 15s（35s -> 51s）离场解锁 -> 再回来应重新弹窗
+        eng.tick(51_000);
+        let ev_back = eng.handle_packet(&beats_pkt(52_000, "p1", -44, BEATS_UNCONN));
         assert!(matches!(ev_back[0], EngineEvent::PopupTriggered { .. }));
+    }
+
+    /// 回归：戴着耳机时广播偶尔稀疏（真机最大间隔 10.2s），不能被当成离场再重复弹窗。
+    /// 对应日志里 16:24:22、16:29:42 等多次误弹，间隔 7.2s~10.2s。
+    #[test]
+    fn 广播稀疏到_10_秒不算离场_不重复弹窗() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        assert!(matches!(
+            eng.handle_packet(&beats_pkt(1000, "p1", -44, BEATS_UNCONN))[0],
+            EngineEvent::PopupTriggered { .. }
+        ));
+        // 走过 6s 弹窗 + 25s 冷却进入 Latched
+        let mut ts = 3000;
+        while ts <= 35_000 {
+            eng.tick(ts);
+            eng.handle_packet(&beats_pkt(ts, "p1", -44, BEATS_UNCONN));
+            ts += 2000;
+        }
+        // 之后每隔 7~10 秒才来一个包（模拟真机最稀疏的情况），共持续 2 分钟，都不该再弹
+        let gaps = [7200u64, 10_200, 8700, 7800, 10_200, 9000, 7200, 10_000];
+        let mut ts = 35_000;
+        for gap in gaps {
+            // 间隔内每 500ms 一次 tick，与运行时的定时器一致
+            let mut t = ts + 500;
+            while t < ts + gap {
+                let ev = eng.tick(t);
+                assert!(
+                    !ev.iter()
+                        .any(|e| matches!(e, EngineEvent::PopupDismissed { .. })),
+                    "间隔 {gap}ms 内不应判定离场（t={t}）"
+                );
+                t += 500;
+            }
+            ts += gap;
+            eng.tick(ts);
+            let ev = eng.handle_packet(&beats_pkt(ts, "p1", -44, BEATS_UNCONN));
+            assert!(
+                !ev.iter()
+                    .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })),
+                "间隔 {gap}ms 后不应重复弹窗（ts={ts}）"
+            );
+        }
+    }
+
+    /// 配置文件里旧的 7 秒不能绕过协议下限
+    #[test]
+    fn 配置值低于协议下限时按下限算() {
+        let mut cfg = AppConfig::default();
+        cfg.proximity.absence_reset_secs = 7;
+        let eng = ProximityEngine::with_builtins(cfg);
+        assert_eq!(eng.effective_absence_ms(), PROTOCOL_MIN_ABSENCE_MS);
+
+        let mut cfg = AppConfig::default();
+        cfg.proximity.absence_reset_secs = 30;
+        let eng = ProximityEngine::with_builtins(cfg);
+        assert_eq!(eng.effective_absence_ms(), 30_000);
     }
 
     #[test]
