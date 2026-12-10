@@ -18,7 +18,8 @@
   `.github/workflows/ci.yml` 加 `cargo fmt --check` 和 `cargo clippy ... -- -D warnings`。必须排在前两项之后，否则 CI 当场变红。
 - [ ] **App 图标**：补 `.icns`，`Info.plist` 加 `CFBundleIconFile`（现在 `Resources/` 下只有 Info.plist）。
 - [x] **开机自启**（2026-12-10）：`LoginItem.swift` 封装 `SMAppService.mainApp`，开关在设置页底部栏，状态直接读系统。
-  已编译通过，但还没在真机上点过开关。ad-hoc 签名下注册能否直接生效、是否要用户再去系统设置允许，需要实机确认一次。
+  2026-12-10 真机验证：ad-hoc 签名下勾选后系统状态直接变 `enabled`，不需要再去系统设置里允许；取消勾选后变回 `disabled`。
+  还没验证的：重启后是否真的自启，以及从 `/Applications` 安装（而不是 `target/`）时的表现。「需要允许」的橙色提示分支这次没触发到。
 - [ ] **README 加演示**：3D 掀盖弹窗、菜单栏面板各录一段 GIF 或短视频（README 现在一张图都没有）。
 - [x] **英文 README**（2026-12-10）：英文做主 `README.md`，中文挪到 `README_zh.md`，互相有切换链接。`docs/` 下的文档仍是纯中文，英文版里已标注。
 - [x] **补社区文件**（2026-12-10）：`CHANGELOG.md`、`SECURITY.md`（指向 GitHub 私密漏洞上报，仓库里已开启）、`CODE_OF_CONDUCT.md`、`.github/PULL_REQUEST_TEMPLATE.md`。
