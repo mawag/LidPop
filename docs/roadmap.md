@@ -3,6 +3,8 @@
 > 现状基线：`v0.1.0` 早期预览版，约 1.13 万行（Rust 6.1k + Swift 5.2k），57 个单元测试通过。
 > 基线核对日期：2026-12-10。做完一项就把 `[ ]` 改成 `[x]`，顺手写上日期或 PR 号。
 
+**状态（2026-12-10）：P0 已全部完成（PR #1～#4），现在进入 P1。**
+
 整体思路只有一句话：先把已有东西收拾体面（P0），再让普通用户装得上、社区贡献得动（P1），最后才去啃协议和签名这些硬骨头（P2）。
 
 ## P0：低成本、立刻见效
@@ -13,21 +15,27 @@
 - [x] **跑一遍 `cargo fmt`，单独一个 commit**（2026-12-10，涉及 16 个文件）
   现状 `cargo fmt --check` 有 139 处差异。格式化的 diff 会很大，一定要和功能改动分开提交，不然后面没法 review、也不好 blame。
 - [x] **CI 把门禁锁死**（2026-12-10，PR #1 上两个 job 均通过）
+  `.github/workflows/ci.yml` 加 `cargo fmt --check` 和 `cargo clippy ... -- -D warnings`。必须排在前两项之后，否则 CI 当场变红。
 - [x] **固定 Rust 工具链**（2026-12-10）
   新增 `rust-toolchain.toml`（1.96.0），CI 和 Release 都用 `rustup toolchain install` 读它，版本只维护一处。升级时改这一个文件，并确认 `clippy -D warnings` 仍然零告警。
-  `.github/workflows/ci.yml` 加 `cargo fmt --check` 和 `cargo clippy ... -- -D warnings`。必须排在前两项之后，否则 CI 当场变红。
 - [x] **App 图标**（2026-12-10）：源文件 `platforms/macos/Resources/AppIcon.svg`（Midnight 主题），`scripts/generate-app-icon.sh` 生成 `AppIcon.icns`（只用系统自带工具），`Info.plist` 已加 `CFBundleIconFile`，构建脚本会拷进 `.app`。
   生成时按 Apple 图标模板套了圆角并留边，因为 macOS 13～15 不会给方形图标自动套圆角。
   另外 3 套配色（Titanium / Studio / HiFi）、运行时切换图标、菜单栏单色模板图标这次没做：切换图标要用 `NSWorkspace.setIcon(forFile:)` 往 `.app` 里写文件，可能破坏 ad-hoc 签名（没实测）；菜单栏现在是 `MenuBarExtra` 加电量角标，换图标是另一个设计决定。
 - [x] **开机自启**（2026-12-10）：`LoginItem.swift` 封装 `SMAppService.mainApp`，开关在设置页底部栏，状态直接读系统。
   2026-12-10 真机验证：ad-hoc 签名下勾选后系统状态直接变 `enabled`，不需要再去系统设置里允许；取消勾选后变回 `disabled`。
   还没验证的：重启后是否真的自启，以及从 `/Applications` 安装（而不是 `target/`）时的表现。「需要允许」的橙色提示分支这次没触发到。
-- [x] **README 加演示**（2026-12-10）：放了一段弹窗 GIF（`docs/assets/popup-demo.gif`，约 0.9 MB），展示 3D 展开、电量和降噪模式。
+- [x] **README 加演示**（2026-12-10）：放了一段弹窗 GIF（`docs/assets/popup-demo.gif`，约 1.1 MB），展示 3D 展开、电量和降噪模式。
   菜单栏面板这段没录：面板里会列出周围真实设备的名称和蓝牙地址，不能进公开仓库。要补的话得先给面板加一个演示模式，用假设备数据。
   弹窗用的是「测试弹窗」，数据是真实的 Beats Studio Pro 型号和电量；录制时在弹窗后垫了浅灰渐变，避开了壁纸和第三方窗口。背景选浅灰是因为弹窗是毛玻璃，蓝紫或深色背景会让绿色标签、电量条发灰发闷，重录过一次。
 - [x] **英文 README**（2026-12-10）：英文做主 `README.md`，中文挪到 `README_zh.md`，互相有切换链接。`docs/` 下的文档仍是纯中文，英文版里已标注。
 - [x] **补社区文件**（2026-12-10）：`CHANGELOG.md`、`SECURITY.md`（指向 GitHub 私密漏洞上报，仓库里已开启）、`CODE_OF_CONDUCT.md`、`.github/PULL_REQUEST_TEMPLATE.md`。
 - [x] **`.github/ISSUE_TEMPLATE/config.yml`**（2026-12-10）：咨询类问题导到 Discussions，漏洞导到私密上报。仓库已开启 Discussions。
+- [x] **设置页「保存并热更新」改叫「保存」，成功后自动关窗**（2026-12-10，PR #3）：失败时窗口保留，底部红字说明原因，成功和失败两条路径都在真机上看过。
+
+**P0 遗留，不阻塞 P1，有空再补：**
+- 开机自启：重启后是否真的自启、从 `/Applications` 安装时的表现、「需要允许」提示分支，这三点还没验证。
+- 菜单栏面板的演示 GIF：要先给面板加一个用假设备数据的演示模式，不然会把周围真实设备的名称和蓝牙地址录进去。
+- App 图标的另外 3 套配色、运行时切换、菜单栏单色图标，见上面“App 图标”一条的说明。
 
 ## P1：v0.2 里程碑，打通普通用户和社区贡献
 
@@ -41,7 +49,7 @@
 - [ ] **AirPods 系列实机校验**
   `apple.rs` 头部仍标注“偏移与位定义来自社区资料、未实机验证”。要验证左右耳翻转 `flipped`、自适应模式和降噪切换，并补 AirPods 4、AirPods Max (USB-C)、Beats Solo 4 等新型号 ID。每个结论都要有脱敏回放样本。
 - [ ] **设备兼容清单**：拆出 `DEVICES.md`（或结构化 JSON），标固件版本和各功能实测状态，别让 README 表格膨胀。
-- [ ] **开 GitHub Discussions，公开 Roadmap**：本文件整理后可直接作为公开版本，并给合适的任务打 `good first issue`。
+- [ ] **公开 Roadmap，给合适的任务打 `good first issue`**：本文件整理后可直接作为公开版本。GitHub Discussions 已在 2026-12-10 开启。
 - [ ] **依赖与安全自动化**：Dependabot（Cargo + GitHub Actions）、`cargo-deny`（许可证和已知漏洞）。
 
 ## P2：v0.3+，长期投入
@@ -62,15 +70,16 @@
   - 检查更新只做 GitHub Release 版本比对，不接 Sparkle。
   - P2 的“签名与公证”搁置。
   重新评估的时机：用户量上来后，`xattr -cr` 成为明显的流失点时。
+- **D2（2026-12-10）英文化先做 README，界面多语言放 P2。** README 英文版已完成（PR #2），`docs/` 下的文档暂时保持中文。
 
 ## 需要先拍板的事项
 
 这几项不是写代码能解决的，会卡住后续进度：
 
 1. **AirPods 真机**：校验需要有设备，并且能边开合盖边抓包。没有设备的话，这项只能靠社区贡献样本。
-2. **英文化的节奏**：README 先行还是界面一起做。建议 README 先行，界面放 P2。
 
 ## 变更记录
 
 - 2026-12-10：初版，基于 v0.1.0 现状整理。
 - 2026-12-10：固定 Rust 工具链；新增决策 D1（暂不考虑 Apple Developer 账号），同步调整 Cask、检查更新、签名公证三项。
+- 2026-12-10：P0 全部完成（PR #1～#4：lint 与 CI 门禁、工具链固定、开机自启、社区文件、英文 README、App 图标、设置页保存按钮、弹窗演示 GIF）。新增决策 D2；Discussions 已开启；记录 P0 遗留项。
