@@ -67,7 +67,9 @@ struct SettingsView: View {
             Spacer(minLength: 0)
 
             // 底部常驻操作栏
-            HStack {
+            HStack(spacing: 12) {
+                launchAtLoginToggle
+
                 Text(saveHint.isEmpty ? "参数保存后即时生效，无需重启 LidPop" : saveHint)
                     .font(.system(size: 11.5))
                     .foregroundStyle(saveHint.contains("失败") ? LidPopPalette.batteryRed : .secondary)
@@ -97,6 +99,7 @@ struct SettingsView: View {
         .padding(18)
         .frame(width: 680, height: 590)
         .onAppear {
+            state.refreshLaunchAtLogin()
             loadFromRuntime()
             screenMode = PopupScreenMode.current
             state.refreshBindings()
@@ -447,6 +450,38 @@ struct SettingsView: View {
         .padding(.vertical, 8)
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .modifier(FocusRingHiddenModifier())
+    }
+
+    // MARK: - 开机自启
+
+    /// 立即生效，不走「保存并热更新」；失败信息复用底部提示（含“失败”会变红）
+    private var launchAtLoginToggle: some View {
+        HStack(spacing: 4) {
+            Toggle(
+                "开机自启",
+                isOn: Binding(
+                    get: { state.launchAtLoginStatus != .disabled },
+                    set: { enabled in
+                        if let message = state.setLaunchAtLogin(enabled) {
+                            saveHint = "开机自启设置失败：\(message)"
+                        } else {
+                            saveHint = ""
+                        }
+                    }
+                )
+            )
+            .font(.system(size: 11.5))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .toggleStyle(.checkbox)
+
+            if state.launchAtLoginStatus == .requiresApproval {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .help("还需要在「系统设置 → 通用 → 登录项」里允许 LidPop，开机自启才会生效")
+            }
+        }
     }
 
     // MARK: - 辅助逻辑

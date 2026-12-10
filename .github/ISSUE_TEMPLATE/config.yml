@@ -1,0 +1,7 @@
+contact_links:
+  - name: 提问与交流 (Discussions)
+    url: https://github.com/mawag/LidPop/discussions
+    about: 使用上的疑问、想法和一般性讨论请到这里，Issue 只留给明确的 Bug 和新机型适配
+  - name: 安全漏洞 (Security)
+    url: https://github.com/mawag/LidPop/security/advisories/new
+    about: 请通过私密渠道上报漏洞，不要开公开 Issue
