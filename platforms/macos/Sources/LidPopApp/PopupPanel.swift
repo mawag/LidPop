@@ -185,6 +185,11 @@ final class TrackingVisualEffectView: NSVisualEffectView {
     }
 }
 
+/// 弹窗外观常量，毛玻璃蒙版和 SwiftUI 卡片裁剪共用，避免两边圆角对不上
+enum LidPopPopup {
+    static let cornerRadius: CGFloat = 28
+}
+
 /// 无焦点悬浮面板：不抢占当前全屏 IDE/视频的键盘焦点，不切桌面，不退出全屏
 final class FloatingPopupPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -245,14 +250,14 @@ final class PopupWindowController {
             p.hasShadow = true
             p.isMovableByWindowBackground = true
 
-            // 系统级毛玻璃底板 + 悬停追踪（28pt 圆角交由 SwiftUI 顶层统一裁剪，避免双层锯齿）
+            // 系统级毛玻璃底板 + 悬停追踪。
+            // behindWindow 的模糊由系统在窗口层合成，layer.cornerRadius 裁不干净，边角会漏出方形底色，
+            // 必须用 maskImage 裁；圆角样式要和 SwiftUI 卡片的 clipShape 保持一致（都用圆弧）
             let blur = TrackingVisualEffectView(frame: initialRect)
             blur.material = .hudWindow
             blur.blendingMode = .behindWindow
             blur.state = .active
-            blur.wantsLayer = true
-            blur.layer?.cornerRadius = 28
-            blur.layer?.masksToBounds = true
+            blur.maskImage = Self.roundedMaskImage(radius: LidPopPopup.cornerRadius)
             blur.autoresizingMask = [.width, .height]
             blur.onHoverChanged = { [weak model] hovered in
                 Task { @MainActor in
@@ -303,6 +308,8 @@ final class PopupWindowController {
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             p.animator().setFrame(targetFrame, display: true)
             p.animator().alphaValue = 1
+        } completionHandler: {
+            Task { @MainActor in p.invalidateShadow() }
         }
 
         // 窗口已上屏并开始淡入（60ms 后）再触发 3D 开盖时间轴与倒计时，确保用户完整看到掀盖与耳机升起
@@ -376,6 +383,19 @@ final class PopupWindowController {
         })
     }
 
+    /// 可拉伸的圆角蒙版：四角固定，中间区域随窗口尺寸拉伸
+    private static func roundedMaskImage(radius: CGFloat) -> NSImage {
+        let edge = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
+    }
+
     private func handleLocalTimeout(deviceId: String) {
         boundState?.dismissActivePopup(deviceId: deviceId)
     }
@@ -396,9 +416,12 @@ final class PopupWindowController {
                 ctx.duration = 0.24
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 panel.animator().setFrame(nextFrame, display: true)
+            } completionHandler: {
+                Task { @MainActor in panel.invalidateShadow() }
             }
         } else {
             panel.setFrame(nextFrame, display: true)
+            panel.invalidateShadow()
         }
     }
 

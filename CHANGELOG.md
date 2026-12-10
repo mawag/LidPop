@@ -17,6 +17,9 @@
 - CI 增加 `cargo fmt --check`，clippy 改为 `-D warnings`；Rust 工具链固定在 1.96.0（`rust-toolchain.toml`），本地、CI、Release 共用。
 - 清掉 5 类 clippy 告警，全仓库统一 `cargo fmt`。
 
+### 修复
+- 近场弹窗圆角外会露出一圈方形的毛玻璃底色（顶部和左下角最明显）。毛玻璃底板改用 `maskImage` 裁圆角，并和卡片统一成同一种圆弧。
+
 ## [0.1.0] - 尚未打标签
 
 早期预览版，`Cargo.toml` 里已是这个版本号，但还没有发布 Release。

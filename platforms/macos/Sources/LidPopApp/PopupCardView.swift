@@ -137,9 +137,9 @@ struct PopupCardView: View {
         }
         .frame(width: 344)
         .modifier(FocusRingHiddenModifier())
-        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: LidPopPopup.cornerRadius, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
+            RoundedRectangle(cornerRadius: LidPopPopup.cornerRadius, style: .circular)
                 .strokeBorder(
                     Color.white.opacity(colorScheme == .dark ? 0.16 : 0.34),
                     lineWidth: 0.5
