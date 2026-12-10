@@ -116,7 +116,10 @@ mod tests {
 
     #[test]
     fn 解析_mac_尾部() {
-        assert_eq!(parse_mac_tail("02:00:00:aa:bb:cc"), Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(
+            parse_mac_tail("02:00:00:aa:bb:cc"),
+            Some([0xaa, 0xbb, 0xcc])
+        );
         assert_eq!(parse_mac_tail("aa-bb-cc"), Some([0xaa, 0xbb, 0xcc]));
         assert_eq!(parse_mac_tail("zz:00"), None);
         assert_eq!(parse_mac_tail("12:34"), None);

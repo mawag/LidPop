@@ -382,7 +382,8 @@ pub fn safer_plus_encrypt_block(input: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
 /// 明文固定为 `11 22 33 33 22 11 ...`，密钥为随机挑战且末字节异或 `0x06`
 pub fn xiaomi_auth_encrypt(random16: &[u8; 16]) -> [u8; 16] {
     const PLAIN: [u8; 16] = [
-        0x11, 0x22, 0x33, 0x33, 0x22, 0x11, 0x11, 0x22, 0x33, 0x33, 0x22, 0x11, 0x11, 0x22, 0x33, 0x33,
+        0x11, 0x22, 0x33, 0x33, 0x22, 0x11, 0x11, 0x22, 0x33, 0x33, 0x22, 0x11, 0x11, 0x22, 0x33,
+        0x33,
     ];
     let mut key = *random16;
     key[15] ^= 0x06;
@@ -512,9 +513,15 @@ impl ControlSession for XiaomiMmaSession {
                     }
                 }
                 // 2. 收到耳机发起的反向 0x50 挑战：计算加密应答回传
-                (AuthState::WaitingPeerChallenge | AuthState::WaitingTargetAuthResp, true, OPCODE_AUTH_INIT) => {
+                (
+                    AuthState::WaitingPeerChallenge | AuthState::WaitingTargetAuthResp,
+                    true,
+                    OPCODE_AUTH_INIT,
+                ) => {
                     if f.payload.len() < 17 {
-                        out.push(DriverOutput::Error(DriverError::Protocol("耳机 0x50 挑战载荷不足".into())));
+                        out.push(DriverOutput::Error(DriverError::Protocol(
+                            "耳机 0x50 挑战载荷不足".into(),
+                        )));
                         continue;
                     }
                     let mut dev_rand = [0u8; 16];
@@ -633,12 +640,20 @@ impl ControlSession for XiaomiMmaSession {
                     AncMode::Transparency => (0x02, level.unwrap_or(0x00)),
                     AncMode::Adaptive => (0x01, 0x03),
                     AncMode::Custom(_) => {
-                        return vec![DriverOutput::Error(DriverError::Unsupported(format!("{mode:?}")))];
+                        return vec![DriverOutput::Error(DriverError::Unsupported(format!(
+                            "{mode:?}"
+                        )))];
                     }
                 };
                 let seq = self.next_seq();
                 // CommonConfig TLV: [len=4, type_hi=0x00, type_lo=0x0B, anc_state, anc_level]
-                let tlv = vec![0x04, 0x00, CONFIG_NOISE_LEVEL_CHOOSE as u8, anc_state, anc_level];
+                let tlv = vec![
+                    0x04,
+                    0x00,
+                    CONFIG_NOISE_LEVEL_CHOOSE as u8,
+                    anc_state,
+                    anc_level,
+                ];
                 vec![DriverOutput::Send(encode_mma_frame(&MmaFrame {
                     frame_type: TYPE_HOST_REQ,
                     opcode: OPCODE_SET_DEVICE_CONFIG,
@@ -667,7 +682,10 @@ mod tests {
             local_name: None,
             rssi: Some(-55),
             tx_power: None,
-            manufacturer_data: mfr_id.into_iter().map(|(k, v)| (k, v.to_string())).collect(),
+            manufacturer_data: mfr_id
+                .into_iter()
+                .map(|(k, v)| (k, v.to_string()))
+                .collect(),
             service_data: [(XIAOAI_SERVICE_UUID.to_string(), fd2d.to_string())]
                 .into_iter()
                 .collect(),
@@ -702,9 +720,10 @@ mod tests {
 
     #[test]
     fn 交叉核对_038f_反序电量() {
-        let (bat, tail) =
-            parse_038f_payload(&hex::decode("1601164d4edad064ccbbaa00000264817cfa000002665544").unwrap())
-                .unwrap();
+        let (bat, tail) = parse_038f_payload(
+            &hex::decode("1601164d4edad064ccbbaa00000264817cfa000002665544").unwrap(),
+        )
+        .unwrap();
         assert_eq!(bat.left, Some(90));
         assert_eq!(bat.right, Some(80));
         assert_eq!(bat.case_box, Some(100));
@@ -758,7 +777,9 @@ mod tests {
 
         // 1. App 发 0x50 (26 字节，含 version=1 + 16B seed)
         let open = s.on_open();
-        let DriverOutput::Send(req50) = &open[0] else { panic!() };
+        let DriverOutput::Send(req50) = &open[0] else {
+            panic!()
+        };
         assert_eq!(req50.len(), 26);
         assert_eq!(req50[4], 0x50);
         assert_eq!(req50[8], 0x01);
@@ -774,7 +795,9 @@ mod tests {
             payload: p50,
         });
         let step2 = s.on_bytes(&resp50);
-        assert!(matches!(&step2[0], DriverOutput::Send(b) if b[4] == 0x51 && b[8] == 0x01 && b[9] == 0x00));
+        assert!(
+            matches!(&step2[0], DriverOutput::Send(b) if b[4] == 0x51 && b[8] == 0x01 && b[9] == 0x00)
+        );
 
         // 3. 耳机发反向 0x50 挑战 -> App 回 0x50 应答
         let dev_rand = [0x55u8; 16];
@@ -788,7 +811,9 @@ mod tests {
             payload: c50,
         });
         let step3 = s.on_bytes(&peer_req50);
-        assert!(matches!(&step3[0], DriverOutput::Send(b) if b[3] == 0x00 && b[4] == 0x50 && b[7] == 0x00));
+        assert!(
+            matches!(&step3[0], DriverOutput::Send(b) if b[3] == 0x00 && b[4] == 0x50 && b[7] == 0x00)
+        );
 
         // 4. 耳机发 0x51 结果(0) -> App 回 0x51 应答并 Ready
         let peer_req51 = encode_mma_frame(&MmaFrame {
@@ -820,7 +845,9 @@ mod tests {
         let mut s = XiaomiMmaSession::new_with_seed([0x01; 16]);
         let bat_frame = hex::decode("fedcbac70e0006190400dada5fef").unwrap();
         let outs = s.on_bytes(&bat_frame);
-        assert!(matches!(&outs[0], DriverOutput::Send(ack) if ack == &hex::decode("fedcba070e00020019ef").unwrap()));
+        assert!(
+            matches!(&outs[0], DriverOutput::Send(ack) if ack == &hex::decode("fedcba070e00020019ef").unwrap())
+        );
         match &outs[1] {
             DriverOutput::StateChanged(p) => {
                 let b = p.battery.as_ref().unwrap();
@@ -836,10 +863,15 @@ mod tests {
 
         let anc_frame = hex::decode("fedcbac7f400060404000b0200ef").unwrap();
         let outs2 = s.on_bytes(&anc_frame);
-        assert!(matches!(&outs2[0], DriverOutput::Send(ack) if ack == &hex::decode("fedcba07f400020004ef").unwrap()));
+        assert!(
+            matches!(&outs2[0], DriverOutput::Send(ack) if ack == &hex::decode("fedcba07f400020004ef").unwrap())
+        );
         match &outs2[1] {
             DriverOutput::StateChanged(p) => {
-                assert_eq!(p.noise_control.as_ref().unwrap().mode, AncMode::Transparency);
+                assert_eq!(
+                    p.noise_control.as_ref().unwrap().mode,
+                    AncMode::Transparency
+                );
             }
             o => panic!("意外输出: {o:?}"),
         }

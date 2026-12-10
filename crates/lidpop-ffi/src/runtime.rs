@@ -7,7 +7,9 @@ use crate::types::{
 };
 use lidpop_core::ble::BleScanner;
 use lidpop_core::config::{default_data_dir, AppConfig};
-use lidpop_core::driver::{ControlSession, DeviceCommand, DriverOutput, DriverRegistry, StatePatch};
+use lidpop_core::driver::{
+    ControlSession, DeviceCommand, DriverOutput, DriverRegistry, StatePatch,
+};
 use lidpop_core::engine::ProximityEngine;
 use lidpop_core::hal::{ChannelCallback, ClassicChannel, HalError, PairedDeviceInfo, PlatformHal};
 use lidpop_core::model::{DismissReason, HeadphoneState, TransportKind};
@@ -70,7 +72,12 @@ impl SessionCallback {
                     }
                 }
                 DriverOutput::StateChanged(patch) => {
-                    if let Some(ev) = self.engine.lock().unwrap().apply_state_patch(&self.mac_key, patch) {
+                    if let Some(ev) = self
+                        .engine
+                        .lock()
+                        .unwrap()
+                        .apply_state_patch(&self.mac_key, patch)
+                    {
                         self.listener.on_event(ev.into());
                     }
                 }
@@ -206,7 +213,13 @@ impl LidPopRuntime {
         if let Some(task) = self.scan_task.lock().unwrap().take() {
             task.abort();
         }
-        let entries: Vec<_> = self.sessions.lock().unwrap().drain().map(|(_, v)| v).collect();
+        let entries: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
         for entry in entries {
             if let Some(ch) = entry.lock().unwrap().channel.take() {
                 let _ = ch.close();
@@ -244,18 +257,28 @@ impl LidPopRuntime {
     }
 
     pub fn set_audio_output(&self, device_hint: String) -> Result<(), FfiError> {
-        self.hal.set_default_audio_output(device_hint).map_err(Into::into)
+        self.hal
+            .set_default_audio_output(device_hint)
+            .map_err(Into::into)
     }
 
-    pub fn set_noise_mode(&self, device_id_or_address: String, mode: FfiAncMode) -> Result<(), FfiError> {
+    pub fn set_noise_mode(
+        &self,
+        device_id_or_address: String,
+        mode: FfiAncMode,
+    ) -> Result<(), FfiError> {
         let paired = self.hal.list_paired_devices()?;
-        let (target, matched_dev) = self.resolve_target_with_state(&device_id_or_address, &paired)?;
+        let (target, matched_dev) =
+            self.resolve_target_with_state(&device_id_or_address, &paired)?;
         let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
         let core_mode = mode.into();
 
         // 平台原生适配优先（例如 macOS 上由系统控制中心/bluetoothd 独占 L2CAP 0x1001 时）
         if self.hal.supports_native_control(&transport) {
-            if let Some(patch) = self.hal.set_native_noise_mode(target.address.clone(), core_mode)? {
+            if let Some(patch) = self
+                .hal
+                .set_native_noise_mode(target.address.clone(), core_mode)?
+            {
                 self.apply_patch_for_target(
                     &target.address,
                     matched_dev.as_ref().map(|d| d.id.as_str()),
@@ -279,11 +302,15 @@ impl LidPopRuntime {
         enabled: bool,
     ) -> Result<(), FfiError> {
         let paired = self.hal.list_paired_devices()?;
-        let (target, matched_dev) = self.resolve_target_with_state(&device_id_or_address, &paired)?;
+        let (target, matched_dev) =
+            self.resolve_target_with_state(&device_id_or_address, &paired)?;
         let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
 
         if self.hal.supports_native_control(&transport) {
-            if let Some(patch) = self.hal.set_native_toggle(target.address.clone(), key, enabled)? {
+            if let Some(patch) = self
+                .hal
+                .set_native_toggle(target.address.clone(), key, enabled)?
+            {
                 self.apply_patch_for_target(
                     &target.address,
                     matched_dev.as_ref().map(|d| d.id.as_str()),
@@ -293,12 +320,19 @@ impl LidPopRuntime {
             return Ok(());
         }
 
-        self.send_channel_command(&target, &brand, transport, DeviceCommand::SetToggle { key, enabled })
+        self.send_channel_command(
+            &target,
+            &brand,
+            transport,
+            DeviceCommand::SetToggle { key, enabled },
+        )
     }
 
     pub fn refresh_native_state(&self, device_id_or_address: String) -> Option<FfiStatePatch> {
         let paired = self.hal.list_paired_devices().ok()?;
-        let (target, matched_dev) = self.resolve_target_with_state(&device_id_or_address, &paired).ok()?;
+        let (target, matched_dev) = self
+            .resolve_target_with_state(&device_id_or_address, &paired)
+            .ok()?;
         let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
 
         // Apple/Beats 原生控制路径：直接查询 CoreAudio 'lstm' / IOBluetooth 状态
@@ -322,11 +356,11 @@ impl LidPopRuntime {
 
     pub fn dismiss_popup(&self, device_id: String, reason: FfiDismissReason) {
         let ts = now_ms();
-        let events = self
-            .engine
-            .lock()
-            .unwrap()
-            .dismiss_popup(&device_id, DismissReason::from(reason), ts);
+        let events =
+            self.engine
+                .lock()
+                .unwrap()
+                .dismiss_popup(&device_id, DismissReason::from(reason), ts);
         for ev in events {
             self.listener.on_event(ev.into());
         }
@@ -438,7 +472,10 @@ impl LidPopRuntime {
             pending_cmds: pending,
         }));
         // 先占位进表，防止通道刚打开就收到回调找不到会话
-        self.sessions.lock().unwrap().insert(mac_key.clone(), Arc::clone(&entry));
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(mac_key.clone(), Arc::clone(&entry));
 
         let cb = Box::new(SessionCallback {
             mac_key: mac_key.clone(),
@@ -468,7 +505,10 @@ impl LidPopRuntime {
         brand: &str,
         transport: TransportKind,
     ) {
-        if matches!(transport, TransportKind::None | TransportKind::BleGatt { .. }) {
+        if matches!(
+            transport,
+            TransportKind::None | TransportKind::BleGatt { .. }
+        ) {
             return;
         }
         let mac_key = normalize_mac(&target.address);
@@ -484,7 +524,10 @@ impl LidPopRuntime {
             ready: false,
             pending_cmds: VecDeque::new(),
         }));
-        self.sessions.lock().unwrap().insert(mac_key.clone(), Arc::clone(&entry));
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(mac_key.clone(), Arc::clone(&entry));
 
         let cb = Box::new(SessionCallback {
             mac_key: mac_key.clone(),
@@ -561,7 +604,10 @@ impl LidPopRuntime {
             return Ok((p.clone(), None));
         }
         let low = key.to_ascii_lowercase();
-        if let Some(p) = paired.iter().find(|p| p.name.to_ascii_lowercase().contains(&low)) {
+        if let Some(p) = paired
+            .iter()
+            .find(|p| p.name.to_ascii_lowercase().contains(&low))
+        {
             return Ok((p.clone(), None));
         }
 
@@ -595,7 +641,10 @@ fn infer_brand_and_transport(
     }
 }
 
-fn send_outputs(outputs: Vec<DriverOutput>, ch: Option<&dyn ClassicChannel>) -> Result<(), FfiError> {
+fn send_outputs(
+    outputs: Vec<DriverOutput>,
+    ch: Option<&dyn ClassicChannel>,
+) -> Result<(), FfiError> {
     for out in outputs {
         match out {
             DriverOutput::Send(bytes) => {
@@ -623,7 +672,9 @@ mod tests {
     }
     impl MockListener {
         fn new() -> Arc<Self> {
-            Arc::new(Self { events: Mutex::new(Vec::new()) })
+            Arc::new(Self {
+                events: Mutex::new(Vec::new()),
+            })
         }
     }
     impl FfiEventListener for MockListener {
@@ -672,7 +723,9 @@ mod tests {
             callback: Arc<FfiChannelCallback>,
         ) -> Result<u64, FfiError> {
             if *self.fail_open.lock().unwrap() {
-                return Err(FfiError::ChannelOpenFailed { msg: "模拟超时".into() });
+                return Err(FfiError::ChannelOpenFailed {
+                    msg: "模拟超时".into(),
+                });
             }
             *self.cb.lock().unwrap() = Some(callback);
             Ok(1)
@@ -688,7 +741,9 @@ mod tests {
             let mut miss = self.audio_miss_times.lock().unwrap();
             if *miss > 0 {
                 *miss -= 1;
-                return Err(FfiError::DeviceNotFound { msg: "等待系统音频注册".into() });
+                return Err(FfiError::DeviceNotFound {
+                    msg: "等待系统音频注册".into(),
+                });
             }
             *self.audio_out.lock().unwrap() = Some(device_hint);
             Ok(())
@@ -697,7 +752,8 @@ mod tests {
             None
         }
         fn supports_native_control(&self, transport: FfiTransportKind) -> bool {
-            *self.native_l2cap.lock().unwrap() && matches!(transport, FfiTransportKind::L2cap { .. })
+            *self.native_l2cap.lock().unwrap()
+                && matches!(transport, FfiTransportKind::L2cap { .. })
         }
         fn set_native_noise_mode(
             &self,
@@ -720,7 +776,9 @@ mod tests {
             _key: String,
             _enabled: bool,
         ) -> Result<Option<FfiStatePatch>, FfiError> {
-            Err(FfiError::Unsupported { msg: "原生暂不支持".into() })
+            Err(FfiError::Unsupported {
+                msg: "原生暂不支持".into(),
+            })
         }
         fn query_native_state(&self, _address: String) -> Option<FfiStatePatch> {
             self.native_state.lock().unwrap().clone()
@@ -763,10 +821,18 @@ mod tests {
             vendor_id: None,
             product_id: None,
         }]);
-        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            MockListener::new(),
+        )
+        .unwrap();
         let name = rt.connect("02-00-00-44-55-66".into()).unwrap();
         assert_eq!(name, "Redmi Buds 5 Pro");
-        assert_eq!(hal.audio_out.lock().unwrap().as_deref(), Some("02:00:00:44:55:66"));
+        assert_eq!(
+            hal.audio_out.lock().unwrap().as_deref(),
+            Some("02:00:00:44:55:66")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -780,7 +846,12 @@ mod tests {
             vendor_id: None,
             product_id: None,
         }]);
-        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            MockListener::new(),
+        )
+        .unwrap();
         // 首次调用会先打开通道并发送 AAP 握手，同时把切通透指令排队
         rt.set_noise_mode("02:00:00:11:22:33".into(), FfiAncMode::Transparency)
             .unwrap();
@@ -792,7 +863,10 @@ mod tests {
         assert_eq!(sent.len(), 4);
         assert_eq!(sent[1], lidpop_core::driver::aap::AAP_SET_FEATURE_FLAGS);
         assert_eq!(sent[2], lidpop_core::driver::aap::AAP_REQUEST_NOTIFICATIONS);
-        assert_eq!(sent[3], vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x03, 0, 0, 0]);
+        assert_eq!(
+            sent[3],
+            vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x03, 0, 0, 0]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -816,13 +890,23 @@ mod tests {
             ..Default::default()
         });
 
-        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            MockListener::new(),
+        )
+        .unwrap();
         rt.set_noise_mode("02:00:00:11:22:33".into(), FfiAncMode::Transparency)
             .unwrap();
         // 原生接管时绝不调用 open_channel / send_channel
         assert!(hal.sent.lock().unwrap().is_empty());
-        assert_eq!(hal.native_modes.lock().unwrap().as_slice(), &[FfiAncMode::Transparency]);
-        assert!(rt.refresh_native_state("02:00:00:11:22:33".into()).is_some());
+        assert_eq!(
+            hal.native_modes.lock().unwrap().as_slice(),
+            &[FfiAncMode::Transparency]
+        );
+        assert!(rt
+            .refresh_native_state("02:00:00:11:22:33".into())
+            .is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -837,7 +921,8 @@ mod tests {
             product_id: None,
         }]);
         *hal.fail_open.lock().unwrap() = true;
-        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal, MockListener::new()).unwrap();
+        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal, MockListener::new())
+            .unwrap();
         let err = rt.set_noise_mode("02:00:00:11:22:33".into(), FfiAncMode::Off);
         assert!(matches!(err, Err(FfiError::ChannelOpenFailed { .. })));
         let _ = std::fs::remove_dir_all(&dir);
@@ -853,8 +938,12 @@ mod tests {
             MockListener::new(),
         )
         .unwrap();
-        rt.bind_device("dev1".into(), "00:11:22:33:44:55".into(), "AirPods 2".into())
-            .unwrap();
+        rt.bind_device(
+            "dev1".into(),
+            "00:11:22:33:44:55".into(),
+            "AirPods 2".into(),
+        )
+        .unwrap();
         assert_eq!(rt.list_bindings().len(), 1);
         rt.unbind_device("dev1".into()).unwrap();
         assert!(rt.list_bindings().is_empty());
@@ -872,10 +961,18 @@ mod tests {
             product_id: None,
         }]);
         *hal.audio_miss_times.lock().unwrap() = 2;
-        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            MockListener::new(),
+        )
+        .unwrap();
         let name = rt.connect("02:00:00:11:22:33".into()).unwrap();
         assert_eq!(name, "My Headphones");
-        assert_eq!(hal.audio_out.lock().unwrap().as_deref(), Some("02:00:00:11:22:33"));
+        assert_eq!(
+            hal.audio_out.lock().unwrap().as_deref(),
+            Some("02:00:00:11:22:33")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -890,8 +987,15 @@ mod tests {
             vendor_id: None,
             product_id: None,
         }]);
-        let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal.clone(), MockListener::new()).unwrap();
-        assert!(rt.refresh_native_state("02:00:00:44:55:66".into()).is_none());
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            MockListener::new(),
+        )
+        .unwrap();
+        assert!(rt
+            .refresh_native_state("02:00:00:44:55:66".into())
+            .is_none());
         assert_eq!(hal.sent.lock().unwrap().len(), 1);
 
         // 通道打开失败时静默返回，不 panic 不污染状态
@@ -903,8 +1007,15 @@ mod tests {
             product_id: None,
         }]);
         *hal_fail.fail_open.lock().unwrap() = true;
-        let rt_fail = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal_fail.clone(), MockListener::new()).unwrap();
-        assert!(rt_fail.refresh_native_state("02:00:00:44:55:66".into()).is_none());
+        let rt_fail = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal_fail.clone(),
+            MockListener::new(),
+        )
+        .unwrap();
+        assert!(rt_fail
+            .refresh_native_state("02:00:00:44:55:66".into())
+            .is_none());
         assert!(hal_fail.sent.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

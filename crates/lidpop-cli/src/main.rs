@@ -12,7 +12,9 @@ use lidpop_core::driver::xiaomi_mma::{
 use lidpop_core::driver::{ControlSession, DeviceCommand, DriverOutput};
 use lidpop_core::engine::ProximityEngine;
 use lidpop_core::hal::{ChannelCallback, MockHal, PairedDeviceInfo, PlatformHal};
-use lidpop_core::model::{AncMode, BatteryInfo, EngineEvent, HeadphoneState, RawBlePacket, TransportKind};
+use lidpop_core::model::{
+    AncMode, BatteryInfo, EngineEvent, HeadphoneState, RawBlePacket, TransportKind,
+};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -20,7 +22,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "lidpop-cli", about = "LidPop 蓝牙耳机广播抓取、回放与控制验证工具")]
+#[command(
+    name = "lidpop-cli",
+    about = "LidPop 蓝牙耳机广播抓取、回放与控制验证工具"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -117,7 +122,13 @@ impl VendorFilter {
 fn fmt_time(ms: u64) -> String {
     let secs = ms / 1000;
     let s = (secs + 8 * 3600) % 86400;
-    format!("{:02}:{:02}:{:02}.{:03}", s / 3600, (s % 3600) / 60, s % 60, ms % 1000)
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        s / 3600,
+        (s % 3600) / 60,
+        s % 60,
+        ms % 1000
+    )
 }
 
 fn fmt_battery(b: &BatteryInfo) -> String {
@@ -136,7 +147,11 @@ fn fmt_battery(b: &BatteryInfo) -> String {
     )
 }
 
-fn load_config(path: Option<PathBuf>, host_mac: Option<String>, diagnostic: bool) -> Result<AppConfig, String> {
+fn load_config(
+    path: Option<PathBuf>,
+    host_mac: Option<String>,
+    diagnostic: bool,
+) -> Result<AppConfig, String> {
     let mut cfg = match path {
         Some(p) => AppConfig::load_or_default(&p).map_err(|e| e.to_string())?,
         None => AppConfig::default(),
@@ -152,8 +167,16 @@ fn load_config(path: Option<PathBuf>, host_mac: Option<String>, diagnostic: bool
 }
 
 fn print_packet(p: &RawBlePacket) {
-    let mfr: Vec<String> = p.manufacturer_data.iter().map(|(k, v)| format!("0x{k:04X}:{v}")).collect();
-    let svc_data: Vec<String> = p.service_data.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+    let mfr: Vec<String> = p
+        .manufacturer_data
+        .iter()
+        .map(|(k, v)| format!("0x{k:04X}:{v}"))
+        .collect();
+    let svc_data: Vec<String> = p
+        .service_data
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect();
     println!(
         "[{}] [{}] RSSI={} id={} name={} mfr=[{}] svcdata=[{}] svc={}",
         fmt_time(p.timestamp_ms),
@@ -203,7 +226,12 @@ fn print_engine_event(ev: &EngineEvent, ts_ms: u64, verbose: bool) {
             );
         }
         EngineEvent::PopupDismissed { device_id, reason } => {
-            println!("[{}] <<< 弹窗消失: {} 原因={:?}", fmt_time(ts_ms), device_id, reason);
+            println!(
+                "[{}] <<< 弹窗消失: {} 原因={:?}",
+                fmt_time(ts_ms),
+                device_id,
+                reason
+            );
         }
         EngineEvent::DeviceUpdated { device } if verbose => {
             println!(
@@ -216,7 +244,12 @@ fn print_engine_event(ev: &EngineEvent, ts_ms: u64, verbose: bool) {
             );
         }
         EngineEvent::DiagnosticPacket { raw } if verbose => {
-            println!("[{}]     [diag] {} rssi={:?}", fmt_time(raw.timestamp_ms), raw.peripheral_id, raw.rssi);
+            println!(
+                "[{}]     [diag] {} rssi={:?}",
+                fmt_time(raw.timestamp_ms),
+                raw.peripheral_id,
+                raw.rssi
+            );
         }
         _ => {}
     }
@@ -226,14 +259,25 @@ fn print_engine_event(ev: &EngineEvent, ts_ms: u64, verbose: bool) {
 async fn main() {
     let cli = Cli::parse();
     let code = match cli.cmd {
-        Cmd::Scan { vendor, min_rssi, record, duration } => {
-            run_scan(vendor, min_rssi, record, duration).await
-        }
+        Cmd::Scan {
+            vendor,
+            min_rssi,
+            record,
+            duration,
+        } => run_scan(vendor, min_rssi, record, duration).await,
         Cmd::Inspect { file } => run_inspect(file),
-        Cmd::Watch { config, host_mac, duration, diagnostic } => {
-            run_watch(config, host_mac, duration, diagnostic).await
-        }
-        Cmd::Replay { file, config, host_mac, verbose } => run_replay(file, config, host_mac, verbose),
+        Cmd::Watch {
+            config,
+            host_mac,
+            duration,
+            diagnostic,
+        } => run_watch(config, host_mac, duration, diagnostic).await,
+        Cmd::Replay {
+            file,
+            config,
+            host_mac,
+            verbose,
+        } => run_replay(file, config, host_mac, verbose),
         Cmd::Anc { vendor, mode } => run_anc(vendor, mode),
     };
     if let Err(e) = code {
@@ -301,7 +345,10 @@ async fn run_scan(
     }
     handle.stop().await;
 
-    eprintln!("\n==== 扫描结束：共 {total} 条，{} 个设备 ====", per_device.len());
+    eprintln!(
+        "\n==== 扫描结束：共 {total} 条，{} 个设备 ====",
+        per_device.len()
+    );
     for (id, n) in &per_device {
         eprintln!("  {id}  {n} 条");
     }
@@ -329,17 +376,25 @@ fn run_inspect(file: PathBuf) -> Result<(), String> {
 
     for line in BufReader::new(f).lines() {
         let line = line.map_err(|e| e.to_string())?;
-        if line.trim().is_empty() { continue; }
-        let Ok(p) = serde_json::from_str::<RawBlePacket>(&line) else { continue };
-        let s = stats.entry(p.peripheral_id.clone()).or_insert_with(|| DevStat {
-            rssi_min: i16::MAX,
-            rssi_max: i16::MIN,
-            first_ts: p.timestamp_ms,
-            ..Default::default()
-        });
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(p) = serde_json::from_str::<RawBlePacket>(&line) else {
+            continue;
+        };
+        let s = stats
+            .entry(p.peripheral_id.clone())
+            .or_insert_with(|| DevStat {
+                rssi_min: i16::MAX,
+                rssi_max: i16::MIN,
+                first_ts: p.timestamp_ms,
+                ..Default::default()
+            });
         s.count += 1;
         s.last_ts = p.timestamp_ms;
-        if p.local_name.is_some() { s.name = p.local_name.clone(); }
+        if p.local_name.is_some() {
+            s.name = p.local_name.clone();
+        }
         if let Some(r) = p.rssi {
             s.rssi_min = s.rssi_min.min(r);
             s.rssi_max = s.rssi_max.max(r);
@@ -347,8 +402,16 @@ fn run_inspect(file: PathBuf) -> Result<(), String> {
             s.rssi_n += 1;
         }
         for (cid, payload) in &p.manufacturer_data {
-            *s.payload_variants.entry(*cid).or_default().entry(payload.clone()).or_default() += 1;
-            if s.last_payload.get(cid).map(|l| l != payload).unwrap_or(false) {
+            *s.payload_variants
+                .entry(*cid)
+                .or_default()
+                .entry(payload.clone())
+                .or_default() += 1;
+            if s.last_payload
+                .get(cid)
+                .map(|l| l != payload)
+                .unwrap_or(false)
+            {
                 *s.payload_changes.entry(*cid).or_default() += 1;
             }
             s.last_payload.insert(*cid, payload.clone());
@@ -357,9 +420,16 @@ fn run_inspect(file: PathBuf) -> Result<(), String> {
 
     for (id, s) in &stats {
         let span = s.last_ts.saturating_sub(s.first_ts);
-        let interval = if s.count > 1 { span as f64 / (s.count - 1) as f64 } else { 0.0 };
+        let interval = if s.count > 1 {
+            span as f64 / (s.count - 1) as f64
+        } else {
+            0.0
+        };
         println!("== {id}  name={}", s.name.as_deref().unwrap_or("-"));
-        println!("   总包数={}  持续={}ms  平均间隔={:.0}ms", s.count, span, interval);
+        println!(
+            "   总包数={}  持续={}ms  平均间隔={:.0}ms",
+            s.count, span, interval
+        );
         if s.rssi_n > 0 {
             println!(
                 "   RSSI min/avg/max = {}/{:.1}/{}",
@@ -475,8 +545,12 @@ fn run_replay(
 
     for line in BufReader::new(f).lines() {
         let line = line.map_err(|e| e.to_string())?;
-        if line.trim().is_empty() { continue; }
-        let Ok(pkt) = serde_json::from_str::<RawBlePacket>(&line) else { continue };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(pkt) = serde_json::from_str::<RawBlePacket>(&line) else {
+            continue;
+        };
         total_raw += 1;
         last_ts = pkt.timestamp_ms;
 
@@ -490,7 +564,12 @@ fn run_replay(
                 }
                 EngineEvent::DeviceUpdated { device } => {
                     if let Some(r) = device.rssi {
-                        let entry = rssi_stat.entry(device.id.clone()).or_insert((i16::MAX, i16::MIN, 0, 0));
+                        let entry = rssi_stat.entry(device.id.clone()).or_insert((
+                            i16::MAX,
+                            i16::MIN,
+                            0,
+                            0,
+                        ));
                         entry.0 = entry.0.min(r);
                         entry.1 = entry.1.max(r);
                         entry.2 += r as i64;
@@ -511,7 +590,10 @@ fn run_replay(
     }
 
     let devs: Vec<HeadphoneState> = engine.devices();
-    println!("\n==== 回放汇总：原始包 {total_raw} 条 → 识别设备 {} 台 ====", devs.len());
+    println!(
+        "\n==== 回放汇总：原始包 {total_raw} 条 → 识别设备 {} 台 ====",
+        devs.len()
+    );
     for d in devs {
         let popups = popup_count.get(&d.id).copied().unwrap_or(0);
         let rssi_desc = rssi_stat
@@ -527,7 +609,10 @@ fn run_replay(
             rssi_desc,
             fmt_battery(&d.battery),
             d.classic_mac.as_deref().unwrap_or("-"),
-            d.connected_host_tail.map(hex::encode).as_deref().unwrap_or("-")
+            d.connected_host_tail
+                .map(hex::encode)
+                .as_deref()
+                .unwrap_or("-")
         );
     }
     Ok(())
@@ -608,7 +693,9 @@ fn run_anc(vendor: String, mode: String) -> Result<(), String> {
         vendor_id: None,
         product_id: None,
     }]);
-    let ch = hal.open_channel(addr, transport, Box::new(NoopCb)).map_err(|e| e.to_string())?;
+    let ch = hal
+        .open_channel(addr, transport, Box::new(NoopCb))
+        .map_err(|e| e.to_string())?;
 
     let dispatch = |outs: Vec<DriverOutput>| -> Result<(), String> {
         for o in outs {
@@ -628,11 +715,19 @@ fn run_anc(vendor: String, mode: String) -> Result<(), String> {
     println!("1. 打开通道，发送握手/鉴权起始包：");
     dispatch(session.on_open())?;
     for (i, reply) in sim_replies.into_iter().enumerate() {
-        println!("2.{} 模拟对端回包 ({} 字节): {}", i + 1, reply.len(), hex::encode(&reply));
+        println!(
+            "2.{} 模拟对端回包 ({} 字节): {}",
+            i + 1,
+            reply.len(),
+            hex::encode(&reply)
+        );
         dispatch(session.on_bytes(&reply))?;
     }
     println!("3. 下发降噪切换 ({anc_mode:?})：");
-    dispatch(session.command(DeviceCommand::SetNoiseMode { mode: anc_mode, level: None }))?;
+    dispatch(session.command(DeviceCommand::SetNoiseMode {
+        mode: anc_mode,
+        level: None,
+    }))?;
     let _ = ch.close();
     println!("MockHal 共记录写出 {} 帧。", hal.channel.sent().len());
     Ok(())

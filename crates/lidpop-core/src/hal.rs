@@ -159,8 +159,17 @@ impl PlatformHal for MockHal {
         Ok(self.paired.lock().unwrap().clone())
     }
     fn connect_classic(&self, address: String) -> Result<(), HalError> {
-        let ok = self.paired.lock().unwrap().iter().any(|d| d.address == address);
-        if ok { Ok(()) } else { Err(HalError::DeviceNotFound(address)) }
+        let ok = self
+            .paired
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.address == address);
+        if ok {
+            Ok(())
+        } else {
+            Err(HalError::DeviceNotFound(address))
+        }
     }
     fn open_channel(
         &self,
@@ -168,7 +177,13 @@ impl PlatformHal for MockHal {
         _transport: TransportKind,
         callback: Box<dyn ChannelCallback>,
     ) -> Result<Box<dyn ClassicChannel>, HalError> {
-        if !self.paired.lock().unwrap().iter().any(|d| d.address == address) {
+        if !self
+            .paired
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.address == address)
+        {
             return Err(HalError::DeviceNotFound(address));
         }
         *self.callback.lock().unwrap() = Some(Arc::from(callback));
@@ -212,7 +227,10 @@ mod tests {
         let ch = hal
             .open_channel(
                 "02:00:00:44:55:66".into(),
-                TransportKind::Rfcomm { service_uuid: "x".into(), fallback_channel: Some(24) },
+                TransportKind::Rfcomm {
+                    service_uuid: "x".into(),
+                    fallback_channel: Some(24),
+                },
                 Box::new(Counter(n.clone())),
             )
             .unwrap();

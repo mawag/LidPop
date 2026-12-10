@@ -75,7 +75,9 @@ struct FfiClassicChannel {
 
 impl ClassicChannel for FfiClassicChannel {
     fn send(&self, data: Vec<u8>) -> Result<(), HalError> {
-        self.hal.send_channel(self.channel_id, data).map_err(Into::into)
+        self.hal
+            .send_channel(self.channel_id, data)
+            .map_err(Into::into)
     }
 
     fn close(&self) -> Result<(), HalError> {
@@ -123,7 +125,9 @@ impl PlatformHal for FfiHalAdapter {
     }
 
     fn set_default_audio_output(&self, device_hint: String) -> Result<(), HalError> {
-        self.hal.set_default_audio_output(device_hint).map_err(Into::into)
+        self.hal
+            .set_default_audio_output(device_hint)
+            .map_err(Into::into)
     }
 
     fn query_system_battery(&self, address: String) -> Option<BatteryInfo> {
