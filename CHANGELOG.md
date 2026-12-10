@@ -12,6 +12,7 @@
 - `SECURITY.md`、`CODE_OF_CONDUCT.md`、PR 模板，以及 Issue 入口配置（咨询走 Discussions，漏洞走私密上报）。
 
 ### 变更
+- 设置页的「保存并热更新」改叫「保存」，保存成功后自动关闭窗口；保存失败（比如本机蓝牙地址格式不对）时窗口保留，底部红字说明原因。
 - CI 增加 `cargo fmt --check`，clippy 改为 `-D warnings`；Rust 工具链固定在 1.96.0（`rust-toolchain.toml`），本地、CI、Release 共用。
 - 清掉 5 类 clippy 告警，全仓库统一 `cargo fmt`。
 
