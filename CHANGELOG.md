@@ -5,6 +5,7 @@
 ## [未发布]
 
 ### 新增
+- App 图标：Midnight 主题，源文件是 `platforms/macos/Resources/AppIcon.svg`，用 `scripts/generate-app-icon.sh` 生成 `.icns`，只依赖系统自带工具。
 - 设置页底部新增「开机自启」开关，基于系统登录项（`SMAppService`），状态直接读系统，不另存偏好。ad-hoc 签名的应用可能需要在「系统设置 → 通用 → 登录项」里再点一次允许，开关旁会有提示。
 - 英文 README（`README.md`），中文版移到 `README_zh.md`。
 - 路线图文档 `docs/roadmap.md`。
