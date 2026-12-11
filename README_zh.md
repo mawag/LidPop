@@ -25,14 +25,12 @@
 | **AirPods 系列** | 🚧 协议已实现 | ✅ | 🚧 待补实机校验 | 模型与广播解码已就绪，欢迎提交真机反馈 |
 | **华为 / 三星 / 索尼 / Bose** | 📋 规划中 | — | — | 已完成协议调研与统一模型预留，详见 [协议参考](docs/protocols.md) |
 
-## 下载安装（macOS 13+，Apple 芯片）
+## 下载安装（macOS 13+）
 
-1. 到 [Releases](https://github.com/mawag/LidPop/releases) 下载最新的 `LidPop-macos-arm64.dmg`。
+1. 到 [Releases](https://github.com/mawag/LidPop/releases) 下载最新的 `LidPop-macos-universal.dmg`。Apple 芯片和 Intel 芯片的 Mac 用同一个包。
 2. 双击打开 DMG，把 LidPop 拖进「应用程序」文件夹。
 3. 第一次打开前先在终端执行一次 `xattr -cr /Applications/LidPop.app`。App 没做公证，不执行这一步 macOS 会提示“已损坏”，原因见下方「首次运行提示」。
 4. 从「应用程序」里启动 LidPop，按提示允许蓝牙权限。
-
-暂时没有 Intel 版本，Intel Mac 请从源码构建。
 
 ## 从源码构建（macOS 13+）
 
@@ -61,10 +59,11 @@ open target/LidPop.app
 ./scripts/build-macos.sh --debug
 ```
 
-想在本地打出和 Release 一样的 DMG，先跑完上面的 `build-macos.sh`，再执行：
+默认只编本机架构。想在本地打出和 Release 一样的通用版 DMG（同时包含 arm64 和 x86_64），这样跑：
 
 ```bash
-./scripts/build-dmg.sh   # 产物在 target/LidPop-macos-arm64.dmg
+./scripts/build-macos.sh --universal
+./scripts/build-dmg.sh   # 产物在 target/LidPop-macos-universal.dmg；没加 --universal 时文件名是本机架构
 ```
 
 ### 首次运行提示（Gatekeeper 与蓝牙权限）

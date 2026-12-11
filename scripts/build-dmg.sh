@@ -11,7 +11,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/target/LidPop.app"
-DMG="$ROOT/target/LidPop-macos-arm64.dmg"
 VOLNAME="LidPop"
 STAGING="$ROOT/target/dmg-staging"
 MOUNT_DIR=""
@@ -21,7 +20,7 @@ case "${1:-}" in
   -h|--help)
     echo "用法: ./scripts/build-dmg.sh"
     echo "输入: target/LidPop.app（由 ./scripts/build-macos.sh 生成）"
-    echo "输出: target/LidPop-macos-arm64.dmg"
+    echo "输出: target/LidPop-macos-<架构>.dmg，通用二进制是 universal，单架构是 arm64 / x86_64"
     exit 0
     ;;
   *)
@@ -44,6 +43,18 @@ if [[ ! -d "$APP" ]]; then
   echo "找不到 ${APP}，请先运行 ./scripts/build-macos.sh" >&2
   exit 1
 fi
+
+# 文件名跟着 App 实际包含的架构走，免得本机单架构的包被当成通用版发出去
+ARCHS="$(lipo -archs "$APP/Contents/MacOS/LidPopApp")"
+if [[ " $ARCHS " == *" arm64 "* && " $ARCHS " == *" x86_64 "* ]]; then
+  ARCH_SUFFIX="universal"
+elif [[ "$ARCHS" == "arm64" || "$ARCHS" == "x86_64" ]]; then
+  ARCH_SUFFIX="$ARCHS"
+else
+  echo "无法识别的架构组合: $ARCHS" >&2
+  exit 1
+fi
+DMG="$ROOT/target/LidPop-macos-${ARCH_SUFFIX}.dmg"
 
 echo ">>> [1/3] 准备 staging 目录..."
 rm -rf "$STAGING"

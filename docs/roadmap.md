@@ -42,9 +42,11 @@
 - [ ] **`lidpop-cli sanitize` 子命令**
   按设备过滤，自动哈希替换 MAC、设备名等敏感字段，取代 `docs/add-a-device.md` 里的手动脱敏步骤。做完后同步改这份文档。
 - [ ] **导出诊断包**：菜单栏加“导出诊断信息”，打包脱敏日志、系统版本、蓝牙设备能力快照。
-- [ ] **Release 出 Universal Binary**（arm64 + x86_64）。现在 `release.yml` 只产出 arm64 的 DMG 和 Zip，Intel 用户用不了。
+- [x] **Release 出 Universal Binary**（arm64 + x86_64，2026-12-11）
+  `build-macos.sh --universal` 把 Rust 静态库和 Swift 可执行文件各按两个架构编一遍，再用 `lipo` 合起来。两个架构的 Rust 编译目标写在 `rust-toolchain.toml` 里，rustup 会自动装。Release 和 CI 都用这个参数，CI 里还会检查产物确实包含两个架构，Intel 那一半编不过的话在 PR 阶段就能发现。产物改名为 `LidPop-macos-universal.dmg` / `.zip`。
+  遗留：手头没有 Intel Mac，本机也没装 Rosetta，x86_64 那一半只确认了能编译链接、架构和最低系统版本（13.0）都对，还没实际跑过。Xcode 已经提示 x86_64 被标为过时，哪天 Apple 彻底不支持了再说。
 - [x] **DMG 安装包**（2026-12-11）
-  `scripts/build-dmg.sh` 用系统自带的 `hdiutil` 把 `target/LidPop.app` 打成 `LidPop-macos-arm64.dmg`，里面放 App 和指向 `/Applications` 的链接，打开后直接拖进去。Release 同时上传 DMG 和 Zip，各带一份 SHA256，Zip 暂时保留。
+  `scripts/build-dmg.sh` 用系统自带的 `hdiutil` 把 `target/LidPop.app` 打成 DMG（文件名按 App 架构自动取，通用版是 `LidPop-macos-universal.dmg`），里面放 App 和指向 `/Applications` 的链接，打开后直接拖进去。Release 同时上传 DMG 和 Zip，各带一份 SHA256，Zip 暂时保留。
   DMG 不解决 Gatekeeper：下载的 DMG 带隔离标记，拖出来的 App 也会带上（本机 macOS 27.2.1 实测确认），所以 ad-hoc 签名下还是要执行 `xattr -cr`，见 D1。
 - [ ] **自建 Homebrew tap**（`brew install --cask mawag/lidpop/lidpop` 这类形式）。
   受决策 D1 影响：官方 homebrew-cask 不收过不了 Gatekeeper 的应用，所以只能自建 tap，且用户首次运行仍要处理 Gatekeeper 提示。cask 可以直接指向 Release 里的 DMG。tap 的具体写法落地时再核对 Homebrew 当时的文档。
@@ -100,3 +102,4 @@
 - 2026-12-10：新增 P1「弹窗位置可配置」；修复弹窗圆角外漏出方形毛玻璃底色的问题。
 - 2026-12-10：新增决策 D3（离场静默阈值不低于 15 秒）和排查记录 [popup-false-trigger.md](popup-false-trigger.md)。
 - 2026-12-11：完成 P1「DMG 安装包」，Release 改为 DMG 拖拽安装（Zip 保留）；Homebrew tap 拆成单独一项。
+- 2026-12-11：完成 P1「Universal Binary」，Release 产物同时支持 Apple 芯片和 Intel，文件名改为 `universal`。

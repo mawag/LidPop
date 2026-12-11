@@ -17,32 +17,37 @@ jobs:
       - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: 构建 LidPop.app (release)
-        run: ./scripts/build-macos.sh
+      - name: 构建 LidPop.app（release，arm64 + x86_64 通用二进制）
+        run: ./scripts/build-macos.sh --universal
+      - name: 确认是通用二进制
+        run: |
+          archs="$(lipo -archs target/LidPop.app/Contents/MacOS/LidPopApp)"
+          echo "架构: $archs"
+          [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
       - name: 打包 DMG
         run: ./scripts/build-dmg.sh
       - name: 打包 Zip，生成 SHA256
         run: |
           cd target
-          ditto -c -k --sequesterRsrc --keepParent LidPop.app LidPop-macos-arm64.zip
-          shasum -a 256 LidPop-macos-arm64.zip > LidPop-macos-arm64.zip.sha256
-          shasum -a 256 LidPop-macos-arm64.dmg > LidPop-macos-arm64.dmg.sha256
+          ditto -c -k --sequesterRsrc --keepParent LidPop.app LidPop-macos-universal.zip
+          shasum -a 256 LidPop-macos-universal.zip > LidPop-macos-universal.zip.sha256
+          shasum -a 256 LidPop-macos-universal.dmg > LidPop-macos-universal.dmg.sha256
       - name: 发布 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/LidPop-macos-arm64.dmg
-            target/LidPop-macos-arm64.dmg.sha256
-            target/LidPop-macos-arm64.zip
-            target/LidPop-macos-arm64.zip.sha256
+            target/LidPop-macos-universal.dmg
+            target/LidPop-macos-universal.dmg.sha256
+            target/LidPop-macos-universal.zip
+            target/LidPop-macos-universal.zip.sha256
           body: |
             ## 安装
-            1. 下载 `LidPop-macos-arm64.dmg`，双击打开，把 LidPop 拖进「应用程序」文件夹。
+            1. 下载 `LidPop-macos-universal.dmg`，双击打开，把 LidPop 拖进「应用程序」文件夹。
             2. 当前产物使用 ad-hoc 签名，没有经过公证，从网上下载的 App 首次打开会被 macOS 拦截（提示“已损坏”或“无法验证开发者”）。在终端执行一次即可：
                ```bash
                xattr -cr /Applications/LidPop.app
                ```
             3. 从「应用程序」里启动 LidPop，首次启动按提示允许蓝牙权限。
 
-            `LidPop-macos-arm64.zip` 是同一个 App 的压缩包，给习惯 Zip 的用户保留。目前只支持 Apple 芯片（arm64）。
+            Apple 芯片和 Intel 芯片的 Mac 用的是同一个安装包（通用二进制）。`LidPop-macos-universal.zip` 是同一个 App 的压缩包，给习惯 Zip 的用户保留。
           generate_release_notes: true
