@@ -35,6 +35,8 @@ jobs:
       - name: 发布 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          # 先生成草稿，外人看不到；下载实测没问题后再去网页上手动点发布
+          draft: true
           files: |
             target/LidPop-macos-universal.dmg
             target/LidPop-macos-universal.dmg.sha256
