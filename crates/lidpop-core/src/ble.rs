@@ -3,10 +3,12 @@
 //! Phase 0 只做被动扫描，把每个广播相关事件合并成 `RawBlePacket` 推给上层。
 
 use crate::model::RawBlePacket;
-use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter};
+use btleplug::api::{
+    Central, CentralEvent, CentralState, Manager as _, Peripheral as _, ScanFilter,
+};
 use btleplug::platform::{Adapter, Manager, PeripheralId};
 use futures::StreamExt;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -75,6 +77,26 @@ impl BleScanner {
         let task = tokio::spawn(async move {
             while let Some(event) = events.next().await {
                 let (id, kind, mfr_ev, svc_data_ev, svcs_ev) = match event {
+                    CentralEvent::StateUpdate(state) => {
+                        // macOS 休眠唤醒或蓝牙开关重置时，btleplug 会在 PoweredOff 时把 scanning 置为 false，
+                        // 恢复 PoweredOn 后必须主动重新调用 start_scan，否则扫描会永久静默。
+                        match state {
+                            CentralState::PoweredOn => {
+                                info!("蓝牙适配器已开启/恢复，重新启动 BLE 扫描");
+                                if let Err(e) = task_adapter.start_scan(ScanFilter::default()).await
+                                {
+                                    error!("蓝牙恢复后重启 BLE 扫描失败: {e}");
+                                }
+                            }
+                            CentralState::PoweredOff => {
+                                warn!("蓝牙适配器已关闭，BLE 扫描暂停，等待恢复");
+                            }
+                            CentralState::Unknown => {
+                                debug!("蓝牙适配器状态变为未知/重置中");
+                            }
+                        }
+                        continue;
+                    }
                     CentralEvent::DeviceDiscovered(id) => (id, "discovered", None, None, None),
                     CentralEvent::DeviceUpdated(id) => (id, "updated", None, None, None),
                     CentralEvent::ManufacturerDataAdvertisement {
