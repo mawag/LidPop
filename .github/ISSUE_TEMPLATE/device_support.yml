@@ -1,17 +1,24 @@
 name: 新耳机适配申请 (Device Support)
-description: 提交手头耳机的广播样本与蓝牙服务信息，协助适配新机型
+description: 提交手头耳机的脱敏采集包，协助适配新机型
 title: "[Device] "
 labels: ["device-support"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢提供实机数据！上传前请先阅读 [适配新耳机指南](docs/add-a-device.md)，过滤掉周围陌生设备并替换真实 MAC 与个人设备名称。
+        感谢提供实机数据！无需下载源码或安装任何开发环境，直接到 [Releases](https://github.com/mawag/LidPop/releases) 下载单文件采集工具 `lidpop-capture-macos-universal` 运行即可：
+        ```bash
+        chmod +x ~/Downloads/lidpop-capture-macos-universal
+        xattr -cr ~/Downloads/lidpop-capture-macos-universal
+        ~/Downloads/lidpop-capture-macos-universal
+        ```
+        （如已在本地克隆仓库，也可直接运行 `./scripts/capture-device.sh`）
+        工具会引导填写电量、录制蓝牙协议、自动脱敏（去掉真实 MAC、本机地址尾号和个人姓名）并打包成一个 `.zip` 文件。你只需把 `.zip` 拖到下方文本框上传，再贴入包里的 `report.md` 内容即可。详细说明见 [适配新耳机指南](docs/add-a-device.md)。
   - type: input
     id: device_model
     attributes:
       label: 耳机品牌、型号与固件版本（如已知）
-      placeholder: 例如：Sony WH-1000XM5
+      placeholder: 例如：Sony WH-1000XM5 (固件 2.3.1)
     validations:
       required: true
   - type: input
@@ -24,13 +31,16 @@ body:
   - type: input
     id: battery_snapshot
     attributes:
-      label: 录制时的真实电量
-      description: 方便对齐广播里的电量字节位
+      label: 录制时的真实电量与状态
+      description: 方便对齐广播里的电量字节位（如果已贴入 report.md 可简写）
       placeholder: 例如：左 85% / 右 90% / 盒 60%（充电中）
+    validations:
+      required: true
   - type: textarea
     id: probe_output
     attributes:
-      label: 脱敏后的 lidpop-cli 或 run-probe-app.sh list 输出
-      render: text
+      label: 采集报告（report.md）与脱敏压缩包附件
+      description: 直接把桌面生成的 lidpop-capture-*.zip 拖进这里上传，并粘贴 report.md 的内容
+      placeholder: 拖入 lidpop-capture-xxx.zip，或粘贴脱敏后的 report.md / list 输出
     validations:
       required: true

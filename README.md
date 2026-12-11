@@ -59,11 +59,14 @@ Add `--debug` for faster builds while developing:
 ./scripts/build-macos.sh --debug
 ```
 
-By default only the host architecture is built. To build the same universal DMG that Releases ship (arm64 + x86_64):
+By default only the host architecture is built. To package a universal DMG or the full Release bundle (arm64 + x86_64) in one command:
 
 ```bash
-./scripts/build-macos.sh --universal
-./scripts/build-dmg.sh   # writes target/LidPop-macos-universal.dmg; without --universal the file is named after the host architecture
+# Build universal app and DMG (writes target/LidPop-macos-universal.dmg; host arch without --universal)
+./scripts/build-macos.sh --universal --dmg
+
+# Build the full Release bundle (universal .app + DMG + Zip + SHA256)
+./scripts/build-macos.sh --release
 ```
 
 ### First launch (Gatekeeper and Bluetooth permission)
@@ -75,9 +78,19 @@ By default only the host architecture is built. To build the same universal DMG 
 2. **Bluetooth permission.** LidPop asks for Bluetooth access on first launch; click "Allow". If you missed the prompt, enable `LidPop` under System Settings → Privacy & Security → Bluetooth.
 3. **Logs.** Click "View logs" at the bottom of the menu bar panel (the drawer can open the log in an external app), or read `~/Library/Logs/LidPop/lidpop.log`.
 
-## CLI for capture and debugging
+## Standalone device capture CLI
 
-The repository ships `lidpop-cli` for scanning nearby headphone advertisements, recording sanitized samples and replaying them offline:
+Want to help add support for your headphones without cloning the repo? Download the standalone universal binary `lidpop-capture-macos-universal` from [Releases](https://github.com/mawag/LidPop/releases) and run it (or run `./scripts/capture-device.sh` from a local clone). It guides you through recording battery/status info and Bluetooth packets, automatically sanitizes personal data, and bundles everything into a `.zip`:
+
+```bash
+# Build the standalone universal capture CLI locally
+./scripts/build-macos.sh --universal --capture
+
+# Or run the wizard directly
+./scripts/capture-device.sh
+```
+
+For manual scanning or offline replay, you can also run `lidpop-cli` directly:
 
 ```bash
 # Scan and print nearby Apple / Xiaomi headphone advertisements
