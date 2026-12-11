@@ -17,21 +17,8 @@ jobs:
       - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: 构建 LidPop.app（release，arm64 + x86_64 通用二进制）
-        run: ./scripts/build-macos.sh --universal
-      - name: 确认是通用二进制
-        run: |
-          archs="$(lipo -archs target/LidPop.app/Contents/MacOS/LidPopApp)"
-          echo "架构: $archs"
-          [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
-      - name: 打包 DMG
-        run: ./scripts/build-dmg.sh
-      - name: 打包 Zip，生成 SHA256
-        run: |
-          cd target
-          ditto -c -k --sequesterRsrc --keepParent LidPop.app LidPop-macos-universal.zip
-          shasum -a 256 LidPop-macos-universal.zip > LidPop-macos-universal.zip.sha256
-          shasum -a 256 LidPop-macos-universal.dmg > LidPop-macos-universal.dmg.sha256
+      - name: 构建通用版 LidPop.app 并打包 DMG / Zip / SHA256
+        run: ./scripts/build-macos.sh --release
       - name: 发布 GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -42,6 +29,8 @@ jobs:
             target/LidPop-macos-universal.dmg.sha256
             target/LidPop-macos-universal.zip
             target/LidPop-macos-universal.zip.sha256
+            target/lidpop-capture-macos-universal
+            target/lidpop-capture-macos-universal.sha256
           body: |
             ## 安装
             1. 下载 `LidPop-macos-universal.dmg`，双击打开，把 LidPop 拖进「应用程序」文件夹。
@@ -52,4 +41,12 @@ jobs:
             3. 从「应用程序」里启动 LidPop，首次启动按提示允许蓝牙权限。
 
             Apple 芯片和 Intel 芯片的 Mac 用的是同一个安装包（通用二进制）。`LidPop-macos-universal.zip` 是同一个 App 的压缩包，给习惯 Zip 的用户保留。
+
+            ## 协助适配新耳机（单文件采集 CLI）
+            想帮 LidPop 适配你的耳机？无需下载源码，直接下载附件里的 `lidpop-capture-macos-universal`，在终端运行一次即可按引导完成录制、自动脱敏并打包成 `.zip`：
+            ```bash
+            chmod +x ~/Downloads/lidpop-capture-macos-universal
+            xattr -cr ~/Downloads/lidpop-capture-macos-universal
+            ~/Downloads/lidpop-capture-macos-universal
+            ```
           generate_release_notes: true

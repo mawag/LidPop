@@ -32,9 +32,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: 构建 LidPop.app（debug，arm64 + x86_64 通用二进制）
         run: ./scripts/build-macos.sh --debug --universal
+      - name: 构建单文件采集 CLI（arm64 + x86_64 通用二进制）
+        run: ./scripts/build-macos.sh --universal --capture
       - name: 检查产物
         run: |
           test -d target/LidPop.app/Contents/MacOS
           archs="$(lipo -archs target/LidPop.app/Contents/MacOS/LidPopApp)"
-          echo "架构: $archs"
+          echo "App 架构: $archs"
           [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
+          cap_archs="$(lipo -archs target/lidpop-capture-macos-universal)"
+          echo "Capture CLI 架构: $cap_archs"
+          [[ " $cap_archs " == *" arm64 "* && " $cap_archs " == *" x86_64 "* ]]
