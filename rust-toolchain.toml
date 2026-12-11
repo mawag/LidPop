@@ -4,3 +4,5 @@
 channel = "1.96.0"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
+# 通用二进制要同时编 Apple 芯片和 Intel 两个架构，rustup 会按这里自动装好
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]

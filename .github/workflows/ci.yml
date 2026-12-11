@@ -30,7 +30,11 @@ jobs:
       - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: 构建 LidPop.app (debug)
-        run: ./scripts/build-macos.sh --debug
+      - name: 构建 LidPop.app（debug，arm64 + x86_64 通用二进制）
+        run: ./scripts/build-macos.sh --debug --universal
       - name: 检查产物
-        run: test -d target/LidPop.app/Contents/MacOS
+        run: |
+          test -d target/LidPop.app/Contents/MacOS
+          archs="$(lipo -archs target/LidPop.app/Contents/MacOS/LidPopApp)"
+          echo "架构: $archs"
+          [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
