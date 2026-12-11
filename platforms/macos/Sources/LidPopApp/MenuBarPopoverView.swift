@@ -167,6 +167,9 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.plain)
+                .disabled(!state.canPreviewPopup)
+                .opacity(state.canPreviewPopup ? 1.0 : 0.45)
+                .help(state.canPreviewPopup ? "为当前耳机弹出测试卡片" : "暂无已配对或附近广播的耳机设备")
 
                 Button {
                     state.openSettings()
@@ -333,9 +336,9 @@ struct MenuBarPopoverView: View {
                     .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
                     .buttonStyle(.plain)
 
-                    if let adv {
+                    if adv != nil || state.isLikelyHeadphone(paired) {
                         Button {
-                            state.previewPopup(for: adv)
+                            state.previewPopup(for: adv ?? state.previewState(for: paired))
                         } label: {
                             Image(systemName: "rectangle.portrait.and.arrow.right")
                                 .font(.system(size: 11))
@@ -343,7 +346,7 @@ struct MenuBarPopoverView: View {
                                 .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .help("为此设备弹出 3D 卡片预览")
+                        .help("为此设备弹出卡片预览")
                     }
                 }
             }

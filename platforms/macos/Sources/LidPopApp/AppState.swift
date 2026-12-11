@@ -54,12 +54,18 @@ final class AppState: ObservableObject {
     @Published var menuBarDisplayStyle: MenuBarDisplayStyle = .iconAndBattery
     /// 应用内动效开关偏好（默认始终开启）
     @Published var motionPreference: MotionPreference = .alwaysEnabled
+    /// 用户为单台设备手动指定的主视觉造型 [设备指纹: 造型 id]，蓝牙信息里没有颜色时靠它区分
+    @Published var heroProfileOverrides: [String: String] = [:]
+    /// 指定过造型的设备最近一次展示名称，设置页列表用
+    @Published var heroProfileOverrideNames: [String: String] = [:]
     /// 开机自启状态，以系统登录项为准（不写 UserDefaults）
     @Published var launchAtLoginStatus: LoginItem.Status = .disabled
 
     private static let ignoredIdsKey = "lidpop.ignoredDeviceIds"
     private static let ignoredNamesKey = "lidpop.ignoredDeviceNames"
     private static let quietPresentationKey = "lidpop.quietDuringPresentation"
+    private static let heroOverridesKey = "lidpop.heroProfileOverrides"
+    private static let heroOverrideNamesKey = "lidpop.heroProfileOverrideNames"
 
     private let hal = MacPlatformHal()
     private var runtime: LidPopRuntime?
@@ -98,6 +104,12 @@ final class AppState: ObservableObject {
         }
         menuBarDisplayStyle = MenuBarDisplayStyle.current
         motionPreference = MotionPreference.current
+        if let saved = defaults.dictionary(forKey: Self.heroOverridesKey) as? [String: String] {
+            heroProfileOverrides = saved
+        }
+        if let saved = defaults.dictionary(forKey: Self.heroOverrideNamesKey) as? [String: String] {
+            heroProfileOverrideNames = saved
+        }
         refreshLaunchAtLogin()
     }
 
@@ -132,6 +144,24 @@ final class AppState: ObservableObject {
     func setMotionPreference(_ pref: MotionPreference) {
         motionPreference = pref
         MotionPreference.current = pref
+    }
+
+    /// 弹窗主视觉该用哪套造型（用户手动指定优先）
+    func heroProfile(for device: FfiHeadphoneState) -> HeadphoneVisualProfile {
+        HeadphoneVisualCatalog.resolve(device: device, overrideId: heroProfileOverrides[device.id])
+    }
+
+    /// 手动指定某台设备的造型；传 nil 恢复自动识别
+    func setHeroProfileOverride(deviceId: String, name: String, profileId: String?) {
+        if let profileId {
+            heroProfileOverrides[deviceId] = profileId
+            heroProfileOverrideNames[deviceId] = name
+        } else {
+            heroProfileOverrides.removeValue(forKey: deviceId)
+            heroProfileOverrideNames.removeValue(forKey: deviceId)
+        }
+        UserDefaults.standard.set(heroProfileOverrides, forKey: Self.heroOverridesKey)
+        UserDefaults.standard.set(heroProfileOverrideNames, forKey: Self.heroOverrideNamesKey)
     }
 
     func ignoreDevice(id: String, name: String) {
@@ -416,16 +446,6 @@ final class AppState: ObservableObject {
     }
 
     func setNoiseMode(target: String, label: String, mode: FfiAncMode, deviceId: String? = nil) {
-        // 纯模拟预览设备：直接在本地同步状态并驱动 3D 舞台声波环
-        if target.hasPrefix("preview:") || deviceId?.hasPrefix("preview:") == true {
-            confirmedNoiseModes[target] = mode
-            if let deviceId { confirmedNoiseModes[deviceId] = mode }
-            popupController.updatePreviewNoiseMode(mode)
-            statusMessage = "预览切换降噪: \(mode.displayTitle)"
-            appendLog("预览切换降噪(\(label)): \(mode.displayTitle)")
-            return
-        }
-
         guard let rt = self.runtime else { return }
         clearPopupError()
 
@@ -607,54 +627,165 @@ final class AppState: ObservableObject {
         runtime?.dismissPopup(deviceId: deviceId, reason: .userClosed)
     }
 
-    func previewPopup(for specifiedDevice: FfiHeadphoneState? = nil) {
-        let candidate = specifiedDevice
-            ?? sortedPairedDevices.compactMap { matchedNearby(for: $0) }.first
-            ?? sortedNearbyDevices.first
-            ?? FfiHeadphoneState(
-                id: "preview:redmi",
-                name: "Redmi Buds 5 Pro（预览）",
-                brand: "xiaomi",
-                modelId: "0x506C",
-                connection: .connected,
-                rssi: -45,
-                lidOpen: true,
-                battery: FfiBatteryInfo(
-                    left: 75,
-                    right: 75,
-                    caseBox: 80,
-                    single: nil,
-                    chargingLeft: false,
-                    chargingRight: false,
-                    chargingCase: true,
-                    chargingSingle: false
-                ),
-                wear: FfiWearState(leftInEar: true, rightInEar: true),
-                noiseControl: FfiNoiseControlState(mode: .transparency, level: nil, activeToggles: []),
-                toggles: [],
-                capabilities: FfiDeviceCapabilities(
-                    formFactor: .twsWithCase,
-                    hasLidEvent: true,
-                    hasWearDetection: true,
-                    noiseControl: FfiNoiseControlCapability(modes: [
-                        FfiModeCapability(mode: .off, level: nil, subToggles: []),
-                        FfiModeCapability(mode: .noiseCancellation, level: nil, subToggles: []),
-                        FfiModeCapability(mode: .transparency, level: nil, subToggles: []),
-                    ]),
-                    toggles: [],
-                    controlTransport: .rfcomm(serviceUuid: "0000fd2d-0000-1000-8000-00805f9b34fb", fallbackChannel: 24)
-                ),
-                animationPath: nil,
-                lastSeenMs: 0,
-                classicMac: nil,
-                connectedHostTail: nil
-            )
-        let dismissSecs = Int(runtime?.getConfig().proximity.popupAutoDismissSecs ?? 6)
-        popupController.show(device: candidate, state: self, autoDismissSecs: dismissSecs)
+    /// 判断已配对设备是否为耳机类设备，避免把手机或手表当成耳机预览
+    func isLikelyHeadphone(_ paired: FfiPairedDevice) -> Bool {
+        let norm = Self.normMac(paired.address)
+        if nativeStates[norm] != nil {
+            return true
+        }
+        if paired.vendorId == 0x004C, let pid = paired.productId, (pid >> 8) == 0x20 {
+            return true
+        }
+        let low = paired.name.lowercased()
+        let keywords = [
+            "airpods", "beats", "buds", "pods", "headphone", "earbud",
+            "studio pro", "studio3", "solo", "xm4", "xm5", "bose", "quietcomfort", "耳机"
+        ]
+        return keywords.contains { low.contains($0) }
     }
 
-    func togglePreviewOutput() {
-        popupController.togglePreviewOutput()
+    /// 当已配对耳机暂时没有收到 BLE 广播时，结合系统配对信息与原生控制状态拼出预览数据
+    func previewState(for paired: FfiPairedDevice) -> FfiHeadphoneState {
+        if let adv = matchedNearby(for: paired) {
+            return adv
+        }
+        let norm = Self.normMac(paired.address)
+        let native = nativeStates[norm]
+        let boundId = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })?.deviceId
+        let low = paired.name.lowercased()
+
+        let brand: String
+        if paired.vendorId == 0x004C || low.contains("airpods") || low.contains("beats") {
+            brand = "apple"
+        } else if low.contains("xiaomi") || low.contains("redmi") {
+            brand = "xiaomi"
+        } else {
+            brand = "unknown"
+        }
+
+        // Apple 经典蓝牙 productId（如 0x2017）与 BLE 广播型号（0x1720）高低字节互换
+        let modelId: String?
+        if paired.vendorId == 0x004C, let pid = paired.productId, (pid >> 8) == 0x20 {
+            modelId = String(format: "0x%04X", pid.byteSwapped)
+        } else {
+            modelId = nil
+        }
+
+        let overEarPids: Set<UInt16> = [0x200A, 0x2017, 0x2009, 0x200C, 0x201F]
+        let isOverEar = (paired.vendorId == 0x004C && paired.productId.map { overEarPids.contains($0) } == true)
+            || (native?.battery?.single != nil && native?.battery?.left == nil && native?.battery?.right == nil)
+            || low.contains("airpods max")
+            || low.contains("beats studio")
+            || low.contains("beats solo")
+            || low.contains("studio pro")
+            || low.contains("headphone")
+
+        let currentMode = effectiveNoiseMode(
+            deviceId: boundId,
+            mac: paired.address,
+            adv: nil,
+            native: native
+        )
+
+        let supportsNoiseControl = currentMode != nil
+            || low.contains("beats studio")
+            || low.contains("airpods pro")
+            || low.contains("airpods max")
+            || low.contains("redmi")
+            || low.contains("xiaomi")
+            || low.contains("buds")
+
+        let noiseCap: FfiNoiseControlCapability?
+        if supportsNoiseControl {
+            var modes: [FfiModeCapability] = [
+                FfiModeCapability(mode: .off, level: nil, subToggles: []),
+                FfiModeCapability(mode: .noiseCancellation, level: nil, subToggles: []),
+                FfiModeCapability(mode: .transparency, level: nil, subToggles: []),
+            ]
+            if currentMode == .adaptive {
+                modes.append(FfiModeCapability(mode: .adaptive, level: nil, subToggles: []))
+            }
+            noiseCap = FfiNoiseControlCapability(modes: modes)
+        } else {
+            noiseCap = nil
+        }
+
+        let battery = native?.battery ?? FfiBatteryInfo(
+            left: nil,
+            right: nil,
+            caseBox: nil,
+            single: nil,
+            chargingLeft: false,
+            chargingRight: false,
+            chargingCase: false,
+            chargingSingle: false
+        )
+
+        let controlTransport: FfiTransportKind
+        if brand == "apple" {
+            controlTransport = .l2cap(psm: 0x1001)
+        } else if brand == "xiaomi" {
+            controlTransport = .rfcomm(serviceUuid: "0000fd2d-0000-1000-8000-00805f9b34fb", fallbackChannel: 24)
+        } else {
+            controlTransport = .none
+        }
+
+        return FfiHeadphoneState(
+            id: boundId ?? "paired:\(norm)",
+            name: paired.name,
+            brand: brand,
+            modelId: modelId,
+            connection: paired.connected ? .connected : .nearbyAdvertised,
+            rssi: nil,
+            lidOpen: true,
+            battery: battery,
+            wear: paired.connected ? native?.wear : nil,
+            noiseControl: currentMode.map { FfiNoiseControlState(mode: $0, level: nil, activeToggles: []) },
+            toggles: [],
+            capabilities: FfiDeviceCapabilities(
+                formFactor: isOverEar ? .overEarSingle : .twsWithCase,
+                hasLidEvent: !isOverEar,
+                hasWearDetection: native?.wear != nil,
+                noiseControl: noiseCap,
+                toggles: [],
+                controlTransport: controlTransport
+            ),
+            animationPath: nil,
+            lastSeenMs: 0,
+            classicMac: paired.address,
+            connectedHostTail: nil
+        )
+    }
+
+    /// 当前是否存在可供手动测试弹窗的真实耳机设备
+    var canPreviewPopup: Bool {
+        defaultPreviewCandidate() != nil
+    }
+
+    private func defaultPreviewCandidate() -> FfiHeadphoneState? {
+        if let pairedAdv = sortedPairedDevices.compactMap({ matchedNearby(for: $0) }).first {
+            return pairedAdv
+        }
+        if let connectedPaired = sortedPairedDevices.first(where: { $0.connected && isLikelyHeadphone($0) }) {
+            return previewState(for: connectedPaired)
+        }
+        if let nearby = sortedNearbyDevices.first {
+            return nearby
+        }
+        if let anyPaired = sortedPairedDevices.first(where: { isLikelyHeadphone($0) }) {
+            return previewState(for: anyPaired)
+        }
+        return nil
+    }
+
+    func previewPopup(for specifiedDevice: FfiHeadphoneState? = nil) {
+        guard let candidate = specifiedDevice ?? defaultPreviewCandidate() else {
+            statusMessage = "暂无可预览的耳机设备"
+            appendLog("测试弹窗已跳过：当前没有已配对或附近广播的耳机设备")
+            return
+        }
+        let dismissSecs = Int(runtime?.getConfig().proximity.popupAutoDismissSecs ?? 6)
+        popupController.show(device: candidate, state: self, autoDismissSecs: dismissSecs)
     }
 
     func switchToBuiltInSpeaker() {

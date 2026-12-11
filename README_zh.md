@@ -59,11 +59,14 @@ open target/LidPop.app
 ./scripts/build-macos.sh --debug
 ```
 
-默认只编本机架构。想在本地打出和 Release 一样的通用版 DMG（同时包含 arm64 和 x86_64），这样跑：
+默认只编本机架构。想在本地打出和 Release 一样的通用版 DMG / Zip / SHA256（同时包含 arm64 和 x86_64），一条命令就能搞定：
 
 ```bash
-./scripts/build-macos.sh --universal
-./scripts/build-dmg.sh   # 产物在 target/LidPop-macos-universal.dmg；没加 --universal 时文件名是本机架构
+# 编通用版并打 DMG（产物在 target/LidPop-macos-universal.dmg；不加 --universal 时按本机架构命名）
+./scripts/build-macos.sh --universal --dmg
+
+# 一键出齐 Release 全部产物（通用二进制 .app + DMG + Zip + SHA256）
+./scripts/build-macos.sh --release
 ```
 
 ### 首次运行提示（Gatekeeper 与蓝牙权限）
@@ -75,9 +78,19 @@ open target/LidPop.app
 2. **蓝牙权限**：首次启动会弹出蓝牙授权请求，请点「允许」；如果错过弹窗，可在「系统设置 → 隐私与安全性 → 蓝牙」里勾选 `LidPop`。
 3. **运行日志**：排查问题时可直接点菜单栏底部的「查看日志」（抽屉右上角支持外部打开），或查看 `~/Library/Logs/LidPop/lidpop.log`。
 
-## CLI 抓包与调试工具
+## CLI 抓包与新耳机单文件采集工具
 
-仓库里附带了 `lidpop-cli`，方便扫描附近耳机广播、录制脱敏样本或做离线回放：
+想帮 LidPop 适配你手头的新耳机？无需下载源码，直接到 [Releases](https://github.com/mawag/LidPop/releases) 下载单文件工具 `lidpop-capture-macos-universal` 运行即可（或在仓库根目录跑 `./scripts/capture-device.sh`），它会引导填写电量、录制蓝牙协议、自动脱敏并打包成 `.zip`：
+
+```bash
+# 本地编译独立的通用版单文件采集工具（无需编整个 App）
+./scripts/build-macos.sh --universal --capture
+
+# 或直接运行向导
+./scripts/capture-device.sh
+```
+
+如果需要手动扫描或离线回放，也可以直接使用 `lidpop-cli`：
 
 ```bash
 # 扫描并打印附近 Apple / Xiaomi 耳机广播

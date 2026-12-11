@@ -9,6 +9,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/scripts/probe-macos-bt.swift"
 APP="$ROOT/target/ProbeBT.app"
 BIN="$APP/Contents/MacOS/ProbeBT"
+LOG_FILE=""
+
+cleanup() {
+  if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
+    rm -f "$LOG_FILE"
+  fi
+}
+trap cleanup EXIT
 
 usage() {
   cat <<'EOF'
@@ -16,10 +24,14 @@ usage() {
   ./scripts/run-probe-app.sh [--rebuild] [--direct] <子命令> [参数...]
 
 子命令（和 probe-macos-bt.swift 一致）：
-  list [--sdp-refresh <名称关键词>]     已配对设备与 SDP 服务
+  list [--sdp-refresh <名称或MAC>] [--device <名称或MAC>] [--json]
+                                         已配对设备与 SDP 服务
   ioreg                                  IORegistry 与 system_profiler 里的电量信息
+  probe-apple <名称或MAC> [--mode off|anc|transparency|adaptive]
+                                         探测 Apple/Beats 原生属性与 CoreAudio 'lstm' 端点
   test-l2cap <名称或MAC> [--psm 0x1001] [--anc off|anc|transparency|adaptive]
-  test-rfcomm <名称或MAC> [--channel N]  只打开通道并监听 5 秒，不发任何字节
+                                         打开 L2CAP 通道并发送测试握手
+  test-rfcomm <名称或MAC> [--channel N]  只打开 RFCOMM 通道并监听 5 秒，不发任何字节
 
 前置标志：
   --rebuild   强制重新编译并签名（单独使用只构建、不运行）
@@ -27,8 +39,9 @@ usage() {
 
 示例：
   ./scripts/run-probe-app.sh list
+  ./scripts/run-probe-app.sh list --sdp-refresh "Redmi" --device "Redmi"
   ./scripts/run-probe-app.sh ioreg
-  ./scripts/run-probe-app.sh test-l2cap 02-00-00-11-22-33 --psm 0x1001
+  ./scripts/run-probe-app.sh probe-apple "Beats"
   ./scripts/run-probe-app.sh test-rfcomm Redmi --channel 24
 
 注意：test-l2cap 会向耳机发送握手字节，只对自己的设备运行。
@@ -55,9 +68,10 @@ if [[ $# -eq 0 && $REBUILD -eq 0 ]]; then
 fi
 
 # 需要编译的情况：产物不存在、源码比产物新、或显式要求重编
+# 构建提示全部输出到 stderr，避免污染 --json 等子命令的标准输出
 if [[ $REBUILD -eq 1 || ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
-  echo ">>> 编译并打包 ProbeBT.app ..."
-  mkdir -p "$APP/Contents/MacOS"
+  echo ">>> 编译并打包 ProbeBT.app ..." >&2
+  mkdir -p "$APP/Contents/MacOS" "$ROOT/target/swift-module-cache"
   swiftc -O \
     -module-cache-path "$ROOT/target/swift-module-cache" \
     -framework Foundation -framework IOBluetooth -framework AppKit \
@@ -83,7 +97,7 @@ PLIST
 
   # ad-hoc 签名，让系统蓝牙权限记录对得上这个 bundle
   codesign --force --deep --sign - "$APP"
-  echo ">>> 打包完成：$APP"
+  echo ">>> 打包完成：$APP" >&2
 fi
 
 if [[ $# -eq 0 ]]; then
@@ -96,8 +110,7 @@ if [[ $DIRECT -eq 1 ]]; then
 fi
 
 # 默认走 open：以真正的 .app 身份启动，输出靠 --out 日志文件带回终端
-LOG_FILE="/tmp/lidpop-probe-$$.log"
-: > "$LOG_FILE"
+LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/lidpop-probe.XXXXXX.log")"
 open -W -n "$APP" --args --out "$LOG_FILE" "$@"
 
 if [[ -s "$LOG_FILE" ]]; then
@@ -105,5 +118,5 @@ if [[ -s "$LOG_FILE" ]]; then
 else
   echo "!!! 没有拿到任何输出。很可能是蓝牙权限没放行：" >&2
   echo "!!! 请看看有没有蓝牙授权弹窗没点，或去「系统设置 → 隐私与安全性 → 蓝牙」给 ProbeBT 打勾，然后重跑。" >&2
+  exit 1
 fi
-rm -f "$LOG_FILE"

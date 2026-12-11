@@ -2,7 +2,7 @@
 // Phase 0 探测脚本：经典蓝牙已配对设备 / SDP / L2CAP / RFCOMM / IORegistry 电量。
 //
 // 用法：
-//   swift scripts/probe-macos-bt.swift list [--sdp-refresh <名称关键词>]
+//   swift scripts/probe-macos-bt.swift list [--sdp-refresh <名称或MAC>] [--device <名称或MAC>] [--json]
 //   swift scripts/probe-macos-bt.swift ioreg
 //   swift scripts/probe-macos-bt.swift test-l2cap <名称关键词或MAC> [--psm 0x1001] [--anc off|anc|transparency|adaptive]
 //   swift scripts/probe-macos-bt.swift test-rfcomm <名称关键词或MAC> [--channel N]
@@ -52,13 +52,17 @@ func pairedDevices() -> [IOBluetoothDevice] {
     (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
 }
 
+/// 判断设备是否匹配给定的名称关键词或 MAC
+func deviceMatches(_ d: IOBluetoothDevice, key: String) -> Bool {
+    let k = key.lowercased()
+    let normKey = k.replacingOccurrences(of: "-", with: ":")
+    let normMac = (d.addressString ?? "").lowercased().replacingOccurrences(of: "-", with: ":")
+    return (d.name ?? "").lowercased().contains(k) || (!normMac.isEmpty && normMac == normKey)
+}
+
 /// 按名称关键词或 MAC 查找设备
 func findDevice(_ key: String) -> IOBluetoothDevice? {
-    let k = key.lowercased()
-    return pairedDevices().first { d in
-        (d.name ?? "").lowercased().contains(k)
-            || (d.addressString ?? "").lowercased().replacingOccurrences(of: "-", with: ":") == k.replacingOccurrences(of: "-", with: ":")
-    }
+    pairedDevices().first { deviceMatches($0, key: key) }
 }
 
 /// 把 SDP UUID（NSData 子类）格式化成可读字符串：2/4 字节用 0x 前缀，16 字节用标准写法
@@ -113,16 +117,76 @@ func printServices(_ d: IOBluetoothDevice) {
 // MARK: - list
 
 func cmdList(_ args: [String]) {
+    let asJson = args.contains("--json")
     if let kw = argValue("--sdp-refresh", in: args) {
-        for d in pairedDevices() where (d.name ?? "").lowercased().contains(kw.lowercased()) {
-            log("刷新 SDP: \(d.name ?? "?") ...")
+        for d in pairedDevices() where deviceMatches(d, key: kw) {
+            if !asJson {
+                log("刷新 SDP: \(d.name ?? "?") ...")
+            }
             let r = d.performSDPQuery(nil)
-            log("  performSDPQuery 返回 0x\(String(UInt32(bitPattern: r), radix: 16))")
+            if !asJson {
+                log("  performSDPQuery 返回 0x\(String(UInt32(bitPattern: r), radix: 16))")
+            }
             // SDP 查询是异步的，简单等待数据回填
             RunLoop.current.run(until: Date().addingTimeInterval(4))
         }
     }
-    let devices = pairedDevices()
+    var devices = pairedDevices()
+    if let filter = argValue("--device", in: args) {
+        devices = devices.filter { deviceMatches($0, key: filter) }
+    }
+
+    if asJson {
+        let hostMac = IOBluetoothHostController.default()?.addressAsString() ?? ""
+        var deviceEntries: [[String: Any]] = []
+        for d in devices {
+            var svcEntries: [[String: Any]] = []
+            if let services = d.services as? [IOBluetoothSDPServiceRecord] {
+                for s in services {
+                    var ch: BluetoothRFCOMMChannelID = 0
+                    let hasRfcomm = s.getRFCOMMChannelID(&ch) == kIOReturnSuccess
+                    var psm: BluetoothL2CAPPSM = 0
+                    let hasL2cap = s.getL2CAPPSM(&psm) == kIOReturnSuccess
+                    var item: [String: Any] = [
+                        "name": s.getServiceName() ?? "-",
+                        "uuid": uuidString(of: s),
+                    ]
+                    if hasRfcomm { item["rfcomm_channel"] = Int(ch) }
+                    if hasL2cap { item["l2cap_psm"] = String(format: "0x%x", psm) }
+                    svcEntries.append(item)
+                }
+            }
+            var entry: [String: Any] = [
+                "name": d.name ?? "(无名)",
+                "mac": d.addressString ?? "-",
+                "connected": d.isConnected(),
+                "services": svcEntries,
+            ]
+            if d.isConnected() {
+                entry["rssi"] = Int(d.rawRSSI())
+            }
+            if let vid = probeCallUInt16(d, "vendorID") {
+                entry["vendor_id"] = String(format: "0x%04X", vid)
+            }
+            if let pid = probeCallUInt16(d, "productID") {
+                entry["product_id"] = String(format: "0x%04X", pid)
+            }
+            if let isApple = probeCallBool(d, "isAppleDevice") {
+                entry["is_apple"] = isApple
+            }
+            deviceEntries.append(entry)
+        }
+        let payload: [String: Any] = [
+            "host_mac": hostMac,
+            "devices": deviceEntries,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+           let text = String(data: data, encoding: .utf8) {
+            log(text)
+        }
+        return
+    }
+
     log("已配对设备共 \(devices.count) 个：")
     for d in devices {
         let rssi = d.isConnected() ? "\(d.rawRSSI())" : "-"

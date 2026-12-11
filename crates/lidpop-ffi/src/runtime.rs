@@ -833,7 +833,9 @@ fn infer_brand_and_transport(
         return ("apple".into(), TransportKind::L2cap { psm: 0x1001 });
     }
     let name = paired.name.to_ascii_lowercase();
-    if name.contains("redmi") || name.contains("xiaomi") || name.contains("buds") {
+    if name.contains("airpods") || name.contains("beats") {
+        ("apple".into(), TransportKind::L2cap { psm: 0x1001 })
+    } else if name.contains("redmi") || name.contains("xiaomi") || name.contains("buds") {
         (
             "xiaomi".into(),
             TransportKind::Rfcomm {
@@ -842,7 +844,8 @@ fn infer_brand_and_transport(
             },
         )
     } else {
-        ("apple".into(), TransportKind::L2cap { psm: 0x1001 })
+        // 未知设备不强行兜底成特定品牌，避免对非耳机或未适配品牌误发协议指令
+        ("unknown".into(), TransportKind::None)
     }
 }
 

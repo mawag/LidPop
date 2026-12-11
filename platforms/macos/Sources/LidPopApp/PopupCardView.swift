@@ -8,8 +8,8 @@ struct PopupCardView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
-    @State private var flipTrigger: Int = 0
-    @State private var continuousSpin: Bool = false
+    /// 点击右上角「重播」时递增，让主视觉从头播一遍开盖序列
+    @State private var replayToken: Int = 0
 
     private var reduceMotion: Bool {
         state.motionPreference.shouldReduceMotion(systemReduceMotion: systemReduceMotion)
@@ -25,10 +25,6 @@ struct PopupCardView: View {
 
     private var displayTitle: String {
         pairedMatch?.name ?? device.name
-    }
-
-    private var isPreviewDevice: Bool {
-        device.id.hasPrefix("preview:")
     }
 
     private var isConnecting: Bool {
@@ -57,10 +53,7 @@ struct PopupCardView: View {
     }
 
     private var isCurrentDefaultOutput: Bool {
-        if isPreviewDevice {
-            return model.previewIsDefaultOutput
-        }
-        return state.isDefaultOutput(
+        state.isDefaultOutput(
             mac: pairedMatch?.address ?? device.classicMac,
             names: [displayTitle, device.name]
         )
@@ -72,15 +65,15 @@ struct PopupCardView: View {
                 // 顶部：设备名 + 状态胶囊 + 3D视角切换/更多/关闭
                 headerSection
 
-                // 中部 3D 视觉主舞台（开盖/升起/360°翻转/声学波纹）
+                // 中部主视觉（四段式开盖 + 声场微光）
                 HeadphoneStageView(
-                    formFactor: device.capabilities.formFactor,
+                    profile: state.heroProfile(for: device),
                     noiseMode: effectiveNoiseMode,
                     isCharging: isAnyCharging,
+                    isOpen: device.lidOpen ?? true,
                     isActive: model.isPresented,
                     appearanceToken: model.appearanceToken,
-                    flipTrigger: flipTrigger,
-                    continuousSpin: continuousSpin,
+                    replayToken: replayToken,
                     reduceMotion: reduceMotion
                 )
 
@@ -118,23 +111,6 @@ struct PopupCardView: View {
             .padding(.horizontal, 18)
             .padding(.top, 18)
             .padding(.bottom, 14)
-
-            // 悬停跟随光标镜面高光层
-            if !reduceMotion && model.isHoveredForParallax {
-                let cx = 0.5 + model.hoverNormalizedPoint.x * 0.7
-                let cy = 0.5 + model.hoverNormalizedPoint.y * 0.7
-                RadialGradient(
-                    colors: [
-                        Color.white.opacity(colorScheme == .dark ? 0.12 : 0.28),
-                        Color.clear
-                    ],
-                    center: UnitPoint(x: cx, y: cy),
-                    startRadius: 4,
-                    endRadius: 210
-                )
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
         }
         .frame(width: 344)
         .modifier(FocusRingHiddenModifier())
@@ -146,17 +122,6 @@ struct PopupCardView: View {
                     lineWidth: 0.5
                 )
         )
-        .rotation3DEffect(
-            .degrees(reduceMotion ? 0 : Double(model.hoverNormalizedPoint.x) * 7.0),
-            axis: (x: 0, y: 1, z: 0),
-            perspective: 0.5
-        )
-        .rotation3DEffect(
-            .degrees(reduceMotion ? 0 : Double(-model.hoverNormalizedPoint.y) * 7.0),
-            axis: (x: 1, y: 0, z: 0),
-            perspective: 0.5
-        )
-        .animation(.easeOut(duration: 0.25), value: model.hoverNormalizedPoint)
     }
 
     // MARK: - 顶部信息区
@@ -206,7 +171,7 @@ struct PopupCardView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 5) {
-                if pairedMatch == nil && !isPreviewDevice {
+                if pairedMatch == nil {
                     Button {
                         state.openSettingsForBinding(nearbyDeviceId: device.id)
                     } label: {
@@ -220,24 +185,20 @@ struct PopupCardView: View {
                     .help("绑定到系统已配对设备")
                 }
 
-                // 3D 翻转 / 悬浮旋转切换按钮
+                // 重播开盖动画
                 Button {
-                    flipTrigger &+= 1
-                    continuousSpin.toggle()
+                    replayToken &+= 1
                 } label: {
-                    Image(systemName: continuousSpin ? "cube.fill" : "rotate.3d")
+                    Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 11, weight: .semibold))
                         .frame(width: 24, height: 24)
-                        .background(
-                            (continuousSpin ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.07)),
-                            in: Circle()
-                        )
-                        .foregroundStyle(continuousSpin ? Color.accentColor : Color.secondary)
+                        .background(Color.primary.opacity(0.07), in: Circle())
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("点击触发 360° 翻转 / 切换 3D 悬浮旋转")
+                .help("重播开盖动画")
 
-                if !isPreviewDevice {
+                if !device.id.hasPrefix("paired:") {
                     Menu {
                         Button("不再提示此设备", role: .destructive) {
                             state.ignoreDevice(id: device.id, name: displayTitle)
@@ -332,9 +293,7 @@ struct PopupCardView: View {
                         isSwitching: isSwitchingNoise,
                         compact: false
                     ) { selected in
-                        let target = isPreviewDevice
-                            ? device.id
-                            : (pairedMatch?.address ?? device.classicMac ?? device.id)
+                        let target = pairedMatch?.address ?? device.classicMac ?? device.id
                         state.setNoiseMode(
                             target: target,
                             label: displayTitle,
@@ -359,12 +318,6 @@ struct PopupCardView: View {
 
     private var primaryActionButton: some View {
         Button {
-            if isPreviewDevice {
-                withAnimation(LidPopMotion.springSnappy) {
-                    state.togglePreviewOutput()
-                }
-                return
-            }
             if isCurrentDefaultOutput {
                 state.switchToBuiltInSpeaker()
             } else if device.connection == .connected {
