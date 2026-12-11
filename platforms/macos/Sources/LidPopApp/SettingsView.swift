@@ -773,17 +773,53 @@ private struct DeviceManagerSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 500, height: 540)
+        .frame(width: 520, height: 590)
     }
 
     // MARK: 耳机外观
 
-    /// 蓝牙广播里拿不到颜色等外观信息时，让用户手动指定弹窗里显示哪套造型
+    /// 弹窗皮肤切换 + 广播无法区分颜色时的单设备造型覆盖
     private var appearanceSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("耳机外观（广播里没有颜色信息时，可手动指定弹窗里的造型）")
+            Text("弹窗皮肤与耳机外观")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                Text("弹窗皮肤")
+                    .font(.system(size: 12))
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { state.selectedSkinId },
+                        set: { state.setSelectedSkin($0) }
+                    )
+                ) {
+                    ForEach(state.availableSkins) { pack in
+                        Text(pack.title).tag(pack.id)
+                    }
+                }
+                .labelsHidden()
+
+                Button("打开目录") {
+                    state.openSkinsDirectory()
+                }
+                .controlSize(.small)
+
+                Button {
+                    state.reloadSkins()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .help("重新扫描本地皮肤目录")
+            }
+
+            if let pack = state.selectedSkinPack {
+                Text(pack.subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
 
             HStack {
                 Picker("广播设备", selection: $appearanceDeviceId) {

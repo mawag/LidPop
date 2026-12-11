@@ -58,6 +58,12 @@ final class AppState: ObservableObject {
     @Published var heroProfileOverrides: [String: String] = [:]
     /// 指定过造型的设备最近一次展示名称，设置页列表用
     @Published var heroProfileOverrideNames: [String: String] = [:]
+    /// 当前选中的弹窗皮肤包 id（default / vector / local:<folder>）
+    @Published var selectedSkinId: String = HeroSkinManager.defaultSkinId
+    /// 可用弹窗皮肤列表（内置默认 / 经典矢量 / 本地自定义）
+    @Published var availableSkins: [HeroSkinPack] = []
+    /// 皮肤重载版本号，触发已打开的视图及时重新解析贴图
+    @Published var skinRevision: Int = 0
     /// 开机自启状态，以系统登录项为准（不写 UserDefaults）
     @Published var launchAtLoginStatus: LoginItem.Status = .disabled
 
@@ -68,6 +74,7 @@ final class AppState: ObservableObject {
     private static let heroOverrideNamesKey = "lidpop.heroProfileOverrideNames"
 
     private let hal = MacPlatformHal()
+    private let skinManager = HeroSkinManager()
     private var runtime: LidPopRuntime?
     private let connectionWatcher = BluetoothConnectionWatcher()
     private let popupController = PopupWindowController()
@@ -110,6 +117,8 @@ final class AppState: ObservableObject {
         if let saved = defaults.dictionary(forKey: Self.heroOverrideNamesKey) as? [String: String] {
             heroProfileOverrideNames = saved
         }
+        availableSkins = skinManager.availableSkins
+        selectedSkinId = skinManager.selectedSkinId
         refreshLaunchAtLogin()
     }
 
@@ -149,6 +158,34 @@ final class AppState: ObservableObject {
     /// 弹窗主视觉该用哪套造型（用户手动指定优先）
     func heroProfile(for device: FfiHeadphoneState) -> HeadphoneVisualProfile {
         HeadphoneVisualCatalog.resolve(device: device, overrideId: heroProfileOverrides[device.id])
+    }
+
+    /// 结合当前皮肤包解析最终主视觉场景（本地皮肤 → 默认 3D 渲染 → 内置矢量）
+    func heroScene(for device: FfiHeadphoneState) -> HeroScene {
+        _ = skinRevision
+        let profile = heroProfile(for: device)
+        return skinManager.resolveScene(for: profile, skinId: selectedSkinId)
+    }
+
+    var selectedSkinPack: HeroSkinPack? {
+        availableSkins.first { $0.id == selectedSkinId }
+    }
+
+    func setSelectedSkin(_ skinId: String) {
+        skinManager.setSelectedSkin(skinId)
+        selectedSkinId = skinManager.selectedSkinId
+        skinRevision &+= 1
+    }
+
+    func reloadSkins() {
+        skinManager.reload()
+        availableSkins = skinManager.availableSkins
+        selectedSkinId = skinManager.selectedSkinId
+        skinRevision &+= 1
+    }
+
+    func openSkinsDirectory() {
+        skinManager.openUserSkinsDirectory()
     }
 
     /// 手动指定某台设备的造型；传 nil 恢复自动识别

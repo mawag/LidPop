@@ -247,6 +247,9 @@ build_app() {
   cp "$swift_bin" "$APP/Contents/MacOS/LidPopApp"
   cp "$mac_dir/Resources/Info.plist" "$APP/Contents/Info.plist"
   cp "$mac_dir/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+  if [[ -d "$mac_dir/Resources/Skins" ]]; then
+    cp -R "$mac_dir/Resources/Skins" "$APP/Contents/Resources/Skins"
+  fi
 
   # 从 Cargo.toml 读取统一版本号写入 Info.plist
   local app_version

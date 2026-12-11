@@ -109,12 +109,13 @@ enum HeadphoneVisualCatalog {
 }
 
 extension FfiAncMode {
-    /// 映射到主视觉声场：自适应和自定义预设都算降噪的一种
+    /// 映射到主视觉声场：自适应独立呈现，自定义预设按降噪处理
     var heroAuraMode: HeroAuraMode {
         switch self {
         case .off: return .off
         case .transparency: return .transparency
-        case .noiseCancellation, .adaptive, .custom: return .anc
+        case .adaptive: return .adaptive
+        case .noiseCancellation, .custom: return .anc
         }
     }
 }
