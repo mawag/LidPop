@@ -11,7 +11,7 @@ jobs:
     name: Rust 测试与检查
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -26,7 +26,7 @@ jobs:
     name: macOS App 打包构建
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

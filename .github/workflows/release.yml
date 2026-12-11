@@ -13,7 +13,7 @@ jobs:
     name: 构建 macOS 发行包
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -33,7 +33,7 @@ jobs:
           shasum -a 256 LidPop-macos-universal.zip > LidPop-macos-universal.zip.sha256
           shasum -a 256 LidPop-macos-universal.dmg > LidPop-macos-universal.dmg.sha256
       - name: 发布 GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           # 先生成草稿，外人看不到；下载实测没问题后再去网页上手动点发布
           draft: true
