@@ -794,7 +794,7 @@ final class AppState: ObservableObject {
         )
     }
 
-    /// 当前是否存在可供手动测试弹窗的真实耳机设备
+    /// 当前是否存在可供手动打开弹窗的真实耳机设备
     var canPreviewPopup: Bool {
         defaultPreviewCandidate() != nil
     }
@@ -818,7 +818,7 @@ final class AppState: ObservableObject {
     func previewPopup(for specifiedDevice: FfiHeadphoneState? = nil) {
         guard let candidate = specifiedDevice ?? defaultPreviewCandidate() else {
             statusMessage = "暂无可预览的耳机设备"
-            appendLog("测试弹窗已跳过：当前没有已配对或附近广播的耳机设备")
+            appendLog("打开弹窗已跳过：当前没有已配对或附近广播的耳机设备")
             return
         }
         let dismissSecs = Int(runtime?.getConfig().proximity.popupAutoDismissSecs ?? 6)

@@ -201,7 +201,7 @@ final class HeroSkinManager {
                 let desc = manifest?.description?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let resolvedSubtitle: String
                 if let desc, !desc.isEmpty {
-                    resolvedSubtitle = "\(desc)（已匹配 \(knownCount) 款，未配置回退默认）"
+                    resolvedSubtitle = "\(desc) · 已匹配 \(knownCount) 款"
                 } else {
                     resolvedSubtitle = "本地皮肤 · 已匹配 \(knownCount) 款机型（缺失回退默认）"
                 }

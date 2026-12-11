@@ -3,14 +3,25 @@ import HalBridge
 import LidPopFFI
 import SwiftUI
 
-/// 菜单栏主面板：独立当前音频胶囊 + 我的设备手风琴 + 附近广播折叠 + 单行日志轮播与右侧滑出日志抽屉
+/// 菜单栏主面板：独立当前音频胶囊 + 我的设备/附近广播定高切换页签 + 单行日志轮播与右侧滑出日志抽屉
 struct MenuBarPopoverView: View {
+    private enum DeviceListTab: Equatable {
+        case paired
+        case nearby
+    }
+
     @ObservedObject var state: AppState
 
     @State private var expandedAddress: String?
-    @State private var showNearby: Bool = false
+    @State private var activeTab: DeviceListTab = .paired
     @State private var showLogDrawer: Bool = false
     @State private var logLevel: LidPopLogLevel = LidPopLogger.level
+    @State private var copiedLogs: Bool = false
+    @Namespace private var tabNS
+    @Namespace private var logLevelNS
+
+    /// 中央列表区固定高度：无论切换页签或展开设备卡片，窗口总高始终恒定，避免 MenuBarExtra 裁切顶底栏
+    private let listAreaHeight: CGFloat = 286
 
     var body: some View {
         ZStack {
@@ -24,12 +35,17 @@ struct MenuBarPopoverView: View {
             }
         }
         .frame(width: 368)
-        .animation(LidPopMotion.springSnappy, value: showLogDrawer)
         .modifier(FocusRingHiddenModifier())
         .background(
-            MenuBarWindowActivationObserver {
-                refreshOnPanelOpen()
-            }
+            MenuBarWindowActivationObserver(
+                onActivate: {
+                    refreshOnPanelOpen()
+                },
+                onDeactivate: {
+                    // 失焦收起后立即退回主页面，下次打开面板直接呈现主页
+                    showLogDrawer = false
+                }
+            )
         )
         .onAppear {
             refreshOnPanelOpen()
@@ -99,43 +115,12 @@ struct MenuBarPopoverView: View {
                     .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
             )
 
-            // 我的设备标题行
-            HStack {
-                Text("我的设备 (\(state.pairedDevices.count))")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    state.refreshPaired()
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
+            // 顶部切换条（我的设备 | 附近广播）+ 刷新按钮
+            deviceTabHeader
 
-            // 手风琴设备列表（当前活跃/已连接默认展开，其余折叠为单行胶囊）
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 7) {
-                    if state.sortedPairedDevices.isEmpty {
-                        Text("系统暂无已配对蓝牙耳机")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 16)
-                    } else {
-                        ForEach(state.sortedPairedDevices, id: \.address) { paired in
-                            deviceCard(for: paired)
-                        }
-                    }
-                }
-            }
-            .frame(height: deviceListHeight)
-            .animation(LidPopMotion.springSnappy, value: deviceListHeight)
-
-            // 次要区域：附近广播（默认收起 + 数字角标）
-            nearbyDisclosureSection
+            // 定高内容区：避免切换页签时动态改变高度导致 MenuBarExtra 裁切窗口
+            deviceTabContent
+                .frame(height: listAreaHeight)
 
             // 底部单行最新日志轮播条 + 滑出抽屉入口
             HStack(spacing: 8) {
@@ -146,7 +131,9 @@ struct MenuBarPopoverView: View {
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
                 Button("查看日志") {
-                    showLogDrawer = true
+                    withAnimation(LidPopMotion.springSnappy) {
+                        showLogDrawer = true
+                    }
                 }
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Color.accentColor)
@@ -163,13 +150,13 @@ struct MenuBarPopoverView: View {
                 Button {
                     state.previewPopup()
                 } label: {
-                    Label("测试弹窗", systemImage: "sparkles")
+                    Label("打开弹窗", systemImage: "sparkles")
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.plain)
                 .disabled(!state.canPreviewPopup)
                 .opacity(state.canPreviewPopup ? 1.0 : 0.45)
-                .help(state.canPreviewPopup ? "为当前耳机弹出测试卡片" : "暂无已配对或附近广播的耳机设备")
+                .help(state.canPreviewPopup ? "为当前耳机打开悬浮弹窗" : "暂无已配对或附近广播的耳机设备")
 
                 Button {
                     state.openSettings()
@@ -365,200 +352,416 @@ struct MenuBarPopoverView: View {
         )
     }
 
-    // MARK: - 附近广播折叠区
+    // MARK: - 设备 / 附近广播切换页签
 
-    private var nearbyDisclosureSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private var deviceTabHeader: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 2) {
+                deviceTabButton(
+                    tab: .paired,
+                    title: "我的设备",
+                    count: state.pairedDevices.count
+                )
+                deviceTabButton(
+                    tab: .nearby,
+                    title: "附近广播",
+                    count: state.nearbyDevices.count
+                )
+            }
+            .padding(2.5)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            Spacer()
+
             Button {
-                withAnimation(LidPopMotion.springSnappy) {
-                    showNearby.toggle()
-                }
+                state.refreshPaired()
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.accentColor)
-                    Text("附近广播")
-                        .font(.system(size: 12, weight: .medium))
-                    Text("\(state.nearbyDevices.count)")
-                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(showNearby ? 90 : 0))
-                }
-                .contentShape(Rectangle())
+                Label("刷新", systemImage: "arrow.clockwise")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+        }
+    }
 
-            if showNearby {
-                if state.nearbyDevices.isEmpty {
-                    Text("暂未收到附近耳机广播")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
-                } else {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 5) {
-                            ForEach(state.sortedNearbyDevices, id: \.id) { dev in
-                                let isIgnored = state.ignoredDeviceIds.contains(dev.id)
-                                HStack(spacing: 6) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(dev.name)
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                            .lineLimit(1)
-                                        Text(formatBattery(dev.battery))
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if let rssi = dev.rssi {
-                                        Text("\(rssi) dBm")
-                                            .font(.system(size: 10).monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if state.matchedPaired(for: dev) == nil {
-                                        Button("绑定") {
-                                            state.openSettingsForBinding(nearbyDeviceId: dev.id)
-                                        }
-                                        .controlSize(.mini)
-                                    }
-                                    Button(isIgnored ? "已忽略" : "忽略") {
-                                        if isIgnored {
-                                            state.unignoreDevice(id: dev.id)
-                                        } else {
-                                            state.ignoreDevice(id: dev.id, name: dev.name)
-                                        }
-                                    }
-                                    .controlSize(.mini)
-                                    .tint(isIgnored ? .orange : nil)
+    private func deviceTabButton(tab: DeviceListTab, title: String, count: Int) -> some View {
+        let selected = activeTab == tab
+        return Button {
+            withAnimation(LidPopMotion.springSnappy) {
+                activeTab = tab
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        (selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.08)),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .foregroundStyle(selected ? Color.primary : Color.secondary)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.95))
+                        .shadow(color: .black.opacity(0.07), radius: 2, y: 1)
+                        .matchedGeometryEffect(id: "deviceTabThumb", in: tabNS)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
-                                    Button("连接") {
-                                        state.connectAndSwitchOutput(target: dev.id, label: dev.name)
-                                    }
-                                    .controlSize(.mini)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            }
+    @ViewBuilder
+    private var deviceTabContent: some View {
+        if activeTab == .paired {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 7) {
+                    if state.sortedPairedDevices.isEmpty {
+                        Text("系统暂无已配对蓝牙耳机")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                    } else {
+                        ForEach(state.sortedPairedDevices, id: \.address) { paired in
+                            deviceCard(for: paired)
                         }
                     }
-                    .frame(height: 140)
                 }
+                .padding(.vertical, 2)
+            }
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 6) {
+                    if state.sortedNearbyDevices.isEmpty {
+                        VStack(spacing: 5) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 20))
+                                .foregroundStyle(.tertiary)
+                            Text("暂未收到附近耳机广播")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text("打开耳机充电盒靠近 Mac 即可自动发现")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 64)
+                    } else {
+                        ForEach(state.sortedNearbyDevices, id: \.id) { dev in
+                            nearbyDeviceRow(dev)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
             }
         }
     }
 
-    // MARK: - 右侧滑出式完整运行日志抽屉
+    private func nearbyDeviceRow(_ dev: FfiHeadphoneState) -> some View {
+        let isIgnored = state.ignoredDeviceIds.contains(dev.id)
+        let isUnbound = state.matchedPaired(for: dev) == nil
+
+        return HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(dev.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Text(formatBattery(dev.battery))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if let rssi = dev.rssi {
+                Text("\(rssi) dBm")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 4) {
+                if isUnbound {
+                    compactActionPill("绑定") {
+                        state.openSettingsForBinding(nearbyDeviceId: dev.id)
+                    }
+                }
+                compactActionPill(
+                    isIgnored ? "已忽略" : "忽略",
+                    tint: isIgnored ? LidPopPalette.batteryAmber : nil
+                ) {
+                    if isIgnored {
+                        state.unignoreDevice(id: dev.id)
+                    } else {
+                        state.ignoreDevice(id: dev.id, name: dev.name)
+                    }
+                }
+                compactActionPill("连接", tint: Color.accentColor) {
+                    state.connectAndSwitchOutput(target: dev.id, label: dev.name)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    private func compactActionPill(_ title: String, tint: Color? = nil, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(tint ?? Color.primary.opacity(0.85))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(
+                (tint ?? Color.primary).opacity(tint == nil ? 0.075 : 0.14),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .buttonStyle(.plain)
+    }
+
+    // MARK: - 右侧滑出式运行日志抽屉（临时页，失焦后自动复位回主页面）
 
     private var logDrawerOverlay: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("最近运行日志", systemImage: "terminal")
+        VStack(alignment: .leading, spacing: 11) {
+            // 顶部导航栏
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(LidPopMotion.springSnappy) {
+                        showLogDrawer = false
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("返回")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Text("运行日志")
                     .font(.system(size: 13.5, weight: .semibold))
+
                 Spacer()
+
+                if !state.logs.isEmpty {
+                    Button {
+                        copyLogsToPasteboard()
+                    } label: {
+                        Image(systemName: copiedLogs ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(copiedLogs ? LidPopPalette.batteryGreen : Color.secondary)
+                            .frame(width: 26, height: 26)
+                            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(copiedLogs ? "已复制最近日志" : "复制最近日志")
+                }
+
                 Button {
                     NSWorkspace.shared.open(LidPopLogger.logURL)
                 } label: {
-                    Image(systemName: "arrow.up.forward.app")
-                        .font(.system(size: 11.5))
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(.system(size: 11))
+                        Text("日志文件")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .help("在外部文本编辑器中打开完整日志文件")
-
-                Button("返回") {
-                    showLogDrawer = false
-                }
-                .font(.system(size: 11.5, weight: .medium))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .buttonStyle(.plain)
             }
 
-            // 日志级别：默认 error，排查问题时调到 debug。选择后立即生效并记住
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
+            // 日志级别切换卡片：语义色点 + 弹性滑块
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
                     Text("日志级别")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Picker("日志级别", selection: $logLevel) {
-                        ForEach(LidPopLogLevel.allCases.reversed()) { level in
-                            Text(level.name).tag(level)
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    Text(logLevel.name.uppercased())
+                        .font(.system(size: 9.5, weight: .bold).monospaced())
+                        .foregroundStyle(logLevelColor(logLevel))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(logLevelColor(logLevel).opacity(0.14), in: Capsule())
+                }
+
+                HStack(spacing: 3) {
+                    ForEach(LidPopLogLevel.allCases.reversed()) { level in
+                        let isSelected = logLevel == level
+                        let tint = logLevelColor(level)
+                        Button {
+                            setLogLevel(level)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(tint)
+                                    .frame(width: 5.5, height: 5.5)
+                                    .opacity(isSelected ? 1.0 : 0.55)
+                                Text(logLevelTitle(level))
+                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5.5)
+                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                            .background {
+                                if isSelected {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.95))
+                                        .shadow(color: .black.opacity(0.07), radius: 2.5, y: 1)
+                                        .matchedGeometryEffect(id: "logLevelThumb", in: logLevelNS)
+                                }
+                            }
+                            .contentShape(Rectangle())
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .onChange(of: logLevel) { newValue in
-                        LidPopLogger.level = newValue
+                        .buttonStyle(.plain)
                     }
                 }
+                .padding(3)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10.5, style: .continuous))
+
                 Text(logLevel.hint)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
+            .padding(10)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
 
-            Divider()
-
-            if state.logs.isEmpty {
-                Spacer()
-                Text(logLevel == .error ? "暂无错误日志" : "暂无运行日志")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                if logLevel == .error {
-                    Text("当前是 error 级别，只记录失败。要看弹窗、连接等过程，请调到 info 或 debug。")
+            // 日志内容容器
+            Group {
+                if state.logs.isEmpty {
+                    VStack(spacing: 7) {
+                        Spacer()
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 20))
+                            .foregroundStyle(.tertiary)
+                        Text(logLevel == .error ? "暂无错误日志" : "暂无运行日志")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text(
+                            logLevel == .error
+                                ? "当前仅记录失败信息。想查看弹窗触发与设备连接过程，可切到「信息」级别。"
+                                : "已开始记录\(logLevelTitle(logLevel))级别日志，等待事件写入…"
+                        )
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
-                Spacer()
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(state.logs, id: \.self) { line in
-                            Text(line)
-                                .font(.system(size: 10.5).monospaced())
-                                .foregroundStyle(line.contains("触发弹窗") ? Color.accentColor : Color.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+                        .padding(.horizontal, 16)
+
+                        if logLevel == .error {
+                            Button("切换至信息级别") {
+                                setLogLevel(.info)
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .buttonStyle(.plain)
+                            .padding(.top, 2)
                         }
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(state.logs.enumerated()), id: \.offset) { idx, line in
+                                Text(line)
+                                    .font(.system(size: 10.5).monospaced())
+                                    .foregroundStyle(logLineColor(line))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                if idx < state.logs.count - 1 {
+                                    Divider().opacity(0.35)
+                                }
+                            }
+                        }
+                        .padding(10)
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial)
     }
 
-    // MARK: - 辅助逻辑
-
-    /// 动态计算设备列表高度，避免 MenuBarExtra(.window) 中 ScrollView 理想高度为 0 导致列表坍缩
-    private var deviceListHeight: CGFloat {
-        let devices = state.sortedPairedDevices
-        guard !devices.isEmpty else { return 56 }
-        var total: CGFloat = 0
-        for paired in devices {
-            let isExpanded = expandedAddress == paired.address
-            if isExpanded {
-                let adv = state.matchedNearby(for: paired)
-                let native = state.nativeStates[AppState.normMac(paired.address)]
-                let hasAnc = !ancModes(paired: paired, adv: adv, native: native).isEmpty
-                total += hasAnc ? 158 : 114
-            } else {
-                total += 58
-            }
+    private func setLogLevel(_ level: LidPopLogLevel) {
+        withAnimation(LidPopMotion.springSnappy) {
+            logLevel = level
         }
-        total += CGFloat(max(0, devices.count - 1)) * 7 + 8
-        return min(276, max(120, total))
+        LidPopLogger.level = level
     }
+
+    private func copyLogsToPasteboard() {
+        let text = state.logs.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copiedLogs = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            copiedLogs = false
+        }
+    }
+
+    private func logLevelTitle(_ level: LidPopLogLevel) -> String {
+        switch level {
+        case .error: return "错误"
+        case .info: return "信息"
+        case .debug: return "调试"
+        }
+    }
+
+    private func logLevelColor(_ level: LidPopLogLevel) -> Color {
+        switch level {
+        case .error: return LidPopPalette.batteryRed
+        case .info: return Color.accentColor
+        case .debug: return LidPopPalette.batteryAmber
+        }
+    }
+
+    private func logLineColor(_ line: String) -> Color {
+        if line.contains("失败") || line.contains("错误") {
+            return LidPopPalette.batteryRed
+        }
+        if line.contains("触发弹窗") {
+            return Color.accentColor
+        }
+        return Color.primary.opacity(0.78)
+    }
+
+    // MARK: - 辅助逻辑
 
     /// 当前最活跃的设备地址：已连接且默认输出 -> 其他已连接 -> 排序首位
     private var preferredActiveAddress: String? {
@@ -621,31 +824,38 @@ struct MenuBarPopoverView: View {
     }
 
     private func refreshOnPanelOpen() {
-        // 每次点开菜单栏窗口立即刷新音频路由与系统已配对设备实时状态
+        // 每次点开菜单栏窗口立即复位临时日志页、同步日志级别并刷新设备与音频路由
+        showLogDrawer = false
+        logLevel = LidPopLogger.level
         state.refreshAudioNames()
         state.refreshPaired()
         expandedAddress = preferredActiveAddress
     }
 }
 
-/// 监听 MenuBarExtra(.window) 宿主窗口每次激活展示。
-/// macOS 收起菜单栏窗口时仅隐藏 NSWindow 而不销毁视图树，后续点开不会再次触发 SwiftUI 的 onAppear。
+/// 监听 MenuBarExtra(.window) 宿主窗口激活与失焦事件。
+/// macOS 收起菜单栏窗口时仅隐藏 NSWindow 而不销毁视图树，因此需要在激活与失焦时手动刷新及复位临时状态。
 private struct MenuBarWindowActivationObserver: NSViewRepresentable {
     var onActivate: () -> Void
+    var onDeactivate: () -> Void
 
     func makeNSView(context: Context) -> ObserverView {
         let view = ObserverView()
         view.onActivate = onActivate
+        view.onDeactivate = onDeactivate
         return view
     }
 
     func updateNSView(_ nsView: ObserverView, context: Context) {
         nsView.onActivate = onActivate
+        nsView.onDeactivate = onDeactivate
     }
 
     final class ObserverView: NSView {
         var onActivate: (() -> Void)?
+        var onDeactivate: (() -> Void)?
         private var keyObserver: NSObjectProtocol?
+        private var resignObserver: NSObjectProtocol?
         private weak var observedWindow: NSWindow?
 
         override func viewDidMoveToWindow() {
@@ -655,25 +865,44 @@ private struct MenuBarWindowActivationObserver: NSViewRepresentable {
 
         private func attach(to newWindow: NSWindow?) {
             if observedWindow === newWindow { return }
-            if let keyObserver {
-                NotificationCenter.default.removeObserver(keyObserver)
-                self.keyObserver = nil
-            }
+            clearObservers()
             observedWindow = newWindow
             guard let win = newWindow else { return }
+
             keyObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didBecomeKeyNotification,
                 object: win,
                 queue: .main
             ) { [weak self] _ in
-                self?.onActivate?()
+                DispatchQueue.main.async {
+                    self?.onActivate?()
+                }
+            }
+
+            resignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.onDeactivate?()
+                }
+            }
+        }
+
+        private func clearObservers() {
+            if let keyObserver {
+                NotificationCenter.default.removeObserver(keyObserver)
+                self.keyObserver = nil
+            }
+            if let resignObserver {
+                NotificationCenter.default.removeObserver(resignObserver)
+                self.resignObserver = nil
             }
         }
 
         deinit {
-            if let keyObserver {
-                NotificationCenter.default.removeObserver(keyObserver)
-            }
+            clearObservers()
         }
     }
 }
