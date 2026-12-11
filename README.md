@@ -25,6 +25,15 @@ An open-source Bluetooth headphone companion that lives in the macOS menu bar. O
 | **AirPods family** | 🚧 Protocol implemented | ✅ | 🚧 Needs real-device verification | Model and advertisement decoding are in place; hardware reports are welcome |
 | **Huawei / Samsung / Sony / Bose** | 📋 Planned | — | — | Protocol research is done and the unified model has room for them, see the [protocol reference](docs/protocols.md) (Chinese) |
 
+## Download and install (macOS 13+, Apple silicon)
+
+1. Download the latest `LidPop-macos-arm64.dmg` from [Releases](https://github.com/mawag/LidPop/releases).
+2. Open the DMG and drag LidPop into the Applications folder.
+3. Before the first launch, run `xattr -cr /Applications/LidPop.app` once in a terminal. The app is not notarized, so without this step macOS reports it as "damaged". See "First launch" below for why.
+4. Launch LidPop from Applications and allow Bluetooth access when asked.
+
+There is no Intel build yet. On an Intel Mac, build from source.
+
 ## Build from source (macOS 13+)
 
 ### Requirements
@@ -52,9 +61,15 @@ Add `--debug` for faster builds while developing:
 ./scripts/build-macos.sh --debug
 ```
 
+To build the same DMG that Releases ship, run `build-macos.sh` first and then:
+
+```bash
+./scripts/build-dmg.sh   # writes target/LidPop-macos-arm64.dmg
+```
+
 ### First launch (Gatekeeper and Bluetooth permission)
 
-1. **Unnotarized app warning.** Local builds and release artifacts are ad-hoc signed for now. If macOS says the app is "damaged" or "cannot verify the developer" the first time you open it, run this once in a terminal:
+1. **Unnotarized app warning.** Local builds and release artifacts are ad-hoc signed for now. A DMG downloaded from the internet carries a quarantine flag, and the app you drag out of it inherits that flag, so installing from the DMG does not skip this step. If macOS says the app is "damaged" or "cannot verify the developer" the first time you open it, run this once in a terminal:
    ```bash
    xattr -cr /Applications/LidPop.app   # or wherever you put LidPop.app
    ```

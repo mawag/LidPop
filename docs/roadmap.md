@@ -42,9 +42,12 @@
 - [ ] **`lidpop-cli sanitize` 子命令**
   按设备过滤，自动哈希替换 MAC、设备名等敏感字段，取代 `docs/add-a-device.md` 里的手动脱敏步骤。做完后同步改这份文档。
 - [ ] **导出诊断包**：菜单栏加“导出诊断信息”，打包脱敏日志、系统版本、蓝牙设备能力快照。
-- [ ] **Release 出 Universal Binary**（arm64 + x86_64）。现在 `release.yml` 只产出 `LidPop-macos-arm64.zip`，Intel 用户用不了。
-- [ ] **DMG 安装包 + 自建 Homebrew tap**（`brew install --cask mawag/lidpop/lidpop` 这类形式）。
-  受决策 D1 影响：官方 homebrew-cask 不收过不了 Gatekeeper 的应用，所以只能自建 tap，且用户首次运行仍要处理 Gatekeeper 提示。tap 的具体写法落地时再核对 Homebrew 当时的文档。
+- [ ] **Release 出 Universal Binary**（arm64 + x86_64）。现在 `release.yml` 只产出 arm64 的 DMG 和 Zip，Intel 用户用不了。
+- [x] **DMG 安装包**（2026-12-11）
+  `scripts/build-dmg.sh` 用系统自带的 `hdiutil` 把 `target/LidPop.app` 打成 `LidPop-macos-arm64.dmg`，里面放 App 和指向 `/Applications` 的链接，打开后直接拖进去。Release 同时上传 DMG 和 Zip，各带一份 SHA256，Zip 暂时保留。
+  DMG 不解决 Gatekeeper：下载的 DMG 带隔离标记，拖出来的 App 也会带上（本机 macOS 27.2.1 实测确认），所以 ad-hoc 签名下还是要执行 `xattr -cr`，见 D1。
+- [ ] **自建 Homebrew tap**（`brew install --cask mawag/lidpop/lidpop` 这类形式）。
+  受决策 D1 影响：官方 homebrew-cask 不收过不了 Gatekeeper 的应用，所以只能自建 tap，且用户首次运行仍要处理 Gatekeeper 提示。cask 可以直接指向 Release 里的 DMG。tap 的具体写法落地时再核对 Homebrew 当时的文档。
 - [ ] **检查更新**：只做轻量版，调 GitHub Release API 比对版本号，发现新版就提示并跳转下载页。不接 Sparkle（见 D1）。
 - [ ] **AirPods 系列实机校验**
   `apple.rs` 头部仍标注“偏移与位定义来自社区资料、未实机验证”。要验证左右耳翻转 `flipped`、自适应模式和降噪切换，并补 AirPods 4、AirPods Max (USB-C)、Beats Solo 4 等新型号 ID。每个结论都要有脱敏回放样本。
@@ -96,3 +99,4 @@
 - 2026-12-10：P0 全部完成（PR #1～#4：lint 与 CI 门禁、工具链固定、开机自启、社区文件、英文 README、App 图标、设置页保存按钮、弹窗演示 GIF）。新增决策 D2；Discussions 已开启；记录 P0 遗留项。
 - 2026-12-10：新增 P1「弹窗位置可配置」；修复弹窗圆角外漏出方形毛玻璃底色的问题。
 - 2026-12-10：新增决策 D3（离场静默阈值不低于 15 秒）和排查记录 [popup-false-trigger.md](popup-false-trigger.md)。
+- 2026-12-11：完成 P1「DMG 安装包」，Release 改为 DMG 拖拽安装（Zip 保留）；Homebrew tap 拆成单独一项。

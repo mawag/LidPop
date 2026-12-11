@@ -25,6 +25,15 @@
 | **AirPods 系列** | 🚧 协议已实现 | ✅ | 🚧 待补实机校验 | 模型与广播解码已就绪，欢迎提交真机反馈 |
 | **华为 / 三星 / 索尼 / Bose** | 📋 规划中 | — | — | 已完成协议调研与统一模型预留，详见 [协议参考](docs/protocols.md) |
 
+## 下载安装（macOS 13+，Apple 芯片）
+
+1. 到 [Releases](https://github.com/mawag/LidPop/releases) 下载最新的 `LidPop-macos-arm64.dmg`。
+2. 双击打开 DMG，把 LidPop 拖进「应用程序」文件夹。
+3. 第一次打开前先在终端执行一次 `xattr -cr /Applications/LidPop.app`。App 没做公证，不执行这一步 macOS 会提示“已损坏”，原因见下方「首次运行提示」。
+4. 从「应用程序」里启动 LidPop，按提示允许蓝牙权限。
+
+暂时没有 Intel 版本，Intel Mac 请从源码构建。
+
 ## 从源码构建（macOS 13+）
 
 ### 环境要求
@@ -52,9 +61,15 @@ open target/LidPop.app
 ./scripts/build-macos.sh --debug
 ```
 
+想在本地打出和 Release 一样的 DMG，先跑完上面的 `build-macos.sh`，再执行：
+
+```bash
+./scripts/build-dmg.sh   # 产物在 target/LidPop-macos-arm64.dmg
+```
+
 ### 首次运行提示（Gatekeeper 与蓝牙权限）
 
-1. **未公证提示**：本地脚本或 Release 产物目前使用 ad-hoc 签名，首次打开如果遇到 macOS 提示“已损坏”或“无法验证开发者”，在终端执行一次即可放行：
+1. **未公证提示**：本地脚本或 Release 产物目前使用 ad-hoc 签名。从网上下载的 DMG 会被 macOS 打上隔离标记，拖出来的 App 也会带着，所以换成 DMG 安装也还是要处理这一步。首次打开如果遇到 macOS 提示“已损坏”或“无法验证开发者”，在终端执行一次即可放行：
    ```bash
    xattr -cr /Applications/LidPop.app   # 或你实际放置的 LidPop.app 路径
    ```
