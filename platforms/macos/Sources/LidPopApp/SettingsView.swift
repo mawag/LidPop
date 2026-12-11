@@ -662,10 +662,16 @@ private struct DeviceManagerSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("设备绑定、外观与忽略")
-                    .font(.system(size: 15, weight: .semibold))
+        VStack(alignment: .leading, spacing: 12) {
+            // 顶部标题行
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("设备管理")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("管理弹窗皮肤、单设备外观、手动绑定与忽略名单")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("完成") {
                     dismiss()
@@ -674,124 +680,94 @@ private struct DeviceManagerSheet: View {
                 .controlSize(.small)
             }
 
-            // 手动绑定改名耳机
-            VStack(alignment: .leading, spacing: 8) {
-                Text("手动绑定（解决自定义改名耳机或同款多副区分）")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+            // 卡片 1：弹窗皮肤与外观
+            appearanceCard
 
-                HStack {
-                    Picker("广播设备", selection: $selectedNearbyId) {
-                        Text("选择广播设备…").tag("")
-                        ForEach(state.sortedNearbyDevices, id: \.id) { d in
-                            Text("\(d.name) (\(d.rssi.map { "\($0)dBm" } ?? "-"))").tag(d.id)
-                        }
-                    }
-                    Picker("系统已配对", selection: $selectedPairedAddr) {
-                        Text("选择已配对…").tag("")
-                        ForEach(state.sortedPairedDevices, id: \.address) { p in
-                            Text(p.name).tag(p.address)
-                        }
-                    }
-                    Button("绑定") {
-                        guard !selectedNearbyId.isEmpty,
-                              let paired = state.pairedDevices.first(where: { $0.address == selectedPairedAddr }) else {
-                            return
-                        }
-                        state.bindDevice(deviceId: selectedNearbyId, pairedAddress: paired.address, pairedName: paired.name)
-                    }
-                    .disabled(selectedNearbyId.isEmpty || selectedPairedAddr.isEmpty)
-                }
+            // 卡片 2：手动绑定设备
+            bindingCard
 
-                if !state.bindings.isEmpty {
-                    ScrollView {
-                        VStack(spacing: 5) {
-                            ForEach(state.bindings, id: \.deviceId) { b in
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(b.pairedName).font(.system(size: 12, weight: .semibold))
-                                        Text("\(b.deviceId) ↔ \(b.pairedAddress)")
-                                            .font(.system(size: 10).monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Button("解绑") {
-                                        state.unbindDevice(deviceId: b.deviceId)
-                                    }
-                                    .controlSize(.mini)
-                                }
-                                .padding(6)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 110)
-                }
-            }
-
-            Divider()
-
-            appearanceSection
-
-            Divider()
-
-            // 已忽略的陌生设备黑名单
-            VStack(alignment: .leading, spacing: 8) {
-                Text("已忽略设备 (\(state.ignoredDeviceIds.count))")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-
-                if state.ignoredDeviceIds.isEmpty {
-                    Text("暂无已忽略设备。在弹窗右上角菜单或附近广播中可一键忽略陌生耳机。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ScrollView {
-                        VStack(spacing: 5) {
-                            ForEach(Array(state.ignoredDeviceIds).sorted(), id: \.self) { devId in
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(state.ignoredDeviceNames[devId] ?? devId)
-                                            .font(.system(size: 12, weight: .semibold))
-                                        Text(devId)
-                                            .font(.system(size: 10).monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Button("恢复弹窗") {
-                                        state.unignoreDevice(id: devId)
-                                    }
-                                    .controlSize(.mini)
-                                }
-                                .padding(6)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 120)
-                }
-            }
+            // 卡片 3：已忽略设备
+            ignoredCard
         }
         .padding(18)
-        .frame(width: 500, height: 540)
+        .frame(width: 540)
+        .fixedSize(horizontal: false, vertical: true)
+        .modifier(FocusRingHiddenModifier())
+        .onAppear {
+            state.reloadSkins()
+        }
     }
 
-    // MARK: 耳机外观
+    // MARK: 卡片 1：弹窗皮肤与外观
 
-    /// 蓝牙广播里拿不到颜色等外观信息时，让用户手动指定弹窗里显示哪套造型
-    private var appearanceSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("耳机外观（广播里没有颜色信息时，可手动指定弹窗里的造型）")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
+    private var appearanceCard: some View {
+        managerCard {
+            HStack(spacing: 6) {
+                Label("弹窗皮肤与外观", systemImage: "paintbrush.pointed")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Button("打开目录") {
+                    state.openSkinsDirectory()
+                }
+                .controlSize(.small)
 
-            HStack {
+                Button {
+                    state.reloadSkins()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .help("重新扫描本地皮肤目录")
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text("当前皮肤")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 56, alignment: .leading)
+
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { state.selectedSkinId },
+                            set: { state.setSelectedSkin($0) }
+                        )
+                    ) {
+                        ForEach(state.availableSkins) { pack in
+                            Text(pack.title).tag(pack.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+                }
+
+                if let pack = state.selectedSkinPack {
+                    Text(pack.subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 64)
+                        .lineLimit(2)
+                }
+            }
+
+            Divider().opacity(0.45)
+
+            HStack(spacing: 8) {
+                Text("单机外观")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 56, alignment: .leading)
+
                 Picker("广播设备", selection: $appearanceDeviceId) {
                     Text("选择广播设备…").tag("")
                     ForEach(state.sortedNearbyDevices, id: \.id) { d in
                         Text(displayName(d)).tag(d.id)
                     }
                 }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+
                 Picker(
                     "外观",
                     selection: Binding<String>(
@@ -816,36 +792,184 @@ private struct DeviceManagerSheet: View {
                         Text("自动识别").tag("")
                     }
                 }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
                 .disabled(appearanceDevice == nil)
             }
 
             if !state.heroProfileOverrides.isEmpty {
+                let keys = state.heroProfileOverrides.keys.sorted()
                 ScrollView {
                     VStack(spacing: 5) {
-                        ForEach(state.heroProfileOverrides.keys.sorted(), id: \.self) { devId in
+                        ForEach(keys, id: \.self) { devId in
                             let profileId = state.heroProfileOverrides[devId] ?? ""
-                            HStack {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(state.heroProfileOverrideNames[devId] ?? devId)
-                                        .font(.system(size: 12, weight: .semibold))
-                                    Text("\(HeadphoneVisualCatalog.profile(id: profileId)?.title ?? profileId) · \(devId)")
-                                        .font(.system(size: 10).monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Button("恢复自动") {
-                                    state.setHeroProfileOverride(deviceId: devId, name: "", profileId: nil)
-                                }
-                                .controlSize(.mini)
+                            managerListRow(
+                                title: state.heroProfileOverrideNames[devId] ?? devId,
+                                subtitle: "\(HeadphoneVisualCatalog.profile(id: profileId)?.title ?? profileId) · \(devId)",
+                                actionTitle: "恢复自动"
+                            ) {
+                                state.setHeroProfileOverride(deviceId: devId, name: "", profileId: nil)
                             }
-                            .padding(6)
-                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                     }
                 }
-                .frame(maxHeight: 80)
+                .frame(height: min(96, CGFloat(keys.count) * 42 + 4))
             }
         }
+    }
+
+    // MARK: 卡片 2：手动绑定设备
+
+    private var bindingCard: some View {
+        managerCard {
+            HStack(spacing: 6) {
+                Label("手动绑定设备", systemImage: "link")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                if !state.bindings.isEmpty {
+                    countBadge("已绑定 \(state.bindings.count)", tint: Color.accentColor)
+                }
+            }
+
+            Text("解决自定义改名耳机或同款多副无法自动关联的问题")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                Picker("广播设备", selection: $selectedNearbyId) {
+                    Text("选择广播设备…").tag("")
+                    ForEach(state.sortedNearbyDevices, id: \.id) { d in
+                        Text("\(d.name) (\(d.rssi.map { "\($0)dBm" } ?? "-"))").tag(d.id)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.tertiary)
+
+                Picker("系统已配对", selection: $selectedPairedAddr) {
+                    Text("选择已配对…").tag("")
+                    ForEach(state.sortedPairedDevices, id: \.address) { p in
+                        Text(p.name).tag(p.address)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+
+                Button("绑定") {
+                    guard !selectedNearbyId.isEmpty,
+                          let paired = state.pairedDevices.first(where: { $0.address == selectedPairedAddr }) else {
+                        return
+                    }
+                    state.bindDevice(deviceId: selectedNearbyId, pairedAddress: paired.address, pairedName: paired.name)
+                }
+                .controlSize(.regular)
+                .disabled(selectedNearbyId.isEmpty || selectedPairedAddr.isEmpty)
+            }
+
+            if !state.bindings.isEmpty {
+                ScrollView {
+                    VStack(spacing: 5) {
+                        ForEach(state.bindings, id: \.deviceId) { b in
+                            managerListRow(
+                                title: b.pairedName,
+                                subtitle: "\(b.deviceId) ↔ \(b.pairedAddress)",
+                                actionTitle: "解绑"
+                            ) {
+                                state.unbindDevice(deviceId: b.deviceId)
+                            }
+                        }
+                    }
+                }
+                .frame(height: min(100, CGFloat(state.bindings.count) * 42 + 4))
+            }
+        }
+    }
+
+    // MARK: 卡片 3：已忽略设备
+
+    private var ignoredCard: some View {
+        managerCard {
+            HStack(spacing: 6) {
+                Label("已忽略设备", systemImage: "eye.slash")
+                    .font(.system(size: 12.5, weight: .semibold))
+                countBadge("\(state.ignoredDeviceIds.count)")
+                Spacer()
+            }
+
+            if state.ignoredDeviceIds.isEmpty {
+                Text("暂无已忽略设备。在弹窗右上角菜单或附近广播中可一键忽略陌生耳机。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else {
+                let ids = Array(state.ignoredDeviceIds).sorted()
+                ScrollView {
+                    VStack(spacing: 5) {
+                        ForEach(ids, id: \.self) { devId in
+                            managerListRow(
+                                title: state.ignoredDeviceNames[devId] ?? devId,
+                                subtitle: devId,
+                                actionTitle: "恢复弹窗"
+                            ) {
+                                state.unignoreDevice(id: devId)
+                            }
+                        }
+                    }
+                }
+                .frame(height: min(108, CGFloat(ids.count) * 42 + 4))
+            }
+        }
+    }
+
+    // MARK: 卡片容器与通用行片段
+
+    @ViewBuilder
+    private func managerCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            content()
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+    }
+
+    private func countBadge(_ text: String, tint: Color? = nil) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            .foregroundStyle(tint ?? .secondary)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 1.5)
+            .background((tint ?? Color.primary).opacity(tint == nil ? 0.08 : 0.14), in: Capsule())
+    }
+
+    private func managerListRow(
+        title: String,
+        subtitle: String,
+        actionTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 10).monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button(actionTitle, action: action)
+                .controlSize(.mini)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }

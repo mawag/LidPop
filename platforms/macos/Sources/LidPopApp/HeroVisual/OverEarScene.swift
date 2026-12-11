@@ -18,7 +18,7 @@ struct OverEarScene {
         frame f: HeroFrame,
         auraMode: HeroAuraMode
     ) {
-        var baseCtx = HeroCanvas.designContext(from: ctx, size: size)
+        let baseCtx = HeroCanvas.designContext(from: ctx, size: size)
 
         let geo = spec.geometry
         let cam = spec.camera
@@ -26,20 +26,12 @@ struct OverEarScene {
 
         let unfold = max(0, min(1.12, f.lid))
         let extend = max(0, min(1.08, (f.budL + f.budR) * 0.5))
-        let auraP = max(0, min(1, f.aura))
         let showcaseP = max(0, min(1, f.showcase))
         let t = f.time
 
         let floatY = reduceMotion ? 0 : sin(t * 2.0) * cam.floatAmplitude * min(1, unfold)
         let cx = 308.0
         let cy = 178.0 + cam.centerYOffset + f.caseLift + floatY
-
-        // L1 声场
-        AcousticAura.draw(
-            in: &baseCtx, cx: cx, cy: cy + cam.auraYOffset,
-            strength: auraP, time: t, isDark: f.isDark,
-            mode: auraMode, reduceMotion: reduceMotion
-        )
 
         let rootScale = f.caseScale * geo.baseScale * (1.0 + showcaseP * 0.08)
         var root = baseCtx

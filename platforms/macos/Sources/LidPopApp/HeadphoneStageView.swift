@@ -6,7 +6,7 @@ import SwiftUI
 /// 弹窗中间的主视觉区域：开盖动画 + 声场微光，充电时右下角叠一个闪电角标。
 /// 造型由 `HeadphoneVisualCatalog` 解析好再传进来，这里不关心是哪个品牌。
 struct HeadphoneStageView: View {
-    let profile: HeadphoneVisualProfile
+    let scene: HeroScene
     let noiseMode: FfiAncMode?
     let isCharging: Bool
     let isOpen: Bool
@@ -19,7 +19,7 @@ struct HeadphoneStageView: View {
 
     var body: some View {
         HeadphoneHeroView(
-            scene: profile.scene,
+            scene: scene,
             auraMode: noiseMode?.heroAuraMode ?? .off,
             isOpen: isOpen,
             isActive: isActive,

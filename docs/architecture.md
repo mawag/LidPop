@@ -78,8 +78,8 @@ LidPop/
 协议驱动本身不碰 socket 或异步 I/O，只实现「输入字节流 -> 输出指令帧 / 状态补丁」。这样每一家耳机的握手、鉴权、拆包和电量解析都能直接用脱敏样本做离线单元测试，不依赖真机就能跑 CI。
 
 ### 3.4 macOS 交互与状态同步
-- **低频主舞台与倒计时隔离**：弹窗内 `ActivePopupModel` 只承接设备与弹出状态，把 50ms 倒计时隔离进 `PopupCountdownModel`，避免高频刷新打断动画事务；主视觉由 `HeroVisual/` 下的 `HeadphoneHeroView` 绘制：`TimelineView` + `Canvas` 每帧推进一次 `HeroMotionEngine` 的阻尼弹簧（四段式：唤醒微浮 → 翻盖 / 头梁展开 → 双耳错峰浮出 → 声场呼吸），弹窗收起时 `TimelineView` 暂停并复位到起始姿态，后台零空转。
-- **主视觉造型按数据扩展**：每个型号一份 `EarbudsCaseSpec` / `OverEarSpec`（几何、配色、`HeroCamera` 视角参数），渲染器类型由 `HeroScene` 分发。`HeadphoneVisualCatalog` 统一做型号解析，优先级为：用户在「设备管理」里手动指定 > 核心层 `animationPath`（按造型 id 解释，目前为空）> `(brand, modelId)` 精确表 > 品牌 / 名称关键词 > 按形态兜底。品牌判断只出现在这一处，弹窗卡片仍只读 capabilities。新增型号通常只需加一份 spec 并登记映射。
+- **低频主舞台与倒计时隔离**：弹窗内 `ActivePopupModel` 只承接设备与弹出状态，把 50ms 倒计时隔离进 `PopupCountdownModel`，避免高频刷新打断动画事务；主视觉由 `HeroVisual/` 下的 `HeadphoneHeroView` 驱动：`TimelineView` 每帧推动 `HeroMotionEngine` 的阻尼弹簧（开盖 / 展开序列、入场焦外拉清与双轴微倾归零、聆听模式切换时触发 3 重瞬态脉冲波与机身弹性共振 `modePulse`），弹窗收起时 `TimelineView` 暂停并复位到起始姿态，后台零空转。
+- **主视觉造型与本地皮肤回退链**：每个型号在 `HeroSpecs` 有一份纯代码矢量 `EarbudsCaseSpec` / `OverEarSpec` 作为兜底渲染，同时支持通过 `HeroSkinManager` + `HeroSpriteView` 加载内置默认无商标 3D 渲染图（`Skins/default`）或用户本地皮肤目录（`~/Library/Application Support/LidPop/Skins/`），按「本地皮肤 → 默认 3D 渲染 → 内置矢量」逐级回退（详见 [skins.md](skins.md)）。`HeadphoneVisualCatalog` 统一做型号解析，品牌判断只出现在这一处，弹窗卡片仍只读 capabilities。
 - **悬停交互与防打扰**：`TrackingVisualEffectView` 在非激活 `NSPanel` 上追踪鼠标移入/移出，悬停时冻结自动收起倒计时；接入 `PresentationGuard` 在镜像投屏或前台全屏演示时自动静默，同时支持陌生设备忽略名单与独立于系统的应用内动效开关（`MotionPreference`）。
 - **降噪防闪烁与静默同步**：切换降噪时启用带代际号的 2.5 秒保护窗口（`PendingNoiseSwitch`），屏蔽硬件生效前到达的旧广播回弹；设备刚连上刷新时，Apple/Beats 查 CoreAudio `'lstm'`，小米等经典蓝牙通过 `ensure_control_session_quietly` 静默建链握手拉取初始降噪态。
 

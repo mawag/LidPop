@@ -65,9 +65,9 @@ struct PopupCardView: View {
                 // 顶部：设备名 + 状态胶囊 + 3D视角切换/更多/关闭
                 headerSection
 
-                // 中部主视觉（四段式开盖 + 声场微光）
+                // 中部主视觉（四段式开盖 / 皮肤贴图 + 声场共振）
                 HeadphoneStageView(
-                    profile: state.heroProfile(for: device),
+                    scene: state.heroScene(for: device),
                     noiseMode: effectiveNoiseMode,
                     isCharging: isAnyCharging,
                     isOpen: device.lidOpen ?? true,

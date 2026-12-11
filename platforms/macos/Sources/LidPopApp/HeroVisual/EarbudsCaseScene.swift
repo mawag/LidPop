@@ -13,7 +13,7 @@ struct EarbudsCaseScene {
         frame f: HeroFrame,
         auraMode: HeroAuraMode
     ) {
-        var baseCtx = HeroCanvas.designContext(from: ctx, size: size)
+        let baseCtx = HeroCanvas.designContext(from: ctx, size: size)
 
         let shell = spec.shell
         let pal = spec.palette
@@ -24,7 +24,6 @@ struct EarbudsCaseScene {
         let lidP = max(0, min(1.18, f.lid))
         let budLP = max(0, f.budL)
         let budRP = max(0, f.budR)
-        let auraP = max(0, min(1, f.aura))
         let showcaseP = max(0, min(1, f.showcase))
 
         let t = f.time
@@ -36,14 +35,7 @@ struct EarbudsCaseScene {
         let cx = 308.0
         let cy = 178.0 + cam.centerYOffset + f.caseLift + caseBreathY
 
-        // L1 声场微光
-        AcousticAura.draw(
-            in: &baseCtx, cx: cx, cy: cy + cam.auraYOffset,
-            strength: auraP, time: t, isDark: isDark,
-            mode: auraMode, reduceMotion: reduceMotion
-        )
-
-        // 盒体根变换
+        // 盒体根变换（声场由 HeadphoneHeroView 背景层统一绘制）
         let caseScale = f.caseScale * (1.0 - showcaseP * cam.showcase.caseShrink)
         let caseOffsetY = showcaseP * cam.showcase.caseDrop + f.closeBump * 3.5
 
