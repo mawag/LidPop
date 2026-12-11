@@ -1,0 +1,120 @@
+import LidPopFFI
+
+/// 一套可选的主视觉造型
+struct HeadphoneVisualProfile: Identifiable, Equatable {
+    /// 稳定 id，会写进用户偏好，改名要做迁移
+    let id: String
+    /// 设置页里给用户看的名字
+    let title: String
+    let formFactor: FfiFormFactor
+    let scene: HeroScene
+}
+
+/// 造型目录与解析。品牌/型号判断都收在这里，弹窗卡片只拿解析结果，不写品牌分支。
+///
+/// 解析优先级（命中即停）：
+/// 1. 用户在设置里为这台设备手动选的造型
+/// 2. 核心层下发的 `animationPath`（目前一直是 nil，按造型 id 解释，留给声明式插件以后直接指定）
+/// 3. `(brand, modelId)` 精确表
+/// 4. 品牌 / 设备名关键词
+/// 5. 按形态兜底
+///
+/// 任何一步给出的造型和设备形态（入耳 / 头戴）对不上，都会跳过。
+enum HeadphoneVisualCatalog {
+    static let xiaomiWhite = HeadphoneVisualProfile(
+        id: "xiaomi_white", title: "小米 · 陶瓷白", formFactor: .twsWithCase, scene: .earbudsCase(.xiaomiWhite)
+    )
+    static let xiaomiBlack = HeadphoneVisualProfile(
+        id: "xiaomi_black", title: "小米 · 曜石黑", formFactor: .twsWithCase, scene: .earbudsCase(.xiaomiBlack)
+    )
+    static let airPodsPro = HeadphoneVisualProfile(
+        id: "airpods_pro", title: "AirPods Pro", formFactor: .twsWithCase, scene: .earbudsCase(.airPodsPro)
+    )
+    static let airPodsMaxMidnight = HeadphoneVisualProfile(
+        id: "airpods_max_midnight", title: "AirPods Max · 午夜色", formFactor: .overEarSingle, scene: .overEar(.airPodsMaxMidnight)
+    )
+    static let airPodsMaxSilver = HeadphoneVisualProfile(
+        id: "airpods_max_silver", title: "AirPods Max · 银色", formFactor: .overEarSingle, scene: .overEar(.airPodsMaxSilver)
+    )
+    static let beatsSandstone = HeadphoneVisualProfile(
+        id: "beats_sandstone", title: "Beats Studio Pro · 砂岩米", formFactor: .overEarSingle, scene: .overEar(.beatsSandstone)
+    )
+    static let beatsBlack = HeadphoneVisualProfile(
+        id: "beats_black", title: "Beats Studio Pro · 曜石黑", formFactor: .overEarSingle, scene: .overEar(.beatsBlack)
+    )
+
+    static let all: [HeadphoneVisualProfile] = [
+        xiaomiWhite, xiaomiBlack, airPodsPro,
+        airPodsMaxSilver, airPodsMaxMidnight, beatsSandstone, beatsBlack
+    ]
+
+    /// 精确型号表，key 为 "brand|modelId"（品牌小写，型号按核心层格式如 0x506C）
+    private static let modelTable: [String: String] = [
+        "xiaomi|0x506C": xiaomiWhite.id,   // Redmi Buds 5 Pro
+        "apple|0x0E20": airPodsPro.id,     // AirPods Pro
+        "apple|0x1420": airPodsPro.id,     // AirPods Pro 2
+        "apple|0x2420": airPodsPro.id,     // AirPods Pro 2 (USB-C)
+        // 头戴式的广播里没有颜色，先按官方首发色给默认值，其他颜色在设置里手动选
+        "apple|0x0A20": airPodsMaxSilver.id,   // AirPods Max
+        "apple|0x1720": beatsSandstone.id,     // Beats Studio Pro
+    ]
+
+    /// 设备名里带这些词，说明是深色款
+    private static let darkKeywords = ["black", "midnight", "space gray", "space grey", "graphite", "黑", "午夜", "深空灰"]
+
+    static func profile(id: String) -> HeadphoneVisualProfile? {
+        all.first { $0.id == id }
+    }
+
+    /// 某个形态下可选的造型，设置页用
+    static func profiles(for formFactor: FfiFormFactor) -> [HeadphoneVisualProfile] {
+        all.filter { $0.formFactor == formFactor }
+    }
+
+    static func resolve(device: FfiHeadphoneState, overrideId: String?) -> HeadphoneVisualProfile {
+        let form = device.capabilities.formFactor
+
+        func matching(_ id: String?) -> HeadphoneVisualProfile? {
+            guard let id, let p = profile(id: id), p.formFactor == form else { return nil }
+            return p
+        }
+
+        if let p = matching(overrideId) { return p }
+        if let p = matching(device.animationPath) { return p }
+
+        let brand = device.brand.lowercased()
+        if let modelId = device.modelId, let p = matching(modelTable["\(brand)|\(modelId)"]) {
+            return p
+        }
+
+        let name = device.name.lowercased()
+
+        if form == .overEarSingle {
+            let dark = Self.darkKeywords.contains { name.contains($0) }
+            if name.contains("airpods max") { return dark ? airPodsMaxMidnight : airPodsMaxSilver }
+            if brand == "apple" || name.contains("beats") || name.contains("studio pro") {
+                return dark ? beatsBlack : beatsSandstone
+            }
+            // 其他品牌的头戴式：先用没有品牌标识的曜石黑弧梁造型，换色或换款在设置里手动选
+            return beatsBlack
+        }
+
+        // 关键词兜底：AirPods 系列和 Beats 入耳款先用 AirPods Pro 造型，最接近
+        if brand == "apple" || name.contains("airpods") {
+            return airPodsPro
+        }
+        // 小米 / Redmi 和其他品牌都先用陶瓷白；黑色款由用户在设置里手动选
+        return xiaomiWhite
+    }
+}
+
+extension FfiAncMode {
+    /// 映射到主视觉声场：自适应和自定义预设都算降噪的一种
+    var heroAuraMode: HeroAuraMode {
+        switch self {
+        case .off: return .off
+        case .transparency: return .transparency
+        case .noiseCancellation, .adaptive, .custom: return .anc
+        }
+    }
+}

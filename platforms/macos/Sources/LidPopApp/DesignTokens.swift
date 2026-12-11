@@ -9,8 +9,6 @@ enum LidPopMotion {
     static let springEntrance = Animation.spring(response: 0.48, dampingFraction: 0.80)
     /// 降噪分段滑块、盒盖掀开、设备卡片展开
     static let springSnappy = Animation.spring(response: 0.34, dampingFraction: 0.72)
-    /// 点击耳机 360° 翻转展示
-    static let springFlip3D = Animation.spring(response: 0.85, dampingFraction: 0.82)
     /// 弹窗超时或手动关闭收起
     static let easeExit = Animation.easeIn(duration: 0.22)
     /// 实时 RSSI 信号条阻尼

@@ -99,11 +99,6 @@ final class ActivePopupModel: ObservableObject {
     @Published var isPresented: Bool = false
     /// 每次全新弹出递增，用于触发 0–1100ms 3D 开盖动画（设备字段刷新不递增）
     @Published var appearanceToken: Int = 0
-    @Published var isHoveredForParallax: Bool = false
-    /// 归一化悬停坐标 [-0.5, 0.5]，用于驱动 3D 视差倾斜与镜面高光
-    @Published var hoverNormalizedPoint: CGPoint = .zero
-    /// 仅用于无真实设备时的纯预览模拟输出切换体验
-    @Published var previewIsDefaultOutput: Bool = true
 
     let countdown = PopupCountdownModel()
 
@@ -114,8 +109,6 @@ final class ActivePopupModel: ObservableObject {
     func prepareForShow(device: FfiHeadphoneState) {
         self.device = device
         self.isPresented = false
-        self.isHoveredForParallax = false
-        self.hoverNormalizedPoint = .zero
     }
 
     func beginPresentation(device: FfiHeadphoneState? = nil, autoDismissSecs: Int, onTimeout: @escaping (String) -> Void) {
@@ -134,15 +127,12 @@ final class ActivePopupModel: ObservableObject {
     func stopAndHide() {
         countdown.stop()
         isPresented = false
-        isHoveredForParallax = false
-        hoverNormalizedPoint = .zero
     }
 }
 
 /// 支持非激活面板鼠标悬停与坐标追踪的毛玻璃底板
 final class TrackingVisualEffectView: NSVisualEffectView {
     var onHoverChanged: ((Bool) -> Void)?
-    var onMouseMoved: ((CGPoint) -> Void)?
     private var trackingArea: NSTrackingArea?
 
     override func updateTrackingAreas() {
@@ -152,7 +142,6 @@ final class TrackingVisualEffectView: NSVisualEffectView {
         }
         let options: NSTrackingArea.Options = [
             .mouseEnteredAndExited,
-            .mouseMoved,
             .activeAlways,
             .inVisibleRect
         ]
@@ -164,27 +153,11 @@ final class TrackingVisualEffectView: NSVisualEffectView {
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
         onHoverChanged?(true)
-        updateNormalizedPoint(with: event)
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
-        updateNormalizedPoint(with: event)
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
         onHoverChanged?(false)
-        onMouseMoved?(.zero)
-    }
-
-    private func updateNormalizedPoint(with event: NSEvent) {
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let loc = convert(event.locationInWindow, from: nil)
-        let nx = max(-0.5, min(0.5, (loc.x / bounds.width) - 0.5))
-        // AppKit 坐标原点在左下，转换为上正下负的视图归一化坐标
-        let ny = max(-0.5, min(0.5, 0.5 - (loc.y / bounds.height)))
-        onMouseMoved?(CGPoint(x: nx, y: ny))
     }
 }
 
@@ -266,12 +239,6 @@ final class PopupWindowController {
             blur.onHoverChanged = { [weak model] hovered in
                 Task { @MainActor in
                     model?.countdown.isHovered = hovered
-                    model?.isHoveredForParallax = hovered
-                }
-            }
-            blur.onMouseMoved = { [weak model] point in
-                Task { @MainActor in
-                    model?.hoverNormalizedPoint = point
                 }
             }
 
@@ -330,17 +297,6 @@ final class PopupWindowController {
         guard currentDeviceId == device.id, let panel, panel.isVisible, let model = popupModel else { return }
         model.updateDevice(device)
         adjustPanelHeightIfNeeded(animated: true)
-    }
-
-    func updatePreviewNoiseMode(_ mode: FfiAncMode) {
-        guard let model = popupModel else { return }
-        var d = model.device
-        d.noiseControl = FfiNoiseControlState(mode: mode, level: nil, activeToggles: [])
-        model.updateDevice(d)
-    }
-
-    func togglePreviewOutput() {
-        popupModel?.previewIsDefaultOutput.toggle()
     }
 
     func shouldDeferTimeoutDismiss(for deviceId: String) -> Bool {

@@ -18,7 +18,6 @@ final class SettingsWindowController {
         let host = NSHostingController(rootView: view)
         let w = NSWindow(contentViewController: host)
         w.title = "LidPop 设置与校准"
-        w.setContentSize(NSSize(width: 680, height: 590))
         w.styleMask = [.titled, .closable, .miniaturizable]
         w.center()
         w.isReleasedWhenClosed = false
@@ -104,7 +103,9 @@ struct SettingsView: View {
             .modifier(FocusRingHiddenModifier())
         }
         .padding(18)
-        .frame(width: 680, height: 590)
+        // 高度交给内容决定，增删一行设置项窗口会跟着变，不会留空白
+        .frame(width: 680)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             state.refreshLaunchAtLogin()
             loadFromRuntime()
@@ -439,13 +440,13 @@ struct SettingsView: View {
 
             Spacer(minLength: 4)
 
-            let managerCount = state.bindings.count + state.ignoredDeviceIds.count
+            let managerCount = state.bindings.count + state.ignoredDeviceIds.count + state.heroProfileOverrides.count
             Button {
                 state.showDeviceManagerSheet = true
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "link")
-                    Text(managerCount > 0 ? "绑定与忽略 (\(managerCount))" : "绑定与忽略")
+                    Text(managerCount > 0 ? "设备管理 (\(managerCount))" : "设备管理")
                 }
                 .font(.system(size: 11.5, weight: .medium))
                 .lineLimit(1)
@@ -650,11 +651,20 @@ private struct DeviceManagerSheet: View {
     @Binding var selectedNearbyId: String
     @Binding var selectedPairedAddr: String
     @Environment(\.dismiss) private var dismiss
+    @State private var appearanceDeviceId: String = ""
+
+    private var appearanceDevice: FfiHeadphoneState? {
+        state.sortedNearbyDevices.first { $0.id == appearanceDeviceId }
+    }
+
+    private func displayName(_ d: FfiHeadphoneState) -> String {
+        state.matchedPaired(for: d)?.name ?? d.name
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("设备绑定与忽略列表")
+                Text("设备绑定、外观与忽略")
                     .font(.system(size: 15, weight: .semibold))
                 Spacer()
                 Button("完成") {
@@ -721,6 +731,10 @@ private struct DeviceManagerSheet: View {
 
             Divider()
 
+            appearanceSection
+
+            Divider()
+
             // 已忽略的陌生设备黑名单
             VStack(alignment: .leading, spacing: 8) {
                 Text("已忽略设备 (\(state.ignoredDeviceIds.count))")
@@ -759,6 +773,79 @@ private struct DeviceManagerSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 500, height: 390)
+        .frame(width: 500, height: 540)
+    }
+
+    // MARK: 耳机外观
+
+    /// 蓝牙广播里拿不到颜色等外观信息时，让用户手动指定弹窗里显示哪套造型
+    private var appearanceSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("耳机外观（广播里没有颜色信息时，可手动指定弹窗里的造型）")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            HStack {
+                Picker("广播设备", selection: $appearanceDeviceId) {
+                    Text("选择广播设备…").tag("")
+                    ForEach(state.sortedNearbyDevices, id: \.id) { d in
+                        Text(displayName(d)).tag(d.id)
+                    }
+                }
+                Picker(
+                    "外观",
+                    selection: Binding<String>(
+                        get: { state.heroProfileOverrides[appearanceDeviceId] ?? "" },
+                        set: { newId in
+                            guard let d = appearanceDevice else { return }
+                            state.setHeroProfileOverride(
+                                deviceId: d.id,
+                                name: displayName(d),
+                                profileId: newId.isEmpty ? nil : newId
+                            )
+                        }
+                    )
+                ) {
+                    if let d = appearanceDevice {
+                        let auto = HeadphoneVisualCatalog.resolve(device: d, overrideId: nil)
+                        Text("自动识别（\(auto.title)）").tag("")
+                        ForEach(HeadphoneVisualCatalog.profiles(for: d.capabilities.formFactor)) { p in
+                            Text(p.title).tag(p.id)
+                        }
+                    } else {
+                        Text("自动识别").tag("")
+                    }
+                }
+                .disabled(appearanceDevice == nil)
+            }
+
+            if !state.heroProfileOverrides.isEmpty {
+                ScrollView {
+                    VStack(spacing: 5) {
+                        ForEach(state.heroProfileOverrides.keys.sorted(), id: \.self) { devId in
+                            let profileId = state.heroProfileOverrides[devId] ?? ""
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(state.heroProfileOverrideNames[devId] ?? devId)
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text("\(HeadphoneVisualCatalog.profile(id: profileId)?.title ?? profileId) · \(devId)")
+                                        .font(.system(size: 10).monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button("恢复自动") {
+                                    state.setHeroProfileOverride(deviceId: devId, name: "", profileId: nil)
+                                }
+                                .controlSize(.mini)
+                            }
+                            .padding(6)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                    }
+                }
+                .frame(maxHeight: 80)
+            }
+        }
     }
 }
