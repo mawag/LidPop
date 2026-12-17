@@ -98,13 +98,13 @@
 
 /* 设置与校准 */
 "settings.window.title" = "LidPop Settings & Calibration";
-"settings.footer.default_hint" = "Changes take effect immediately after saving without restart";
+"settings.footer.default_hint" = "Changes apply immediately on save";
 "settings.footer.restored_defaults" = "Defaults restored (click Save to apply)";
 "settings.footer.save_failed_mac" = "Save failed: check the Bluetooth MAC address format";
 "settings.footer.launch_login_failed" = "Launch at Login failed: %@";
 "settings.footer.restore_defaults" = "Restore Defaults";
 "settings.monitor.title" = "Live Nearby Signal Monitor";
-"settings.monitor.subtitle" = "(Drag thresholds below to preview zones)";
+"settings.monitor.subtitle" = "Drag thresholds below to preview trigger zones";
 "settings.monitor.fast_badge" = "Fast ≥ %d";
 "settings.monitor.normal_badge" = "Normal ≥ %d";
 "settings.monitor.pause" = "Pause";

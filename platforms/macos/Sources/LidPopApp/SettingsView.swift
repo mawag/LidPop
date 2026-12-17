@@ -94,11 +94,12 @@ struct SettingsView: View {
             // 上半区：实时附近信号监测（分区可视化）
             signalMonitorCard
 
-            // 下半区：双栏卡片化参数布局
+            // 下半区：双栏卡片化参数布局（使左右两张卡片等高对齐）
             HStack(alignment: .top, spacing: 14) {
                 thresholdPolicyCard
                 rhythmAndDisplayCard
             }
+            .fixedSize(horizontal: false, vertical: true)
 
             // 轻量偏好与管理入口行
             preferencesStrip
@@ -113,8 +114,7 @@ struct SettingsView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(saveBanner.isError ? LidPopPalette.batteryRed : .secondary)
                     .lineLimit(2)
-
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button(L10n.t("settings.footer.restore_defaults")) {
                     fastRssi = -46
@@ -127,6 +127,7 @@ struct SettingsView: View {
                     saveBanner = .restoredDefaults
                 }
                 .controlSize(.regular)
+                .fixedSize()
 
                 Button(L10n.t("common.save")) {
                     // 失败时留在窗口里，让底部红字提示能被看到
@@ -136,12 +137,13 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
+                .fixedSize()
             }
             .modifier(FocusRingHiddenModifier())
         }
         .padding(18)
         // 高度交给内容决定，增删一行设置项窗口会跟着变，不会留空白
-        .frame(width: 680)
+        .frame(width: 720)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             state.refreshLaunchAtLogin()
@@ -166,26 +168,35 @@ struct SettingsView: View {
 
     private var signalMonitorCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(isMonitorPaused ? LidPopPalette.batteryAmber : LidPopPalette.batteryGreen)
-                    .frame(width: 7, height: 7)
-                Text(L10n.t("settings.monitor.title"))
-                    .font(.system(size: 13, weight: .semibold))
-                Text(L10n.t("settings.monitor.subtitle"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(isMonitorPaused ? LidPopPalette.batteryAmber : LidPopPalette.batteryGreen)
+                            .frame(width: 7, height: 7)
+                        Text(L10n.t("settings.monitor.title"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    Text(L10n.t("settings.monitor.subtitle"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 HStack(spacing: 10) {
                     Label(L10n.f("settings.monitor.fast_badge", fastRssi), systemImage: "circle.fill")
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(LidPopPalette.batteryGreen)
+                        .lineLimit(1)
+                        .fixedSize()
                     Label(L10n.f("settings.monitor.normal_badge", normalRssi), systemImage: "circle.fill")
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
 
                 Button(isMonitorPaused ? L10n.t("settings.monitor.resume") : L10n.t("settings.monitor.pause")) {
@@ -195,6 +206,8 @@ struct SettingsView: View {
                     isMonitorPaused.toggle()
                 }
                 .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+                .fixedSize()
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -221,7 +234,7 @@ struct SettingsView: View {
                             HStack(spacing: 10) {
                                 Text(dev.name)
                                     .font(.system(size: 12, weight: .medium))
-                                    .frame(width: 140, alignment: .leading)
+                                    .frame(width: 160, alignment: .leading)
                                     .lineLimit(1)
 
                                 // 信号条 + 两条阈值参考竖线
@@ -247,6 +260,7 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    .padding(.trailing, 10)
                 }
                 .frame(height: 116)
             }
@@ -336,7 +350,7 @@ struct SettingsView: View {
             )
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -392,7 +406,7 @@ struct SettingsView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 148)
+                .frame(width: 164)
                 .onChange(of: screenMode) { newMode in
                     PopupScreenMode.current = newMode
                 }
@@ -405,11 +419,11 @@ struct SettingsView: View {
                 TextField(L10n.t("settings.rhythm.host_mac.placeholder"), text: $hostMac)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11.5).monospaced())
-                    .frame(width: 148)
+                    .frame(width: 164)
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -422,7 +436,7 @@ struct SettingsView: View {
 
     private var preferencesStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 HStack(spacing: 5) {
                     Text(L10n.t("settings.prefs.menu_bar"))
                         .font(.system(size: 11.5))
@@ -760,7 +774,7 @@ private struct DeviceManagerSheet: View {
             ignoredCard
         }
         .padding(18)
-        .frame(width: 540)
+        .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
         .modifier(FocusRingHiddenModifier())
         .onAppear {

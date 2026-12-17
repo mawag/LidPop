@@ -98,13 +98,13 @@
 
 /* 设置与校准 */
 "settings.window.title" = "LidPop 设置与校准";
-"settings.footer.default_hint" = "参数保存后即时生效，无需重启 LidPop";
+"settings.footer.default_hint" = "保存后即时生效，无需重启";
 "settings.footer.restored_defaults" = "已恢复默认参数（点击「保存」生效）";
 "settings.footer.save_failed_mac" = "保存失败，请检查 MAC 地址格式";
 "settings.footer.launch_login_failed" = "开机自启设置失败：%@";
 "settings.footer.restore_defaults" = "恢复默认";
 "settings.monitor.title" = "实时附近信号监测";
-"settings.monitor.subtitle" = "(拖动下方阈值可实时预览分区)";
+"settings.monitor.subtitle" = "拖动下方阈值可实时预览触发分区";
 "settings.monitor.fast_badge" = "快弹区 ≥ %d";
 "settings.monitor.normal_badge" = "普通区 ≥ %d";
 "settings.monitor.pause" = "暂停";
