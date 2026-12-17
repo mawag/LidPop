@@ -105,9 +105,14 @@ struct SettingsView: View {
                 )
             }
             .fixedSize(horizontal: false, vertical: true)
+            // L10n 读的是静态变量，SwiftUI 感知不到语言变化：只持有 @Binding 的子卡片会被跳过重算，
+            // macOS 下拉框在选中值不变时也不刷新标题。切语言时整块重建，草稿参数存在本视图的 @State 里不受影响。
+            // 别把 id 挪到最外层，那里的 onAppear 会重新 loadFromRuntime，覆盖未保存的修改。
+            .id(state.appLanguage)
 
-            // 轻量偏好与管理入口行
+            // 轻量偏好与管理入口行，理由同上
             SettingsPreferencesStrip(state: state)
+                .id(state.appLanguage)
 
             Spacer(minLength: 0)
 

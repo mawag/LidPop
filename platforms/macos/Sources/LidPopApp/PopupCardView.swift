@@ -245,7 +245,8 @@ struct PopupCardView: View {
                 percent: device.battery.single,
                 charging: device.battery.chargingSingle,
                 isPresented: model.isPresented,
-                reduceMotion: reduceMotion
+                reduceMotion: reduceMotion,
+                language: state.appLanguage
             )
         } else {
             let wear = device.wear
@@ -488,6 +489,7 @@ private struct OverEarBatteryWideCard: View {
     let charging: Bool
     let isPresented: Bool
     let reduceMotion: Bool
+    let language: AppLanguage
 
     private var targetProgress: CGFloat {
         guard let p = percent else { return 0 }
@@ -504,6 +506,7 @@ private struct OverEarBatteryWideCard: View {
     }
 
     var body: some View {
+        let _ = language
         HStack(spacing: 14) {
             ZStack {
                 Circle()
