@@ -4,10 +4,14 @@ import LidPopFFI
 struct HeadphoneVisualProfile: Identifiable, Equatable {
     /// 稳定 id，会写进用户偏好，改名要做迁移
     let id: String
-    /// 设置页里给用户看的名字
-    let title: String
+    /// 设置页里给用户看的名字本地化 key
+    let titleKey: String
     let formFactor: FfiFormFactor
     let scene: HeroScene
+
+    var title: String {
+        L10n.t(titleKey)
+    }
 }
 
 /// 造型目录与解析。品牌/型号判断都收在这里，弹窗卡片只拿解析结果，不写品牌分支。
@@ -22,25 +26,25 @@ struct HeadphoneVisualProfile: Identifiable, Equatable {
 /// 任何一步给出的造型和设备形态（入耳 / 头戴）对不上，都会跳过。
 enum HeadphoneVisualCatalog {
     static let xiaomiWhite = HeadphoneVisualProfile(
-        id: "xiaomi_white", title: "小米 · 陶瓷白", formFactor: .twsWithCase, scene: .earbudsCase(.xiaomiWhite)
+        id: "xiaomi_white", titleKey: "visual.profile.xiaomi_white", formFactor: .twsWithCase, scene: .earbudsCase(.xiaomiWhite)
     )
     static let xiaomiBlack = HeadphoneVisualProfile(
-        id: "xiaomi_black", title: "小米 · 曜石黑", formFactor: .twsWithCase, scene: .earbudsCase(.xiaomiBlack)
+        id: "xiaomi_black", titleKey: "visual.profile.xiaomi_black", formFactor: .twsWithCase, scene: .earbudsCase(.xiaomiBlack)
     )
     static let airPodsPro = HeadphoneVisualProfile(
-        id: "airpods_pro", title: "AirPods Pro", formFactor: .twsWithCase, scene: .earbudsCase(.airPodsPro)
+        id: "airpods_pro", titleKey: "visual.profile.airpods_pro", formFactor: .twsWithCase, scene: .earbudsCase(.airPodsPro)
     )
     static let airPodsMaxMidnight = HeadphoneVisualProfile(
-        id: "airpods_max_midnight", title: "AirPods Max · 午夜色", formFactor: .overEarSingle, scene: .overEar(.airPodsMaxMidnight)
+        id: "airpods_max_midnight", titleKey: "visual.profile.airpods_max_midnight", formFactor: .overEarSingle, scene: .overEar(.airPodsMaxMidnight)
     )
     static let airPodsMaxSilver = HeadphoneVisualProfile(
-        id: "airpods_max_silver", title: "AirPods Max · 银色", formFactor: .overEarSingle, scene: .overEar(.airPodsMaxSilver)
+        id: "airpods_max_silver", titleKey: "visual.profile.airpods_max_silver", formFactor: .overEarSingle, scene: .overEar(.airPodsMaxSilver)
     )
     static let beatsSandstone = HeadphoneVisualProfile(
-        id: "beats_sandstone", title: "Beats Studio Pro · 砂岩米", formFactor: .overEarSingle, scene: .overEar(.beatsSandstone)
+        id: "beats_sandstone", titleKey: "visual.profile.beats_sandstone", formFactor: .overEarSingle, scene: .overEar(.beatsSandstone)
     )
     static let beatsBlack = HeadphoneVisualProfile(
-        id: "beats_black", title: "Beats Studio Pro · 曜石黑", formFactor: .overEarSingle, scene: .overEar(.beatsBlack)
+        id: "beats_black", titleKey: "visual.profile.beats_black", formFactor: .overEarSingle, scene: .overEar(.beatsBlack)
     )
 
     static let all: [HeadphoneVisualProfile] = [
@@ -60,7 +64,7 @@ enum HeadphoneVisualCatalog {
     ]
 
     /// 设备名里带这些词，说明是深色款
-    private static let darkKeywords = ["black", "midnight", "space gray", "space grey", "graphite", "黑", "午夜", "深空灰"]
+    private static let darkKeywords = ["black", "midnight", "space gray", "space grey", "graphite", "黑", "午夜", "深空灰"] // i18n-ignore
 
     static func profile(id: String) -> HeadphoneVisualProfile? {
         all.first { $0.id == id }

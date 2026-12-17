@@ -87,7 +87,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         return list.map { d in
             let ids = AppleNativeControlBridge.readDeviceIds(device: d)
             return FfiPairedDevice(
-                name: d.name ?? "(无名设备)",
+                name: d.name ?? "",
                 address: (d.addressString ?? "").lowercased().replacingOccurrences(of: "-", with: ":"),
                 connected: d.isConnected(),
                 vendorId: ids.vendorId,
@@ -98,7 +98,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
 
     public func connectClassic(address: String) throws {
         guard let device = findDevice(byAddress: address) else {
-            throw FfiError.DeviceNotFound(msg: "未在已配对列表中找到: \(address)")
+            throw FfiError.DeviceNotPaired(name: address)
         }
         if device.isConnected() {
             LidPopLogger.debug("BT", "设备已连接，跳过 openConnection: \(address)")
@@ -107,7 +107,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         LidPopLogger.info("BT", "发起经典蓝牙连接: \(address)")
         let r = device.openConnection()
         if r != kIOReturnSuccess {
-            throw FfiError.Platform(msg: "经典蓝牙连接失败: 0x\(String(UInt32(bitPattern: r), radix: 16))")
+            throw FfiError.Platform(msg: "IOBluetooth openConnection failed: 0x\(String(UInt32(bitPattern: r), radix: 16))")
         }
     }
 
@@ -118,15 +118,15 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
     ) throws -> UInt64 {
         // 必须在后台线程等待 RunLoop 回调，防止主线程调用时自己把自己卡死
         if Thread.isMainThread {
-            throw FfiError.Platform(msg: "openChannel 必须在后台线程调用，不能阻塞主线程")
+            throw FfiError.Platform(msg: "openChannel must be called on a background thread")
         }
         guard let device = findDevice(byAddress: address) else {
-            throw FfiError.DeviceNotFound(msg: "未在已配对列表中找到: \(address)")
+            throw FfiError.DeviceNotPaired(name: address)
         }
         if !device.isConnected() {
             let r = device.openConnection()
             if r != kIOReturnSuccess {
-                throw FfiError.ChannelOpenFailed(msg: "设备未连接且自动建链失败: 0x\(String(UInt32(bitPattern: r), radix: 16))")
+                throw FfiError.ChannelOpenFailed(msg: "openConnection failed: 0x\(String(UInt32(bitPattern: r), radix: 16))")
             }
         }
 
@@ -151,7 +151,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
             isL2cap = false
             guard let chId = resolveRfcommChannel(device: device, serviceUuid: serviceUuid, fallback: fallbackChannel) else {
                 LidPopLogger.error("BT", "RFCOMM 未找到通道: addr=\(address) uuid=\(serviceUuid)")
-                throw FfiError.ChannelOpenFailed(msg: "SDP 未找到匹配通道且没有兜底通道号")
+                throw FfiError.ChannelOpenFailed(msg: "No RFCOMM channel matched in SDP and no fallback configured")
             }
             LidPopLogger.debug("BT", "打开 RFCOMM: addr=\(address) ch=\(chId) uuid=\(serviceUuid)")
             DispatchQueue.main.sync {
@@ -161,27 +161,24 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
                 }
             }
         case .none, .bleGatt:
-            throw FfiError.Unsupported(msg: "该传输类型不走经典蓝牙通道")
+            throw FfiError.Unsupported(msg: "Transport does not use classic Bluetooth channels")
         }
 
         if initResult != kIOReturnSuccess {
             LidPopLogger.error("BT", "异步打开直接返回失败: 0x\(String(UInt32(bitPattern: initResult), radix: 16))")
-            throw FfiError.ChannelOpenFailed(msg: "发起异步打开失败: 0x\(String(UInt32(bitPattern: initResult), radix: 16))")
+            throw FfiError.ChannelOpenFailed(msg: "Async channel open failed: 0x\(String(UInt32(bitPattern: initResult), radix: 16))")
         }
 
         // 最长等 5 秒 openComplete（和 Phase 0 实测一致）
         let waitRes = delegate.openSemaphore.wait(timeout: .now() + 5.0)
         if waitRes == .timedOut {
             LidPopLogger.error("BT", "等待 openComplete 超时（5s）: addr=\(address) isL2cap=\(isL2cap)")
-            let hint = isL2cap
-                ? "等待 L2CAP 通道超时（5s），可能被系统音频服务占用"
-                : "通道打开超时（5s）：耳机可能正连着手机（双连会占用控制通道），请断开手机蓝牙或单连本机后重试"
-            throw FfiError.ChannelOpenFailed(msg: hint)
+            throw FfiError.ChannelTimeoutBusy(isL2cap: isL2cap)
         }
         guard delegate.openStatus == kIOReturnSuccess else {
             let code = delegate.openStatus ?? kIOReturnError
             LidPopLogger.error("BT", "openComplete 失败: 0x\(String(UInt32(bitPattern: code), radix: 16))")
-            throw FfiError.ChannelOpenFailed(msg: "通道打开失败: 0x\(String(UInt32(bitPattern: code), radix: 16))")
+            throw FfiError.ChannelOpenFailed(msg: "Channel open failed: 0x\(String(UInt32(bitPattern: code), radix: 16))")
         }
         LidPopLogger.debug("BT", "通道打开成功: addr=\(address)")
 
@@ -191,7 +188,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         } else if !isL2cap, let ch = delegate.rfcomm ?? rawRfcomm {
             handle = .rfcomm(ch)
         } else {
-            throw FfiError.ChannelOpenFailed(msg: "通道句柄为空")
+            throw FfiError.ChannelOpenFailed(msg: "Channel handle is nil")
         }
 
         lock.lock()
@@ -213,7 +210,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         let entry = channels[channelId]
         lock.unlock()
         guard let entry else {
-            throw FfiError.Platform(msg: "通道已关闭或不存在: \(channelId)")
+            throw FfiError.Platform(msg: "Channel closed or missing: \(channelId)")
         }
         LidPopLogger.debug("BT TX", "chId=\(channelId) 发送 \(data.count) 字节: \(data.map { String(format: "%02x", $0) }.joined())")
         var bytes = [UInt8](data)
@@ -227,7 +224,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
             }
         }
         if r != kIOReturnSuccess {
-            throw FfiError.Platform(msg: "写入通道失败: 0x\(String(UInt32(bitPattern: r), radix: 16))")
+            throw FfiError.Platform(msg: "Channel write failed: 0x\(String(UInt32(bitPattern: r), radix: 16))")
         }
     }
 

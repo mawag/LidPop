@@ -8,17 +8,31 @@ use lidpop_core::store::DeviceBinding;
 
 #[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
-    #[error("运行时错误: {msg}")]
+    #[error("Runtime error: {msg}")]
     Runtime { msg: String },
-    #[error("配置错误: {msg}")]
+    #[error("Config error: {msg}")]
     Config { msg: String },
-    #[error("设备未找到: {msg}")]
+    #[error("Device not found: {msg}")]
     DeviceNotFound { msg: String },
-    #[error("通道打开失败: {msg}")]
+    #[error("Multiple paired devices matched: {name}")]
+    AmbiguousDevice { name: String },
+    #[error("Device is not paired: {name}")]
+    DeviceNotPaired { name: String },
+    #[error("Device is not connected: {address}")]
+    DeviceDisconnected { address: String },
+    #[error("Audio output endpoint not found: {hint}")]
+    AudioEndpointNotFound { hint: String },
+    #[error("Channel open timed out (l2cap={is_l2cap})")]
+    ChannelTimeoutBusy { is_l2cap: bool },
+    #[error("Channel open failed: {msg}")]
     ChannelOpenFailed { msg: String },
-    #[error("不支持的操作: {msg}")]
+    #[error("Native control unavailable: {reason}")]
+    NativeControlUnavailable { reason: String },
+    #[error("Invalid MAC address: {value}")]
+    InvalidMacAddress { value: String },
+    #[error("Unsupported operation: {msg}")]
     Unsupported { msg: String },
-    #[error("平台错误: {msg}")]
+    #[error("Platform error: {msg}")]
     Platform { msg: String },
 }
 
@@ -27,7 +41,11 @@ impl From<HalError> for FfiError {
         match e {
             HalError::Unsupported => Self::Unsupported { msg: e.to_string() },
             HalError::DeviceNotFound(m) => Self::DeviceNotFound { msg: m },
+            HalError::DeviceDisconnected(address) => Self::DeviceDisconnected { address },
+            HalError::AudioEndpointNotFound(hint) => Self::AudioEndpointNotFound { hint },
+            HalError::ChannelTimeoutBusy { is_l2cap } => Self::ChannelTimeoutBusy { is_l2cap },
             HalError::ChannelOpenFailed(m) => Self::ChannelOpenFailed { msg: m },
+            HalError::NativeControlUnavailable(reason) => Self::NativeControlUnavailable { reason },
             HalError::ChannelClosed | HalError::Platform(_) => {
                 Self::Platform { msg: e.to_string() }
             }
@@ -40,7 +58,14 @@ impl From<FfiError> for HalError {
         match e {
             FfiError::Unsupported { .. } => HalError::Unsupported,
             FfiError::DeviceNotFound { msg } => HalError::DeviceNotFound(msg),
+            FfiError::DeviceNotPaired { name } => HalError::DeviceNotFound(name),
+            FfiError::DeviceDisconnected { address } => HalError::DeviceDisconnected(address),
+            FfiError::AudioEndpointNotFound { hint } => HalError::AudioEndpointNotFound(hint),
+            FfiError::ChannelTimeoutBusy { is_l2cap } => HalError::ChannelTimeoutBusy { is_l2cap },
             FfiError::ChannelOpenFailed { msg } => HalError::ChannelOpenFailed(msg),
+            FfiError::NativeControlUnavailable { reason } => {
+                HalError::NativeControlUnavailable(reason)
+            }
             other => HalError::Platform(other.to_string()),
         }
     }
@@ -570,11 +595,10 @@ impl TryFrom<FfiAppConfig> for AppConfig {
     type Error = FfiError;
     fn try_from(v: FfiAppConfig) -> Result<Self, Self::Error> {
         let local_host_mac_tail = match v.local_host_mac {
-            Some(ref s) if !s.trim().is_empty() => {
-                Some(parse_mac_tail(s).ok_or_else(|| FfiError::Config {
-                    msg: format!("无法解析本机 MAC: {s}"),
-                })?)
-            }
+            Some(ref s) if !s.trim().is_empty() => Some(
+                parse_mac_tail(s)
+                    .ok_or_else(|| FfiError::InvalidMacAddress { value: s.clone() })?,
+            ),
             _ => None,
         };
         Ok(Self {

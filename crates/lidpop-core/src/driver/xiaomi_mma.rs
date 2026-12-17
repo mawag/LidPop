@@ -508,7 +508,7 @@ impl ControlSession for XiaomiMmaSession {
                     })));
                     if !ok {
                         out.push(DriverOutput::Error(DriverError::Protocol(
-                            "耳机 0x50 鉴权密文校验不匹配".into(),
+                            "Headphone 0x50 auth cipher mismatch".into(),
                         )));
                     }
                 }
@@ -520,7 +520,7 @@ impl ControlSession for XiaomiMmaSession {
                 ) => {
                     if f.payload.len() < 17 {
                         out.push(DriverOutput::Error(DriverError::Protocol(
-                            "耳机 0x50 挑战载荷不足".into(),
+                            "Headphone 0x50 challenge payload too short".into(),
                         )));
                         continue;
                     }
@@ -554,7 +554,7 @@ impl ControlSession for XiaomiMmaSession {
                         out.push(DriverOutput::Ready);
                     } else {
                         out.push(DriverOutput::Error(DriverError::Protocol(format!(
-                            "耳机拒绝对端鉴权: pairResult={pair_res}"
+                            "Headphone rejected peer auth: pairResult={pair_res}"
                         ))));
                     }
                 }

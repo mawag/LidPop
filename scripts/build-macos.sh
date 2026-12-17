@@ -250,6 +250,11 @@ build_app() {
   if [[ -d "$mac_dir/Resources/Skins" ]]; then
     cp -R "$mac_dir/Resources/Skins" "$APP/Contents/Resources/Skins"
   fi
+  for lproj in "$mac_dir"/Resources/*.lproj; do
+    if [[ -d "$lproj" ]]; then
+      cp -R "$lproj" "$APP/Contents/Resources/"
+    fi
+  done
 
   # 从 Cargo.toml 读取统一版本号写入 Info.plist
   local app_version
@@ -299,7 +304,7 @@ build_capture_cli() {
   <key>CFBundleIdentifier</key><string>io.github.mawag.lidpop.capture</string>
   <key>CFBundleName</key><string>lidpop-capture</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>LidPop 采集工具需要蓝牙权限，用于读取耳机服务信息并录制 BLE 广播。</string>
+  <string>LidPop Capture needs Bluetooth access to inspect headphone services and record BLE advertisements. (LidPop 采集工具需要蓝牙权限，用于读取耳机服务信息并录制 BLE 广播。)</string>
 </dict>
 </plist>
 PLIST

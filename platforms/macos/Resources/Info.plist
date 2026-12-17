@@ -2,6 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleIdentifier</key><string>io.github.mawag.lidpop</string>
   <key>CFBundleName</key><string>LidPop</string>
   <key>CFBundleExecutable</key><string>LidPopApp</string>
@@ -11,6 +12,6 @@
   <key>CFBundleVersion</key><string>1</string>
   <key>LSUIElement</key><true/>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>LidPop 需要蓝牙权限，用于监听附近耳机广播并控制已配对耳机的连接与降噪。</string>
+  <string>LidPop needs Bluetooth access to listen for nearby headphone broadcasts and control paired headphone connection and noise cancellation.</string>
 </dict>
 </plist>

@@ -16,9 +16,9 @@ use tokio::task::JoinHandle;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BleError {
-    #[error("蓝牙错误: {0}")]
+    #[error("Bluetooth error: {0}")]
     Btle(#[from] btleplug::Error),
-    #[error("未找到可用的蓝牙适配器")]
+    #[error("No available Bluetooth adapter found")]
     NoAdapter,
 }
 

@@ -71,7 +71,9 @@
 - [ ] **Apple 签名与公证**（搁置，见 D1）：替换现在的 ad-hoc 签名加 `xattr -cr` 方案。决策变更后再启动。
 - [ ] **四个品牌驱动**：华为、三星、索尼、Bose。目前只有 `docs/protocols.md` 里的调研，没有协议实现和回放 fixture。
 - [ ] **Swift 侧自动化测试**：`Package.swift` 里还没有 `testTarget`。
-- [ ] **界面多语言**：SwiftUI 用 String Catalog（`.xcstrings`）做中英双语，目前工程里零本地化字符串。
+- [x] **界面多语言**（2026-12-17）：
+  - **macOS App 一期**：采用标准 `.lproj`（`en.lproj` + `zh-Hans.lproj`，`Localizable.strings` + `InfoPlist.strings`）实现中英双语与设置页应用内实时切换（跟随系统 / 简体中文 / English），未用 `.xcstrings` 以保留纯 Xcode Command Line Tools 的源码编译能力。同步完成内置扬声器 CoreAudio 传输类型识别（摆脱中文设备名依赖）、结构化 `FfiError` 错误语义映射，以及 CI `scripts/check-i18n.py` 自动校验。
+  - **单文件采集 CLI 二期**：`scripts/lidpop-capture.swift` 已完成中英双语化（自动探测 `LIDPOP_LANG` / `LC_ALL` / `LANG` / macOS 系统首选语言，支持 `--lang en|zh` 手动切换），报告 `report.md`、`sanitization-summary.txt` 等同步双语化，保持机器 JSON Schema 100% 不变。
 - [ ] **跨平台壳**：Linux / Windows。`lidpop-core` 已经解耦，但目前只有 `platforms/macos`，`driver/aap.rs` 的 L2CAP 路径也没在真机上跑过。
 
 ## 已定决策
@@ -83,7 +85,7 @@
   - 检查更新只做 GitHub Release 版本比对，不接 Sparkle。
   - P2 的“签名与公证”搁置。
   重新评估的时机：用户量上来后，`xattr -cr` 成为明显的流失点时。
-- **D2（2026-12-10）英文化先做 README，界面多语言放 P2。** README 英文版已完成（PR #2），`docs/` 下的文档暂时保持中文。
+- **D2（2026-12-10）英文化先做 README，界面多语言放 P2（2026-12-17 一期、二期均已完成）。** README 英文版已完成（PR #2）；macOS App（`.lproj` + 应用内切换）与单文件采集工具 `lidpop-capture` 均已补齐中英双语；`docs/` 下的长文档暂保持中文。
 - **D3（2026-12-10）离场静默阈值不低于 15 秒，不再逐设备调参。** 依据是蓝牙广播间隔上限 10.24 秒加一半余量，真机日志里 Beats Studio Pro 戴着时最大间隔 10.2 秒。引擎里取 `max(配置值, 15s)`，旧配置里的 7 秒也不会再踩坑。
   完整的排查过程、数据和遗留问题见 [popup-false-trigger.md](popup-false-trigger.md)。
   遗留：想让"已连本机、一直在用"的设备完全不依赖静默判断，需要用系统连接状态变化当离场事件。独立评审指出两个前提还没验证：一是戴着时系统连接状态会不会抖动（已加 3 秒采样日志收集数据），二是引擎里没法把已配对的蓝牙地址对应到 BLE 设备（Apple 驱动 `classic_mac` 为 None，现有名字匹配改名后失效）。数据采集后再决定要不要做。
@@ -103,3 +105,5 @@
 - 2026-12-10：新增决策 D3（离场静默阈值不低于 15 秒）和排查记录 [popup-false-trigger.md](popup-false-trigger.md)。
 - 2026-12-11：完成 P1「DMG 安装包」，Release 改为 DMG 拖拽安装（Zip 保留）；Homebrew tap 拆成单独一项。
 - 2026-12-11：完成 P1「Universal Binary」，Release 产物同时支持 Apple 芯片和 Intel，文件名改为 `universal`。
+- 2026-12-17：完成 P2「界面多语言（macOS App 一期）」，新增 `en.lproj` / `zh-Hans.lproj` 双语资源、应用内实时语言切换、内置扬声器 CoreAudio 无语言依赖识别、结构化 FFI 错误映射与 `check-i18n.py` CI 门禁。
+- 2026-12-17：完成 P2「界面多语言（单文件采集 CLI 二期）」，`scripts/lidpop-capture.swift` 支持自动语言识别与 `--lang en|zh` 参数切换，`check-i18n.py` 与 CI 同步覆盖双语校验。

@@ -50,7 +50,7 @@ impl AppleModel {
             Self::BeatsStudio3 => "Beats Studio3".into(),
             Self::BeatsSoloPro => "Beats Solo Pro".into(),
             Self::PowerbeatsPro => "Powerbeats Pro".into(),
-            Self::Unknown(id) => format!("未知型号 0x{id:04X}"),
+            Self::Unknown(id) => format!("Unknown Model 0x{id:04X}"),
         }
     }
 
