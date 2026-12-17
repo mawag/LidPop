@@ -70,7 +70,7 @@ struct MenuBarPopoverView: View {
                 Text("LidPop")
                     .font(.system(size: 15, weight: .bold))
                 Circle()
-                    .fill(state.isScanning ? LidPopPalette.batteryGreen : Color.secondary)
+                    .fill(state.isScanningHealthy ? LidPopPalette.batteryGreen : (state.bluetoothAvailability.needsAttention ? LidPopPalette.batteryAmber : Color.secondary))
                     .frame(width: 6, height: 6)
                 Spacer()
                 Text(state.statusMessage)
@@ -120,9 +120,16 @@ struct MenuBarPopoverView: View {
             // 顶部切换条（我的设备 | 附近广播）+ 刷新按钮
             deviceTabHeader
 
-            // 定高内容区：避免切换页签时动态改变高度导致 MenuBarExtra 裁切窗口
-            deviceTabContent
-                .frame(height: listAreaHeight)
+            // 定高内容区：避免切换页签时动态改变高度导致 MenuBarExtra 裁切窗口；
+            // 蓝牙引导卡也放在这块高度里，出现或消失时面板总高不变
+            VStack(spacing: 7) {
+                if state.bluetoothAvailability.needsAttention {
+                    bluetoothGuideCard
+                }
+                deviceTabContent
+                    .frame(maxHeight: .infinity)
+            }
+            .frame(height: listAreaHeight)
 
             // 底部单行最新日志轮播条 + 滑出抽屉入口
             HStack(spacing: 8) {
@@ -179,6 +186,67 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
+    }
+
+    // MARK: - 蓝牙关闭 / 未授权引导
+
+    private var bluetoothGuideCard: some View {
+        let availability = state.bluetoothAvailability
+        let symbol: String = {
+            switch availability {
+            case .unauthorized: return "hand.raised.fill"
+            case .relaunchRequired: return "arrow.clockwise.circle.fill"
+            case .unsupported: return "exclamationmark.triangle.fill"
+            default: return "antenna.radiowaves.left.and.right.slash"
+            }
+        }()
+        return HStack(alignment: .center, spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(LidPopPalette.batteryAmber)
+                .frame(width: 26, height: 26)
+                .background(LidPopPalette.batteryAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(availability.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Text(availability.subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+
+            if availability == .relaunchRequired || !availability.settingsURLs.isEmpty {
+                Button(
+                    availability == .relaunchRequired
+                        ? L10n.t("bluetooth.action.relaunch")
+                        : L10n.t("bluetooth.action.open_settings")
+                ) {
+                    if availability == .relaunchRequired {
+                        state.relaunchApp()
+                    } else {
+                        state.openBluetoothSettings()
+                    }
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .buttonStyle(.plain)
+                .fixedSize()
+            }
+        }
+        .padding(10)
+        .background(LidPopPalette.batteryAmber.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(LidPopPalette.batteryAmber.opacity(0.28), lineWidth: 0.5)
+        )
     }
 
     // MARK: - 设备手风琴卡片
@@ -838,6 +906,7 @@ struct MenuBarPopoverView: View {
         logLevel = LidPopLogger.level
         state.refreshAudioNames()
         state.refreshPaired()
+        state.recheckBluetoothAuthorization()
         expandedAddress = preferredActiveAddress
     }
 }

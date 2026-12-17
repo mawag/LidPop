@@ -107,6 +107,8 @@ final class AppState: ObservableObject {
     @Published var defaultOutputUID: String = ""
     @Published var defaultInputName: String? = nil
     @Published var isScanning: Bool = false
+    /// 系统蓝牙开关与授权状态，菜单栏据此给出引导
+    @Published var bluetoothAvailability: BluetoothAvailability = .unknown
     @Published var statusState: AppStatusState = .initializing
     @Published var logs: [AppLogEntry] = []
     @Published var appLanguage: AppLanguage = AppLanguage.current
@@ -155,6 +157,8 @@ final class AppState: ObservableObject {
     private let skinManager = HeroSkinManager()
     private var runtime: LidPopRuntime?
     private let connectionWatcher = BluetoothConnectionWatcher()
+    private let bluetoothMonitor = BluetoothAvailabilityMonitor()
+    private var isProbingBluetoothAuthorization = false
     private let popupController = PopupWindowController()
     private let settingsController = SettingsWindowController()
     private var errorClearGeneration: UInt64 = 0
@@ -174,7 +178,13 @@ final class AppState: ObservableObject {
     }
 
     var statusMessage: String {
-        statusState.text
+        // 蓝牙不可用时其他状态都没有意义，优先提示这一条
+        bluetoothAvailability.needsAttention ? bluetoothAvailability.title : statusState.text
+    }
+
+    /// 顶栏状态点是否亮绿：扫描任务在跑且系统蓝牙可用
+    var isScanningHealthy: Bool {
+        isScanning && !bluetoothAvailability.needsAttention
     }
 
     init() {
@@ -267,7 +277,7 @@ final class AppState: ObservableObject {
         HeadphoneVisualCatalog.resolve(device: device, overrideId: heroProfileOverrides[device.id])
     }
 
-    /// 结合当前皮肤包解析最终主视觉场景（本地皮肤 → 默认 3D 渲染 → 内置矢量）
+    /// 结合当前皮肤包解析最终主视觉场景（本地皮肤 → 内置矢量）
     func heroScene(for device: FfiHeadphoneState) -> HeroScene {
         _ = skinRevision
         let profile = heroProfile(for: device)
@@ -328,6 +338,11 @@ final class AppState: ObservableObject {
     }
 
     private func setupRuntime() {
+        bluetoothMonitor.start { [weak self] availability in
+            DispatchQueue.main.async {
+                self?.handleBluetoothAvailability(availability)
+            }
+        }
         let listener = ListenerBridge { [weak self] event in
             DispatchQueue.main.async {
                 self?.handleEngineEvent(event)
@@ -362,6 +377,17 @@ final class AppState: ObservableObject {
                     self?.handleNativeListeningModeChanged(address: address, mode: mode)
                 }
             }
+        } catch {
+            statusState = .initFailed(error.localizedDescription)
+            appendLog(level: .error, L10n.f("log.runtime_error", error.localizedDescription))
+        }
+        startScanning()
+    }
+
+    /// 启动 BLE 扫描；失败时保留错误状态，等蓝牙恢复可用后再重试
+    private func startScanning() {
+        guard let rt = runtime, !isScanning else { return }
+        do {
             try rt.start()
             isScanning = true
             statusState = .scanning
@@ -369,6 +395,74 @@ final class AppState: ObservableObject {
         } catch {
             statusState = .initFailed(error.localizedDescription)
             appendLog(level: .error, L10n.f("log.runtime_error", error.localizedDescription))
+        }
+    }
+
+    private func handleBluetoothAvailability(_ availability: BluetoothAvailability) {
+        let previous = bluetoothAvailability
+        guard availability != previous else { return }
+        bluetoothAvailability = availability
+        LidPopLogger.info("APP", "系统蓝牙状态 \(previous) -> \(availability)")
+
+        if availability.needsAttention {
+            appendLog(level: .error, availability.title)
+        } else if availability == .ready {
+            if previous.needsAttention {
+                appendLog(L10n.t("log.bluetooth_restored"))
+            }
+            // 比如启动时没授权导致扫描没起来，授权后在这里补一次；已在扫描时直接跳过
+            startScanning()
+        }
+    }
+
+    /// 点开菜单栏面板时调用：未授权状态下用探针子进程看一眼系统里是不是已经改成允许了。
+    /// 本进程的授权值是启动时缓存的，已允许也只能重启生效，所以这里只负责把提示切成「立即重启」。
+    func recheckBluetoothAuthorization() {
+        guard bluetoothAvailability == .unauthorized, !isProbingBluetoothAuthorization else { return }
+        isProbingBluetoothAuthorization = true
+        BluetoothAvailabilityMonitor.probeAuthorizationInFreshProcess { [weak self] authorization in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isProbingBluetoothAuthorization = false
+                LidPopLogger.debug("APP", "蓝牙授权探针结果=\(authorization.map { String($0.rawValue) } ?? "失败")")
+                guard authorization == .allowedAlways, self.bluetoothAvailability == .unauthorized else { return }
+                self.handleBluetoothAvailability(.relaunchRequired)
+            }
+        }
+    }
+
+    /// 重启 LidPop：交给 LaunchServices 另起一个新实例，起来后再退出当前进程。
+    /// 不用「子进程等退出再 open」：App 退出时系统会把它拉起的子进程一并清掉，脚本根本等不到 open（2026-12-17 实测）。
+    func relaunchApp() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else {
+            // swift run 之类的裸二进制没法自动拉起，只能提示手动重开
+            LidPopLogger.error("APP", "当前不是从 .app 启动，无法自动重启：\(bundleURL.path)")
+            appendLog(level: .error, L10n.t("log.relaunch_unavailable"))
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        // 默认会直接激活正在运行的自己，必须显式要求新实例
+        configuration.createsNewApplicationInstance = true
+        configuration.activates = false
+        LidPopLogger.info("APP", "准备重启 LidPop：\(bundleURL.path)")
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration) { [weak self] _, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    LidPopLogger.error("APP", "拉起新实例失败：\(error.localizedDescription)")
+                    self.appendLog(level: .error, L10n.t("log.relaunch_unavailable"))
+                    return
+                }
+                self.stopAndQuit()
+            }
+        }
+    }
+
+    /// 菜单栏引导按钮：跳到对应的系统设置页
+    func openBluetoothSettings() {
+        if !BluetoothAvailabilityMonitor.openSettings(for: bluetoothAvailability) {
+            LidPopLogger.error("APP", "打开蓝牙系统设置失败，状态=\(bluetoothAvailability)")
         }
     }
 

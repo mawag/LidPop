@@ -174,13 +174,10 @@
 "visual.profile.airpods_max_silver" = "AirPods Max · Silver";
 "visual.profile.beats_sandstone" = "Beats Studio Pro · Sandstone";
 "visual.profile.beats_black" = "Beats Studio Pro · Obsidian Black";
-"visual.skin.default.title" = "Default (Generic 3D)";
-"visual.skin.default.subtitle_fallback" = "Generic 3D skin placeholder; currently falls back to built-in vector art";
-"visual.skin.default.subtitle_count" = "%d generic 3D models loaded; remaining models fall back to vector art";
-"visual.skin.vector.title" = "Classic Vector";
-"visual.skin.vector.subtitle" = "Procedural vector artwork with full lid-open animation";
+"visual.skin.default.title" = "Default (Vector)";
+"visual.skin.default.subtitle" = "Procedural vector artwork with full lid-open animation";
 "visual.skin.local.subtitle_desc" = "%@ · Matched %d models";
-"visual.skin.local.subtitle_default" = "Local skin · Matched %d models (missing models fall back to default)";
+"visual.skin.local.subtitle_default" = "Local skin · Matched %d models (missing models fall back to vector art)";
 "visual.skins_readme" = "LidPop Local Popup Skins Directory\n===================================\n\nCreate a subfolder here (e.g., MyCustomSkin) to add a custom skin pack:\n- Name transparent PNG / WebP / HEIC images by model id:\n  airpods_pro.png / airpods_pro_front.png + airpods_pro_upper.png / airpods_pro_closed.png\n  xiaomi_white.png / xiaomi_white_front.png + xiaomi_white_upper.png\n  xiaomi_black.png\n  beats_black.png / beats_sandstone.png\n  airpods_max_silver.png / airpods_max_midnight.png\n- Images may be placed in the skin root folder, or inside png/ or assets/ subfolders.\n- Optionally add skin.json to specify name, author, scale, and offsetY.\n- Return to LidPop Settings → Device Manager → Popup Skin and click Refresh to apply.\n";
 
 /* 运行状态提示 */
@@ -221,6 +218,18 @@
 "log.host_mac_saved" = "Saved host Bluetooth MAC: %@";
 "log.host_mac_save_failed" = "Failed to save host Bluetooth MAC: %@";
 "log.ble_started" = "BLE scanning started";
+"log.bluetooth_restored" = "Bluetooth is available again";
+"bluetooth.off.title" = "Bluetooth is off";
+"bluetooth.off.subtitle" = "Turn it on and scanning resumes automatically";
+"bluetooth.unauthorized.title" = "No Bluetooth access";
+"bluetooth.unauthorized.subtitle" = "Allow LidPop under Privacy & Security → Bluetooth. Relaunch if it doesn't recover.";
+"bluetooth.unsupported.title" = "Bluetooth LE not available";
+"bluetooth.unsupported.subtitle" = "LidPop needs BLE advertisements and can't work on this Mac";
+"bluetooth.action.open_settings" = "Open Settings";
+"bluetooth.relaunch.title" = "Bluetooth access granted";
+"bluetooth.relaunch.subtitle" = "Restart LidPop for it to take effect";
+"bluetooth.action.relaunch" = "Restart Now";
+"log.relaunch_unavailable" = "Couldn't restart automatically. Please quit and reopen LidPop.";
 "log.runtime_error" = "Error: %@";
 "log.connected_switched" = "Connected & switched output: %@ (input unchanged: %@ -> %@)";
 "log.connect_failed" = "Connection failed (%@): %@";
