@@ -6,6 +6,11 @@ import SwiftUI
 struct LidPopApp: App {
     @StateObject private var state = AppState()
 
+    init() {
+        // 蓝牙授权探针子进程走到这里就打印结果退出，不会创建 AppState 和菜单栏图标
+        BluetoothAvailabilityMonitor.runProbeIfRequested()
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuBarPopoverView(state: state)

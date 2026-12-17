@@ -1,6 +1,0 @@
-{
-  "name": "Default (Generic 3D)",
-  "author": "LidPop",
-  "description": "Placeholder for built-in unbranded 3D renders; falls back to built-in vector art when model sprites are absent.",
-  "models": {}
-}

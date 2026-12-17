@@ -80,24 +80,19 @@ final class HeroImageCache {
 
 // MARK: - 本地皮肤管理器
 
-/// 管理内置默认皮肤（无商标 3D 渲染图）、经典矢量与用户本地皮肤目录的发现、校验与回退
+/// 管理内置默认矢量皮肤与用户本地皮肤目录的发现、校验与回退
 @MainActor
 final class HeroSkinManager {
+    /// 内置默认皮肤即纯代码矢量造型
     static let defaultSkinId = "default"
-    static let vectorSkinId = "vector"
+    /// 旧版本里「经典矢量」单独一项的 id，读到时迁移成 default
+    private static let legacyVectorSkinId = "vector"
     static let localPrefix = "local:"
     private static let selectedSkinKey = "lidpop.selectedSkinId"
     private static let supportedExtensions = ["png", "webp", "heic"]
 
     private(set) var availableSkins: [HeroSkinPack] = []
     private(set) var selectedSkinId: String
-
-    /// 内置默认皮肤目录（打包在 .app/Contents/Resources/Skins/default）
-    var builtInDefaultSkinURL: URL? {
-        Bundle.main.resourceURL?
-            .appendingPathComponent("Skins", isDirectory: true)
-            .appendingPathComponent("default", isDirectory: true)
-    }
 
     /// 用户本地皮肤根目录：~/Library/Application Support/LidPop/Skins
     var userSkinsRootURL: URL {
@@ -108,13 +103,17 @@ final class HeroSkinManager {
             .appendingPathComponent("Skins", isDirectory: true)
     }
 
-    /// 缓存每个皮肤包下已扫描到的 Manifest 与目录映射
+    /// 缓存每个本地皮肤包下已扫描到的 Manifest 与目录映射
     private var localDirectories: [String: URL] = [:]
     private var manifests: [String: SkinManifest] = [:]
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.selectedSkinKey)
-        self.selectedSkinId = (saved?.isEmpty == false) ? saved! : Self.defaultSkinId
+        if let saved, !saved.isEmpty, saved != Self.legacyVectorSkinId {
+            self.selectedSkinId = saved
+        } else {
+            self.selectedSkinId = Self.defaultSkinId
+        }
         reload()
     }
 
@@ -125,7 +124,7 @@ final class HeroSkinManager {
         UserDefaults.standard.set(target, forKey: Self.selectedSkinKey)
     }
 
-    /// 重新扫描内置与本地皮肤目录，并清理解码缓存
+    /// 重新扫描本地皮肤目录，并清理解码缓存
     func reload() {
         HeroImageCache.shared.invalidateAll()
         localDirectories.removeAll()
@@ -133,37 +132,12 @@ final class HeroSkinManager {
 
         var packs: [HeroSkinPack] = []
 
-        // 1. 内置默认皮肤（优先读取无商标 3D 渲染图，缺失机型自动回退经典矢量）
-        var defaultCount = 0
-        var defaultSubtitle = L10n.t("visual.skin.default.subtitle_fallback")
-        if let defaultURL = builtInDefaultSkinURL, FileManager.default.fileExists(atPath: defaultURL.path) {
-            let manifest = loadManifest(in: defaultURL)
-            if let manifest {
-                manifests[Self.defaultSkinId] = manifest
-            }
-            defaultCount = countKnownModels(in: defaultURL, manifest: manifest)
-            if defaultCount > 0 {
-                defaultSubtitle = L10n.f("visual.skin.default.subtitle_count", defaultCount)
-            }
-        }
+        // 1. 内置默认皮肤：纯代码矢量造型，开合盖动画完整
         packs.append(
             HeroSkinPack(
                 id: Self.defaultSkinId,
                 title: L10n.t("visual.skin.default.title"),
-                subtitle: defaultSubtitle,
-                author: "LidPop",
-                isBuiltIn: true,
-                assetCount: defaultCount,
-                directoryURL: builtInDefaultSkinURL
-            )
-        )
-
-        // 2. 经典纯代码矢量皮肤
-        packs.append(
-            HeroSkinPack(
-                id: Self.vectorSkinId,
-                title: L10n.t("visual.skin.vector.title"),
-                subtitle: L10n.t("visual.skin.vector.subtitle"),
+                subtitle: L10n.t("visual.skin.default.subtitle"),
                 author: "LidPop",
                 isBuiltIn: true,
                 assetCount: HeadphoneVisualCatalog.all.count,
@@ -171,7 +145,7 @@ final class HeroSkinManager {
             )
         )
 
-        // 3. 扫描用户本地皮肤目录
+        // 2. 扫描用户本地皮肤目录
         let fm = FileManager.default
         if let subdirs = try? fm.contentsOfDirectory(
             at: userSkinsRootURL,
@@ -245,24 +219,14 @@ final class HeroSkinManager {
         NSWorkspace.shared.open(root)
     }
 
-    /// 按皮肤包解析某款造型的最终渲染场景：本地皮肤 → 默认 3D 渲染皮肤 → 内置矢量
+    /// 按皮肤包解析某款造型的最终渲染场景：本地皮肤有贴图就用贴图，否则回退内置矢量
     func resolveScene(for profile: HeadphoneVisualProfile, skinId: String? = nil) -> HeroScene {
         let activeId = skinId ?? selectedSkinId
-        if activeId == Self.vectorSkinId {
-            return profile.scene
-        }
-
         if activeId.hasPrefix(Self.localPrefix),
            let localURL = localDirectories[activeId],
            let localSpec = resolveSpriteSpec(profile: profile, in: localURL, manifest: manifests[activeId]) {
             return .sprite(localSpec)
         }
-
-        if let defaultURL = builtInDefaultSkinURL,
-           let defaultSpec = resolveSpriteSpec(profile: profile, in: defaultURL, manifest: manifests[Self.defaultSkinId]) {
-            return .sprite(defaultSpec)
-        }
-
         return profile.scene
     }
 
