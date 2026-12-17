@@ -46,21 +46,21 @@ enum LidPopPalette {
 extension FfiAncMode {
     var displayTitle: String {
         switch self {
-        case .off: return "关闭"
-        case .noiseCancellation: return "降噪"
-        case .transparency: return "通透"
-        case .adaptive: return "自适应"
+        case .off: return L10n.t("anc.off.title")
+        case .noiseCancellation: return L10n.t("anc.nc.title")
+        case .transparency: return L10n.t("anc.transparency.title")
+        case .adaptive: return L10n.t("anc.adaptive.title")
         case .custom(let name): return name
         }
     }
 
     var subtitle: String {
         switch self {
-        case .off: return "标准均衡 · 关闭降噪控制"
-        case .noiseCancellation: return "主动降噪 · 隔绝环境噪音"
-        case .transparency: return "通透模式 · 清晰聆听周围"
-        case .adaptive: return "自适应降噪 · 智能调节环境声"
-        case .custom(let name): return "\(name) · 自定义声学预设"
+        case .off: return L10n.t("anc.off.subtitle")
+        case .noiseCancellation: return L10n.t("anc.nc.subtitle")
+        case .transparency: return L10n.t("anc.transparency.subtitle")
+        case .adaptive: return L10n.t("anc.adaptive.subtitle")
+        case .custom(let name): return L10n.f("anc.custom.subtitle", name)
         }
     }
 
@@ -159,6 +159,8 @@ struct AncSegmentedControl: View {
                             .font(.system(size: compact ? 10 : 11, weight: .medium))
                         Text(mode.displayTitle)
                             .font(.system(size: compact ? 11.5 : 12, weight: isSelected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, compact ? 5.5 : 7.5)
@@ -268,8 +270,8 @@ enum MenuBarDisplayStyle: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .iconAndBattery: return "图标 + 最低电量"
-        case .iconOnly: return "仅图标"
+        case .iconAndBattery: return L10n.t("settings.menubar_style.icon_and_battery")
+        case .iconOnly: return L10n.t("settings.menubar_style.icon_only")
         }
     }
 
@@ -298,8 +300,8 @@ enum MotionPreference: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .alwaysEnabled: return "始终开启"
-        case .followSystem: return "跟随系统"
+        case .alwaysEnabled: return L10n.t("settings.motion.always_enabled")
+        case .followSystem: return L10n.t("settings.motion.follow_system")
         }
     }
 

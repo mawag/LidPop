@@ -22,16 +22,94 @@ struct PendingNoiseSwitch {
     let deadline: Date
 }
 
+/// 顶栏运行状态语义（切换语言时据此实时重新格式化）
+enum AppStatusState: Equatable {
+    case initializing
+    case scanning
+    case initFailed(String)
+    case connecting(String)
+    case connectedAndSwitched(String)
+    case switchedOutput(String)
+    case switchedBuiltInSpeaker
+    case switchingNoise(String)
+    case noiseSwitchRequested(String, FfiAncMode)
+    case noPreviewDevice
+    case error(String)
+
+    var text: String {
+        switch self {
+        case .initializing:
+            return L10n.t("status.initializing")
+        case .scanning:
+            return L10n.t("status.scanning")
+        case .initFailed(let detail):
+            return L10n.f("status.init_failed", detail)
+        case .connecting(let label):
+            return L10n.f("status.connecting", label)
+        case .connectedAndSwitched(let name):
+            return L10n.f("status.connected_switched", name)
+        case .switchedOutput(let label):
+            return L10n.f("status.switched_output", label)
+        case .switchedBuiltInSpeaker:
+            return L10n.f("status.switched_output", L10n.t("audio.built_in_speaker"))
+        case .switchingNoise(let label):
+            return L10n.f("status.switching_noise", label)
+        case .noiseSwitchRequested(let label, let mode):
+            return L10n.f("status.noise_requested", label, mode.displayTitle)
+        case .noPreviewDevice:
+            return L10n.t("status.no_preview_device")
+        case .error(let msg):
+            return msg
+        }
+    }
+}
+
+/// 错误归因时的操作类别，用于拼出结构化本地化错误提示
+enum ErrorAction {
+    case connect
+    case switchOutput
+    case switchNoise
+
+    var localizedTitle: String {
+        switch self {
+        case .connect: return L10n.t("error.action.connect")
+        case .switchOutput: return L10n.t("error.action.switch_output")
+        case .switchNoise: return L10n.t("error.action.switch_noise")
+        }
+    }
+}
+
+/// 界面日志条目类别（用于准确着色，避免依赖语言关键字匹配）
+enum AppLogKind {
+    case normal
+    case popupTriggered
+    case error
+}
+
+/// 菜单栏内展示的单条运行日志
+struct AppLogEntry: Identifiable {
+    let id = UUID()
+    let timestamp: String
+    let level: LidPopLogLevel
+    let kind: AppLogKind
+    let message: String
+
+    var formattedLine: String {
+        "[\(timestamp)] \(message)"
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var nearbyDevices: [FfiHeadphoneState] = []
     @Published var pairedDevices: [FfiPairedDevice] = []
-    @Published var defaultOutput: String = "-"
+    @Published var defaultOutputName: String? = nil
     @Published var defaultOutputUID: String = ""
-    @Published var defaultInput: String = "-"
+    @Published var defaultInputName: String? = nil
     @Published var isScanning: Bool = false
-    @Published var statusMessage: String = "正在初始化…"
-    @Published var logs: [String] = []
+    @Published var statusState: AppStatusState = .initializing
+    @Published var logs: [AppLogEntry] = []
+    @Published var appLanguage: AppLanguage = AppLanguage.current
     @Published var bindings: [FfiDeviceBinding] = []
     @Published var nativeStates: [String: FfiStatePatch] = [:]
     /// 进行中的降噪切换保护窗口（2.5 秒内屏蔽旧广播覆盖，避免滑块来回闪烁）
@@ -87,14 +165,27 @@ final class AppState: ObservableObject {
     private var hasPendingPairedRefresh: Bool = false
     private var pendingAllowDelayedRetry: Bool = false
 
+    var defaultOutput: String {
+        defaultOutputName ?? L10n.t("audio.unknown_output")
+    }
+
+    var defaultInput: String {
+        defaultInputName ?? L10n.t("audio.unknown_input")
+    }
+
+    var statusMessage: String {
+        statusState.text
+    }
+
     init() {
-        // 先装 Rust 日志转发，运行时初始化阶段的日志才不会丢
+        // 先同步语言偏好并安装 Rust 日志转发，避免初始化阶段的本地化文案和日志丢失
+        L10n.currentLanguage = appLanguage
         LogBridge.install()
         LidPopLogger.announceLevel()
         LidPopLogger.info("APP", "================ LidPop 启动 ================")
         loadUserPreferences()
         refreshAudioNames()
-        LidPopLogger.info("APP", "当前默认输出=\(defaultOutput) 默认输入=\(defaultInput) 日志=\(LidPopLogger.logURL.path)")
+        LidPopLogger.info("APP", "当前默认输出=\(defaultOutputName ?? "-") 默认输入=\(defaultInputName ?? "-") 日志=\(LidPopLogger.logURL.path)")
         setupRuntime()
     }
 
@@ -109,6 +200,8 @@ final class AppState: ObservableObject {
         if defaults.object(forKey: Self.quietPresentationKey) != nil {
             quietDuringPresentation = defaults.bool(forKey: Self.quietPresentationKey)
         }
+        appLanguage = AppLanguage.current
+        L10n.currentLanguage = appLanguage
         menuBarDisplayStyle = MenuBarDisplayStyle.current
         motionPreference = MotionPreference.current
         if let saved = defaults.dictionary(forKey: Self.heroOverridesKey) as? [String: String] {
@@ -120,6 +213,20 @@ final class AppState: ObservableObject {
         availableSkins = skinManager.availableSkins
         selectedSkinId = skinManager.selectedSkinId
         refreshLaunchAtLogin()
+    }
+
+    func setAppLanguage(_ language: AppLanguage) {
+        AppLanguage.current = language
+        L10n.currentLanguage = language
+        appLanguage = language
+        settingsController.updateLocalizedTitle()
+        reloadSkins()
+    }
+
+    /// 展示已配对设备名，系统未返回名称时走本地化占位
+    func displayPairedName(_ paired: FfiPairedDevice) -> String {
+        let trimmed = paired.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? L10n.t("common.unnamed_device") : paired.name
     }
 
     /// 重新读取系统登录项状态（设置页打开时调用，避免用户在系统设置里改过后显示过期）
@@ -208,7 +315,7 @@ final class AppState: ObservableObject {
         UserDefaults.standard.set(ignoredDeviceNames, forKey: Self.ignoredNamesKey)
         popupController.dismiss(deviceId: id)
         runtime?.dismissPopup(deviceId: id, reason: .userClosed)
-        appendLog("已忽略设备（不再自动弹窗）: \(name)")
+        appendLog(L10n.f("log.device_ignored", name))
     }
 
     func unignoreDevice(id: String) {
@@ -217,7 +324,7 @@ final class AppState: ObservableObject {
         ignoredDeviceNames.removeValue(forKey: id)
         UserDefaults.standard.set(Array(ignoredDeviceIds), forKey: Self.ignoredIdsKey)
         UserDefaults.standard.set(ignoredDeviceNames, forKey: Self.ignoredNamesKey)
-        appendLog("已恢复提示设备: \(name)")
+        appendLog(L10n.f("log.device_unignored", name))
     }
 
     private func setupRuntime() {
@@ -237,9 +344,9 @@ final class AppState: ObservableObject {
                 cfg.localHostMac = hostMac
                 do {
                     try rt.updateConfig(config: cfg)
-                    appendLog("已写入本机蓝牙地址: \(hostMac)")
+                    appendLog(L10n.f("log.host_mac_saved", hostMac))
                 } catch {
-                    appendLog(level: .error, "写入本机蓝牙地址失败: \(error.localizedDescription)")
+                    appendLog(level: .error, L10n.f("log.host_mac_save_failed", error.localizedDescription))
                 }
             }
 
@@ -257,18 +364,18 @@ final class AppState: ObservableObject {
             }
             try rt.start()
             isScanning = true
-            statusMessage = "扫描中"
-            appendLog("BLE 扫描已启动")
+            statusState = .scanning
+            appendLog(L10n.t("log.ble_started"))
         } catch {
-            statusMessage = "初始化失败: \(error.localizedDescription)"
-            appendLog(level: .error, "错误: \(error.localizedDescription)")
+            statusState = .initFailed(error.localizedDescription)
+            appendLog(level: .error, L10n.f("log.runtime_error", error.localizedDescription))
         }
     }
 
     func refreshAudioNames() {
-        defaultOutput = hal.coreAudio.defaultOutputDeviceName()
+        defaultOutputName = hal.coreAudio.defaultOutputDeviceName()
         defaultOutputUID = hal.coreAudio.defaultOutputDeviceUID() ?? ""
-        defaultInput = hal.coreAudio.defaultInputDeviceName()
+        defaultInputName = hal.coreAudio.defaultInputDeviceName()
     }
 
     /// 精确判断指定设备当前是否为系统默认音频输出（优先匹配蓝牙 MAC UID，其次匹配名称）
@@ -279,7 +386,9 @@ final class AppState: ObservableObject {
                 return true
             }
         }
-        let currentOut = defaultOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawOut = defaultOutputName else { return false }
+        let currentOut = rawOut.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentOut.isEmpty else { return false }
         return names.contains { name in
             let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
             return !n.isEmpty && currentOut.caseInsensitiveCompare(n) == .orderedSame
@@ -425,8 +534,8 @@ final class AppState: ObservableObject {
         guard let rt = self.runtime else { return }
         clearPopupError()
         pendingConnectDevice = target
-        statusMessage = "正在连接 \(label)…"
-        let inputBefore = hal.coreAudio.defaultInputDeviceName()
+        statusState = .connecting(label)
+        let inputBefore = hal.coreAudio.defaultInputDeviceName() ?? L10n.t("audio.unknown_input")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let name = try rt.connect(deviceIdOrAddress: target)
@@ -436,8 +545,8 @@ final class AppState: ObservableObject {
                     self.clearPopupError()
                     self.refreshAudioNames()
                     let inputAfter = self.defaultInput
-                    self.statusMessage = "已连接并切输出到 \(name)"
-                    self.appendLog("连接并切输出: \(name)（输入保持不变: \(inputBefore) -> \(inputAfter)）")
+                    self.statusState = .connectedAndSwitched(name)
+                    self.appendLog(L10n.f("log.connected_switched", name, inputBefore, inputAfter))
                     self.refreshPaired()
                     // 经典蓝牙建链后 CoreAudio 'lstm' 或 RFCOMM 就绪可能有 1~1.5s 延迟，补查一次当前降噪状态
                     self.scheduleDelayedPairedRefresh(delay: 1.2)
@@ -446,19 +555,19 @@ final class AppState: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.pendingConnectDevice = nil
-                    let friendly = self.friendlyErrorMessage(error, action: "连接")
-                    self.statusMessage = friendly
+                    let friendly = self.friendlyErrorMessage(error, action: .connect)
+                    self.statusState = .error(friendly)
                     self.showPopupError(friendly)
-                    self.appendLog(level: .error, "连接失败(\(label)): \(error.localizedDescription)")
+                    self.appendLog(level: .error, L10n.f("log.connect_failed", label, error.localizedDescription))
                 }
             }
         }
     }
 
-    func switchAudioOutput(hint: String) {
+    func switchAudioOutput(hint: String, isBuiltInSpeaker: Bool = false) {
         guard let rt = self.runtime else { return }
         clearPopupError()
-        let inputBefore = hal.coreAudio.defaultInputDeviceName()
+        let inputBefore = hal.coreAudio.defaultInputDeviceName() ?? L10n.t("audio.unknown_input")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 try rt.setAudioOutput(deviceHint: hint)
@@ -467,16 +576,17 @@ final class AppState: ObservableObject {
                     self.clearPopupError()
                     self.refreshAudioNames()
                     let inputAfter = self.defaultInput
-                    self.statusMessage = "已切输出到 \(hint)"
-                    self.appendLog("切输出: \(self.defaultOutput)（输入保持: \(inputBefore) -> \(inputAfter)）")
+                    self.statusState = isBuiltInSpeaker ? .switchedBuiltInSpeaker : .switchedOutput(hint)
+                    self.appendLog(L10n.f("log.switched_output", self.defaultOutput, inputBefore, inputAfter))
                 }
             } catch {
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    let friendly = self.friendlyErrorMessage(error, action: "切输出")
-                    self.statusMessage = friendly
+                    let friendly = self.friendlyErrorMessage(error, action: .switchOutput)
+                    self.statusState = .error(friendly)
                     self.showPopupError(friendly)
-                    self.appendLog(level: .error, "切输出失败(\(hint)): \(error.localizedDescription)")
+                    let displayHint = isBuiltInSpeaker ? L10n.t("audio.built_in_speaker") : hint
+                    self.appendLog(level: .error, L10n.f("log.switch_output_failed", displayHint, error.localizedDescription))
                 }
             }
         }
@@ -504,7 +614,7 @@ final class AppState: ObservableObject {
         }
 
         pendingNoiseDevice = target
-        statusMessage = "正在切换 \(label) 降噪…"
+        statusState = .switchingNoise(label)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 try rt.setNoiseMode(deviceIdOrAddress: target, mode: mode)
@@ -525,8 +635,8 @@ final class AppState: ObservableObject {
                             }
                         }
                     }
-                    self.statusMessage = "已请求切换降噪: \(label) (\(mode.displayTitle))"
-                    self.appendLog("已请求切换降噪(\(label)): \(mode.displayTitle)")
+                    self.statusState = .noiseSwitchRequested(label, mode)
+                    self.appendLog(L10n.f("log.noise_requested", label, mode.displayTitle))
 
                     // 对不主动推送降噪状态的设备，700ms 后补查一次原生状态
                     let rtRef = rt
@@ -551,10 +661,10 @@ final class AppState: ObservableObject {
                     guard let self else { return }
                     self.pendingNoiseDevice = nil
                     self.clearPendingNoiseSwitch(keys: keys, generation: gen)
-                    let friendly = self.friendlyErrorMessage(error, action: "降噪切换")
-                    self.statusMessage = friendly
+                    let friendly = self.friendlyErrorMessage(error, action: .switchNoise)
+                    self.statusState = .error(friendly)
                     self.showPopupError(friendly)
-                    self.appendLog(level: .error, "降噪失败(\(label)): \(error.localizedDescription)")
+                    self.appendLog(level: .error, L10n.f("log.noise_failed", label, error.localizedDescription))
                 }
             }
         }
@@ -637,15 +747,35 @@ final class AppState: ObservableObject {
         activePopupError = nil
     }
 
-    private func friendlyErrorMessage(_ error: Error, action: String) -> String {
-        let raw = error.localizedDescription
-        if raw.contains("Ambiguous") || raw.contains("多台") || raw.contains("未在已配对") {
-            return "\(action)失败：未找到唯一配对设备，请点右上角「绑定」关联一次"
+    private func friendlyErrorMessage(_ error: Error, action: ErrorAction) -> String {
+        let actionTitle = action.localizedTitle
+        if let ffiError = error as? FfiError {
+            switch ffiError {
+            case .AmbiguousDevice, .DeviceNotPaired, .DeviceNotFound:
+                return L10n.f("error.need_binding", actionTitle)
+            case .DeviceDisconnected:
+                return L10n.f("error.device_disconnected", actionTitle)
+            case .AudioEndpointNotFound:
+                return L10n.f("error.audio_endpoint_not_found", actionTitle)
+            case .ChannelTimeoutBusy(let isL2cap):
+                return isL2cap
+                    ? L10n.t("error.channel_timeout_l2cap")
+                    : L10n.t("error.channel_timeout_rfcomm_busy")
+            case .NativeControlUnavailable(let reason):
+                if reason.hasPrefix("lstm_missing") {
+                    return L10n.t("error.native_lstm_missing")
+                }
+                if reason.hasPrefix("lstm_readonly") {
+                    return L10n.t("error.native_lstm_readonly")
+                }
+                return L10n.t("error.native_lstm_unchanged")
+            case .InvalidMacAddress:
+                return L10n.t("error.invalid_mac")
+            case .ChannelOpenFailed(let msg), .Unsupported(let msg), .Platform(let msg), .Runtime(let msg), .Config(let msg):
+                return L10n.f("error.generic_failed", actionTitle, msg)
+            }
         }
-        if raw.contains("双连") || raw.contains("占用") {
-            return raw
-        }
-        return "\(action)失败: \(raw)"
+        return L10n.f("error.generic_failed", actionTitle, error.localizedDescription)
     }
 
     func stopAndQuit() {
@@ -676,7 +806,7 @@ final class AppState: ObservableObject {
         let low = paired.name.lowercased()
         let keywords = [
             "airpods", "beats", "buds", "pods", "headphone", "earbud",
-            "studio pro", "studio3", "solo", "xm4", "xm5", "bose", "quietcomfort", "耳机"
+            "studio pro", "studio3", "solo", "xm4", "xm5", "bose", "quietcomfort", "耳机" // i18n-ignore
         ]
         return keywords.contains { low.contains($0) }
     }
@@ -817,8 +947,8 @@ final class AppState: ObservableObject {
 
     func previewPopup(for specifiedDevice: FfiHeadphoneState? = nil) {
         guard let candidate = specifiedDevice ?? defaultPreviewCandidate() else {
-            statusMessage = "暂无可预览的耳机设备"
-            appendLog("打开弹窗已跳过：当前没有已配对或附近广播的耳机设备")
+            statusState = .noPreviewDevice
+            appendLog(L10n.t("log.preview_skipped"))
             return
         }
         let dismissSecs = Int(runtime?.getConfig().proximity.popupAutoDismissSecs ?? 6)
@@ -826,7 +956,7 @@ final class AppState: ObservableObject {
     }
 
     func switchToBuiltInSpeaker() {
-        switchAudioOutput(hint: "扬声器")
+        switchAudioOutput(hint: CoreAudioBridge.builtInSpeakerHint, isBuiltInSpeaker: true)
     }
 
     func loadConfig() -> FfiAppConfig? {
@@ -837,10 +967,10 @@ final class AppState: ObservableObject {
         guard let rt = runtime else { return false }
         do {
             try rt.updateConfig(config: cfg)
-            appendLog("配置已热更新: fast=\(cfg.proximity.fastTriggerRssiDbm) normal=\(cfg.proximity.normalTriggerRssiDbm)")
+            appendLog(L10n.f("log.config_updated", Int(cfg.proximity.fastTriggerRssiDbm), Int(cfg.proximity.normalTriggerRssiDbm)))
             return true
         } catch {
-            appendLog(level: .error, "保存配置失败: \(error.localizedDescription)")
+            appendLog(level: .error, L10n.f("log.config_save_failed", error.localizedDescription))
             return false
         }
     }
@@ -852,13 +982,13 @@ final class AppState: ObservableObject {
     func bindDevice(deviceId: String, pairedAddress: String, pairedName: String) {
         try? runtime?.bindDevice(deviceId: deviceId, pairedAddress: pairedAddress, pairedName: pairedName)
         refreshBindings()
-        appendLog("已绑定: \(deviceId) ↔ \(pairedName)")
+        appendLog(L10n.f("log.device_bound", deviceId, pairedName))
     }
 
     func unbindDevice(deviceId: String) {
         try? runtime?.unbindDevice(deviceId: deviceId)
         refreshBindings()
-        appendLog("已解绑: \(deviceId)")
+        appendLog(L10n.f("log.device_unbound", deviceId))
     }
 
     /// 已连接且为当前默认输出排最前 -> 其他已连接 -> 附近有实时广播的耳机 -> 按名字排序
@@ -954,18 +1084,18 @@ final class AppState: ObservableObject {
             upsertDevice(device)
             if ignoredDeviceIds.contains(device.id) {
                 runtime?.dismissPopup(deviceId: device.id, reason: .userClosed)
-                appendLog("已忽略设备，跳过弹窗: \(device.name)")
+                appendLog(L10n.f("log.ignored_popup_skipped", device.name))
                 return
             }
             if quietDuringPresentation && PresentationGuard.isScreenCaptured() {
                 runtime?.dismissPopup(deviceId: device.id, reason: .userClosed)
-                appendLog("检测到投屏/全屏演示，已静默: \(device.name)")
+                appendLog(L10n.f("log.presentation_quiet", device.name))
                 return
             }
             let dismissSecs = Int(runtime?.getConfig().proximity.popupAutoDismissSecs ?? 6)
             LidPopLogger.debug("APP", "弹窗触发详情 id=\(device.id) conn=\(device.connection) rssi=\(device.rssi.map(String.init) ?? "-") lidOpen=\(device.lidOpen.map(String.init) ?? "-") battery=\(device.battery) anc=\(device.noiseControl.map { "\($0.mode)" } ?? "-") 自动收起=\(dismissSecs)s")
             popupController.show(device: device, state: self, autoDismissSecs: dismissSecs)
-            appendLog("触发弹窗事件: \(device.name) (\(device.rssi.map { "\($0) dBm" } ?? "-"))")
+            appendLog(kind: .popupTriggered, L10n.f("log.popup_triggered", device.name, device.rssi.map { "\($0) dBm" } ?? "-"))
 
             // 已连接设备弹窗若尚未拿到当前降噪模式，静默补拉一次
             if device.connection == .connected,
@@ -1009,7 +1139,7 @@ final class AppState: ObservableObject {
                 return
             }
             popupController.dismiss(deviceId: deviceId)
-            appendLog("弹窗结束: \(deviceId) (\(reason))")
+            appendLog(L10n.f("log.popup_dismissed", deviceId, "\(reason)"))
         case .deviceLost(let deviceId):
             nearbyDevices.removeAll { $0.id == deviceId }
             confirmedNoiseModes.removeValue(forKey: deviceId)
@@ -1068,7 +1198,7 @@ final class AppState: ObservableObject {
 
         if prevMode != mode {
             let label = paired?.name ?? adv?.name ?? address
-            appendLog("\(label) 降噪状态同步: \(mode.displayTitle)")
+            appendLog(L10n.f("log.noise_synced", label, mode.displayTitle))
             if let rt = self.runtime {
                 DispatchQueue.global(qos: .utility).async {
                     _ = rt.refreshNativeState(deviceIdOrAddress: address)
@@ -1113,7 +1243,7 @@ final class AppState: ObservableObject {
         }
         if !alreadySynced {
             let label = paired?.name ?? adv?.name ?? address
-            appendLog("\(label) 降噪状态同步: \(actualMode.displayTitle)")
+            appendLog(L10n.f("log.noise_synced", label, actualMode.displayTitle))
         }
     }
 
@@ -1128,7 +1258,7 @@ final class AppState: ObservableObject {
                 LidPopLogger.debug("BLE", "电量更新: \(device.name) left=\(device.battery.left.map(String.init) ?? "-") right=\(device.battery.right.map(String.init) ?? "-") case=\(device.battery.caseBox.map(String.init) ?? "-") single=\(device.battery.single.map(String.init) ?? "-")")
             }
             if old.noiseControl?.mode != device.noiseControl?.mode, let mode = device.noiseControl?.mode {
-                appendLog("\(device.name) 降噪状态同步: \(mode)")
+                appendLog(L10n.f("log.noise_synced", device.name, mode.displayTitle))
             }
         } else {
             nearbyDevices.append(device)
@@ -1139,7 +1269,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func appendLog(level: LidPopLogLevel = .info, _ text: String) {
+    private func appendLog(level: LidPopLogLevel = .info, kind: AppLogKind? = nil, _ text: String) {
         // 低于当前级别的不写文件，也不进界面里的最近日志
         guard LidPopLogger.isEnabled(level) else { return }
         switch level {
@@ -1149,7 +1279,16 @@ final class AppState: ObservableObject {
         }
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
-        logs.insert("[\(fmt.string(from: Date()))] \(text)", at: 0)
+        let resolvedKind = kind ?? (level == .error ? .error : .normal)
+        logs.insert(
+            AppLogEntry(
+                timestamp: fmt.string(from: Date()),
+                level: level,
+                kind: resolvedKind,
+                message: text
+            ),
+            at: 0
+        )
         if logs.count > 20 {
             logs.removeLast(logs.count - 20)
         }

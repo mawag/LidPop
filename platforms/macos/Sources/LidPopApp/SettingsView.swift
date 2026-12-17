@@ -17,13 +17,48 @@ final class SettingsWindowController {
         })
         let host = NSHostingController(rootView: view)
         let w = NSWindow(contentViewController: host)
-        w.title = "LidPop 设置与校准"
+        w.title = L10n.t("settings.window.title")
         w.styleMask = [.titled, .closable, .miniaturizable]
         w.center()
         w.isReleasedWhenClosed = false
         self.window = w
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// 切换应用语言后即时更新已打开设置窗口的标题栏
+    func updateLocalizedTitle() {
+        window?.title = L10n.t("settings.window.title")
+    }
+}
+
+/// 底部提示栏语义状态（取代依赖中文关键字“失败”判断红色）
+private enum SaveBanner: Equatable {
+    case idle
+    case restoredDefaults
+    case launchAtLoginFailed(String)
+    case saveFailedInvalidMac
+
+    var isError: Bool {
+        switch self {
+        case .launchAtLoginFailed, .saveFailedInvalidMac:
+            return true
+        case .idle, .restoredDefaults:
+            return false
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .idle:
+            return L10n.t("settings.footer.default_hint")
+        case .restoredDefaults:
+            return L10n.t("settings.footer.restored_defaults")
+        case .launchAtLoginFailed(let msg):
+            return L10n.f("settings.footer.launch_login_failed", msg)
+        case .saveFailedInvalidMac:
+            return L10n.t("settings.footer.save_failed_mac")
+        }
     }
 }
 
@@ -40,7 +75,7 @@ struct SettingsView: View {
     @State private var cooldownSecs: Int = 25
     @State private var absenceSecs: Int = 7
     @State private var hostMac: String = ""
-    @State private var saveHint: String = ""
+    @State private var saveBanner: SaveBanner = .idle
 
     @State private var screenMode: PopupScreenMode = PopupScreenMode.current
     @State private var isMonitorPaused: Bool = false
@@ -54,6 +89,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        let _ = state.appLanguage
         VStack(alignment: .leading, spacing: 14) {
             // 上半区：实时附近信号监测（分区可视化）
             signalMonitorCard
@@ -73,13 +109,14 @@ struct SettingsView: View {
             HStack(spacing: 12) {
                 launchAtLoginToggle
 
-                Text(saveHint.isEmpty ? "参数保存后即时生效，无需重启 LidPop" : saveHint)
+                Text(saveBanner.text)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(saveHint.contains("失败") ? LidPopPalette.batteryRed : .secondary)
+                    .foregroundStyle(saveBanner.isError ? LidPopPalette.batteryRed : .secondary)
+                    .lineLimit(2)
 
                 Spacer()
 
-                Button("恢复默认") {
+                Button(L10n.t("settings.footer.restore_defaults")) {
                     fastRssi = -46
                     normalRssi = -56
                     windowPackets = 3
@@ -87,11 +124,11 @@ struct SettingsView: View {
                     dismissSecs = 6
                     cooldownSecs = 25
                     absenceSecs = 7
-                    saveHint = "已恢复默认参数（点击「保存」生效）"
+                    saveBanner = .restoredDefaults
                 }
                 .controlSize(.regular)
 
-                Button("保存") {
+                Button(L10n.t("common.save")) {
                     // 失败时留在窗口里，让底部红字提示能被看到
                     if saveToRuntime() {
                         onClose()
@@ -133,24 +170,25 @@ struct SettingsView: View {
                 Circle()
                     .fill(isMonitorPaused ? LidPopPalette.batteryAmber : LidPopPalette.batteryGreen)
                     .frame(width: 7, height: 7)
-                Text("实时附近信号监测")
+                Text(L10n.t("settings.monitor.title"))
                     .font(.system(size: 13, weight: .semibold))
-                Text("(拖动下方阈值可实时预览分区)")
+                Text(L10n.t("settings.monitor.subtitle"))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                 Spacer()
 
                 HStack(spacing: 10) {
-                    Label("快弹区 ≥ \(fastRssi)", systemImage: "circle.fill")
+                    Label(L10n.f("settings.monitor.fast_badge", fastRssi), systemImage: "circle.fill")
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(LidPopPalette.batteryGreen)
-                    Label("普通区 ≥ \(normalRssi)", systemImage: "circle.fill")
+                    Label(L10n.f("settings.monitor.normal_badge", normalRssi), systemImage: "circle.fill")
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(Color.accentColor)
                 }
 
-                Button(isMonitorPaused ? "继续" : "暂停") {
+                Button(isMonitorPaused ? L10n.t("settings.monitor.resume") : L10n.t("settings.monitor.pause")) {
                     if !isMonitorPaused {
                         frozenSnapshot = state.sortedNearbyDevices
                     }
@@ -165,10 +203,10 @@ struct SettingsView: View {
 
             if monitoredDevices.isEmpty {
                 VStack(spacing: 4) {
-                    Text("暂未检测到附近耳机广播")
+                    Text(L10n.t("settings.monitor.empty.title"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
-                    Text("打开耳机充电盒靠近 Mac，即可在此处看到实时信号强度与触发分区")
+                    Text(L10n.t("settings.monitor.empty.subtitle"))
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                 }
@@ -200,7 +238,7 @@ struct SettingsView: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(zone.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                    .frame(width: 40)
+                                    .frame(minWidth: 52)
 
                                 Text("\(rssi) dBm")
                                     .font(.system(size: 11.5).monospacedDigit())
@@ -226,13 +264,13 @@ struct SettingsView: View {
 
     private var thresholdPolicyCard: some View {
         VStack(alignment: .leading, spacing: 11) {
-            Text("信号阈值与确认策略")
+            Text(L10n.t("settings.policy.title"))
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("强信号快弹阈值")
+                    Text(L10n.t("settings.policy.fast_rssi"))
                         .font(.system(size: 12))
                     Spacer()
                     Text("\(fastRssi) dBm")
@@ -256,7 +294,7 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("普通触发阈值")
+                    Text(L10n.t("settings.policy.normal_rssi"))
                         .font(.system(size: 12))
                     Spacer()
                     Text("\(normalRssi) dBm")
@@ -280,8 +318,8 @@ struct SettingsView: View {
             Divider().opacity(0.5)
 
             CompactStepperRow(
-                title: "普通通道包数",
-                valueText: "\(windowPackets) 包",
+                title: L10n.t("settings.policy.window_packets"),
+                valueText: L10n.f("settings.policy.window_packets_value", windowPackets),
                 canDecrement: windowPackets > 1,
                 canIncrement: windowPackets < 10,
                 onDecrement: { windowPackets = max(1, windowPackets - 1) },
@@ -289,7 +327,7 @@ struct SettingsView: View {
             )
 
             CompactStepperRow(
-                title: "确认窗口时长",
+                title: L10n.t("settings.policy.window_max_ms"),
                 valueText: "\(windowMaxMs) ms",
                 canDecrement: windowMaxMs > 500,
                 canIncrement: windowMaxMs < 10000,
@@ -311,13 +349,13 @@ struct SettingsView: View {
 
     private var rhythmAndDisplayCard: some View {
         VStack(alignment: .leading, spacing: 11) {
-            Text("弹窗节奏与显示偏好")
+            Text(L10n.t("settings.rhythm.title"))
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.secondary)
 
             CompactStepperRow(
-                title: "弹窗自动消失",
-                valueText: "\(dismissSecs) 秒",
+                title: L10n.t("settings.rhythm.auto_dismiss"),
+                valueText: L10n.f("settings.rhythm.seconds_value", dismissSecs),
                 canDecrement: dismissSecs > 2,
                 canIncrement: dismissSecs < 30,
                 onDecrement: { dismissSecs = max(2, dismissSecs - 1) },
@@ -325,8 +363,8 @@ struct SettingsView: View {
             )
 
             CompactStepperRow(
-                title: "弹窗冷却时间",
-                valueText: "\(cooldownSecs) 秒",
+                title: L10n.t("settings.rhythm.cooldown"),
+                valueText: L10n.f("settings.rhythm.seconds_value", cooldownSecs),
                 canDecrement: cooldownSecs > 5,
                 canIncrement: cooldownSecs < 120,
                 onDecrement: { cooldownSecs = max(5, cooldownSecs - 1) },
@@ -334,8 +372,8 @@ struct SettingsView: View {
             )
 
             CompactStepperRow(
-                title: "离场解锁时间",
-                valueText: "\(absenceSecs) 秒",
+                title: L10n.t("settings.rhythm.absence"),
+                valueText: L10n.f("settings.rhythm.seconds_value", absenceSecs),
                 canDecrement: absenceSecs > 3,
                 canIncrement: absenceSecs < 30,
                 onDecrement: { absenceSecs = max(3, absenceSecs - 1) },
@@ -345,7 +383,7 @@ struct SettingsView: View {
             Divider().opacity(0.5)
 
             HStack {
-                Text("弹窗显示屏幕")
+                Text(L10n.t("settings.rhythm.screen"))
                     .font(.system(size: 12))
                 Spacer()
                 Picker("", selection: $screenMode) {
@@ -354,20 +392,20 @@ struct SettingsView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 138)
+                .frame(width: 148)
                 .onChange(of: screenMode) { newMode in
                     PopupScreenMode.current = newMode
                 }
             }
 
             HStack {
-                Text("本机蓝牙地址")
+                Text(L10n.t("settings.rhythm.host_mac"))
                     .font(.system(size: 12))
                 Spacer()
-                TextField("可选（如 aa:bb:cc）", text: $hostMac)
+                TextField(L10n.t("settings.rhythm.host_mac.placeholder"), text: $hostMac)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11.5).monospaced())
-                    .frame(width: 138)
+                    .frame(width: 148)
             }
         }
         .padding(14)
@@ -383,76 +421,107 @@ struct SettingsView: View {
     // MARK: - 轻量偏好与管理入口行
 
     private var preferencesStrip: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 5) {
-                Text("菜单栏:")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Picker(
-                    "",
-                    selection: Binding(
-                        get: { state.menuBarDisplayStyle },
-                        set: { state.setMenuBarDisplayStyle($0) }
-                    )
-                ) {
-                    ForEach(MenuBarDisplayStyle.allCases) { style in
-                        Text(style.title).tag(style)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                HStack(spacing: 5) {
+                    Text(L10n.t("settings.prefs.menu_bar"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { state.menuBarDisplayStyle },
+                            set: { state.setMenuBarDisplayStyle($0) }
+                        )
+                    ) {
+                        ForEach(MenuBarDisplayStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
                     }
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .labelsHidden()
-                .fixedSize()
+
+                HStack(spacing: 5) {
+                    Text(L10n.t("settings.prefs.motion"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { state.motionPreference },
+                            set: { state.setMotionPreference($0) }
+                        )
+                    ) {
+                        ForEach(MotionPreference.allCases) { pref in
+                            Text(pref.title).tag(pref)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+
+                HStack(spacing: 5) {
+                    Text(L10n.t("language.label"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { state.appLanguage },
+                            set: { state.setAppLanguage($0) }
+                        )
+                    ) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayTitle).tag(lang)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+
+                Spacer(minLength: 0)
             }
 
-            HStack(spacing: 5) {
-                Text("动效:")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Picker(
-                    "",
-                    selection: Binding(
-                        get: { state.motionPreference },
-                        set: { state.setMotionPreference($0) }
+            HStack(spacing: 12) {
+                Toggle(
+                    L10n.t("settings.prefs.quiet_presentation"),
+                    isOn: Binding(
+                        get: { state.quietDuringPresentation },
+                        set: { state.setQuietDuringPresentation($0) }
                     )
-                ) {
-                    ForEach(MotionPreference.allCases) { pref in
-                        Text(pref.title).tag(pref)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-            }
-
-            Toggle(
-                "投屏防打扰",
-                isOn: Binding(
-                    get: { state.quietDuringPresentation },
-                    set: { state.setQuietDuringPresentation($0) }
                 )
-            )
-            .font(.system(size: 11.5))
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .toggleStyle(.checkbox)
-
-            Spacer(minLength: 4)
-
-            let managerCount = state.bindings.count + state.ignoredDeviceIds.count + state.heroProfileOverrides.count
-            Button {
-                state.showDeviceManagerSheet = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "link")
-                    Text(managerCount > 0 ? "设备管理 (\(managerCount))" : "设备管理")
-                }
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 11.5))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .toggleStyle(.checkbox)
+
+                Spacer(minLength: 4)
+
+                let managerCount = state.bindings.count + state.ignoredDeviceIds.count + state.heroProfileOverrides.count
+                Button {
+                    state.showDeviceManagerSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "link")
+                        Text(
+                            managerCount > 0
+                                ? L10n.f("settings.prefs.device_manager_count", managerCount)
+                                : L10n.t("settings.prefs.device_manager")
+                        )
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .controlSize(.small)
             }
-            .controlSize(.small)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -462,18 +531,18 @@ struct SettingsView: View {
 
     // MARK: - 开机自启
 
-    /// 立即生效，不走「保存」；失败信息复用底部提示（含“失败”会变红）
+    /// 立即生效，不走「保存」；失败信息复用底部提示（通过 SaveBanner 语义判断红色）
     private var launchAtLoginToggle: some View {
         HStack(spacing: 4) {
             Toggle(
-                "开机自启",
+                L10n.t("settings.launch_at_login"),
                 isOn: Binding(
                     get: { state.launchAtLoginStatus != .disabled },
                     set: { enabled in
                         if let message = state.setLaunchAtLogin(enabled) {
-                            saveHint = "开机自启设置失败：\(message)"
+                            saveBanner = .launchAtLoginFailed(message)
                         } else {
-                            saveHint = ""
+                            saveBanner = .idle
                         }
                     }
                 )
@@ -487,7 +556,7 @@ struct SettingsView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
-                    .help("还需要在「系统设置 → 通用 → 登录项」里允许 LidPop，开机自启才会生效")
+                    .help(L10n.t("settings.launch_at_login.approval_help"))
             }
         }
     }
@@ -496,11 +565,11 @@ struct SettingsView: View {
 
     private func zoneMeta(for rssi: Int) -> (label: String, color: Color) {
         if rssi >= fastRssi {
-            return ("快弹", LidPopPalette.batteryGreen)
+            return (L10n.t("settings.monitor.zone.fast"), LidPopPalette.batteryGreen)
         } else if rssi >= normalRssi {
-            return ("触发", Color.accentColor)
+            return (L10n.t("settings.monitor.zone.trigger"), Color.accentColor)
         } else {
-            return ("忽略", Color.secondary)
+            return (L10n.t("settings.monitor.zone.ignore"), Color.secondary)
         }
     }
 
@@ -538,11 +607,11 @@ struct SettingsView: View {
             emitDiagnosticPackets: false
         )
         guard state.saveConfig(cfg) else {
-            saveHint = "保存失败，请检查 MAC 地址格式"
+            saveBanner = .saveFailedInvalidMac
             return false
         }
         // 成功后窗口会关掉，清空提示，免得下次打开还挂着上一次的状态
-        saveHint = ""
+        saveBanner = .idle
         return true
     }
 }
@@ -627,7 +696,7 @@ private struct CompactStepperRow: View {
 
                 Text(valueText)
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .frame(minWidth: 56, alignment: .center)
+                    .frame(minWidth: 64, alignment: .center)
 
                 Button(action: onIncrement) {
                     Image(systemName: "plus")
@@ -662,18 +731,19 @@ private struct DeviceManagerSheet: View {
     }
 
     var body: some View {
+        let _ = state.appLanguage
         VStack(alignment: .leading, spacing: 12) {
             // 顶部标题行
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("设备管理")
+                    Text(L10n.t("device_manager.title"))
                         .font(.system(size: 15, weight: .semibold))
-                    Text("管理弹窗皮肤、单设备外观、手动绑定与忽略名单")
+                    Text(L10n.t("device_manager.subtitle"))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("完成") {
+                Button(L10n.t("common.done")) {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -703,10 +773,10 @@ private struct DeviceManagerSheet: View {
     private var appearanceCard: some View {
         managerCard {
             HStack(spacing: 6) {
-                Label("弹窗皮肤与外观", systemImage: "paintbrush.pointed")
+                Label(L10n.t("device_manager.skin_section.title"), systemImage: "paintbrush.pointed")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
-                Button("打开目录") {
+                Button(L10n.t("device_manager.skin_section.open_folder")) {
                     state.openSkinsDirectory()
                 }
                 .controlSize(.small)
@@ -717,15 +787,15 @@ private struct DeviceManagerSheet: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .controlSize(.small)
-                .help("重新扫描本地皮肤目录")
+                .help(L10n.t("device_manager.skin_section.reload.help"))
             }
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
-                    Text("当前皮肤")
+                    Text(L10n.t("device_manager.skin_section.current_skin"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                        .frame(width: 56, alignment: .leading)
+                        .frame(width: 82, alignment: .leading)
 
                     Picker(
                         "",
@@ -746,7 +816,7 @@ private struct DeviceManagerSheet: View {
                     Text(pack.subtitle)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                        .padding(.leading, 64)
+                        .padding(.leading, 90)
                         .lineLimit(2)
                 }
             }
@@ -754,13 +824,13 @@ private struct DeviceManagerSheet: View {
             Divider().opacity(0.45)
 
             HStack(spacing: 8) {
-                Text("单机外观")
+                Text(L10n.t("device_manager.skin_section.per_device"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .frame(width: 56, alignment: .leading)
+                    .frame(width: 82, alignment: .leading)
 
-                Picker("广播设备", selection: $appearanceDeviceId) {
-                    Text("选择广播设备…").tag("")
+                Picker(L10n.t("device_manager.skin_section.broadcast_picker"), selection: $appearanceDeviceId) {
+                    Text(L10n.t("device_manager.skin_section.select_broadcast")).tag("")
                     ForEach(state.sortedNearbyDevices, id: \.id) { d in
                         Text(displayName(d)).tag(d.id)
                     }
@@ -769,7 +839,7 @@ private struct DeviceManagerSheet: View {
                 .frame(maxWidth: .infinity)
 
                 Picker(
-                    "外观",
+                    L10n.t("device_manager.skin_section.appearance_picker"),
                     selection: Binding<String>(
                         get: { state.heroProfileOverrides[appearanceDeviceId] ?? "" },
                         set: { newId in
@@ -784,12 +854,12 @@ private struct DeviceManagerSheet: View {
                 ) {
                     if let d = appearanceDevice {
                         let auto = HeadphoneVisualCatalog.resolve(device: d, overrideId: nil)
-                        Text("自动识别（\(auto.title)）").tag("")
+                        Text(L10n.f("device_manager.skin_section.auto_with_title", auto.title)).tag("")
                         ForEach(HeadphoneVisualCatalog.profiles(for: d.capabilities.formFactor)) { p in
                             Text(p.title).tag(p.id)
                         }
                     } else {
-                        Text("自动识别").tag("")
+                        Text(L10n.t("device_manager.skin_section.auto")).tag("")
                     }
                 }
                 .labelsHidden()
@@ -806,7 +876,7 @@ private struct DeviceManagerSheet: View {
                             managerListRow(
                                 title: state.heroProfileOverrideNames[devId] ?? devId,
                                 subtitle: "\(HeadphoneVisualCatalog.profile(id: profileId)?.title ?? profileId) · \(devId)",
-                                actionTitle: "恢复自动"
+                                actionTitle: L10n.t("device_manager.skin_section.restore_auto")
                             ) {
                                 state.setHeroProfileOverride(deviceId: devId, name: "", profileId: nil)
                             }
@@ -823,21 +893,21 @@ private struct DeviceManagerSheet: View {
     private var bindingCard: some View {
         managerCard {
             HStack(spacing: 6) {
-                Label("手动绑定设备", systemImage: "link")
+                Label(L10n.t("device_manager.binding.title"), systemImage: "link")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 if !state.bindings.isEmpty {
-                    countBadge("已绑定 \(state.bindings.count)", tint: Color.accentColor)
+                    countBadge(L10n.f("device_manager.binding.bound_count", state.bindings.count), tint: Color.accentColor)
                 }
             }
 
-            Text("解决自定义改名耳机或同款多副无法自动关联的问题")
+            Text(L10n.t("device_manager.binding.subtitle"))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 8) {
-                Picker("广播设备", selection: $selectedNearbyId) {
-                    Text("选择广播设备…").tag("")
+                Picker(L10n.t("device_manager.skin_section.broadcast_picker"), selection: $selectedNearbyId) {
+                    Text(L10n.t("device_manager.skin_section.select_broadcast")).tag("")
                     ForEach(state.sortedNearbyDevices, id: \.id) { d in
                         Text("\(d.name) (\(d.rssi.map { "\($0)dBm" } ?? "-"))").tag(d.id)
                     }
@@ -849,21 +919,21 @@ private struct DeviceManagerSheet: View {
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.tertiary)
 
-                Picker("系统已配对", selection: $selectedPairedAddr) {
-                    Text("选择已配对…").tag("")
+                Picker(L10n.t("device_manager.binding.paired_picker"), selection: $selectedPairedAddr) {
+                    Text(L10n.t("device_manager.binding.select_paired")).tag("")
                     ForEach(state.sortedPairedDevices, id: \.address) { p in
-                        Text(p.name).tag(p.address)
+                        Text(state.displayPairedName(p)).tag(p.address)
                     }
                 }
                 .labelsHidden()
                 .frame(maxWidth: .infinity)
 
-                Button("绑定") {
+                Button(L10n.t("common.bind")) {
                     guard !selectedNearbyId.isEmpty,
                           let paired = state.pairedDevices.first(where: { $0.address == selectedPairedAddr }) else {
                         return
                     }
-                    state.bindDevice(deviceId: selectedNearbyId, pairedAddress: paired.address, pairedName: paired.name)
+                    state.bindDevice(deviceId: selectedNearbyId, pairedAddress: paired.address, pairedName: state.displayPairedName(paired))
                 }
                 .controlSize(.regular)
                 .disabled(selectedNearbyId.isEmpty || selectedPairedAddr.isEmpty)
@@ -876,7 +946,7 @@ private struct DeviceManagerSheet: View {
                             managerListRow(
                                 title: b.pairedName,
                                 subtitle: "\(b.deviceId) ↔ \(b.pairedAddress)",
-                                actionTitle: "解绑"
+                                actionTitle: L10n.t("common.unbind")
                             ) {
                                 state.unbindDevice(deviceId: b.deviceId)
                             }
@@ -893,14 +963,14 @@ private struct DeviceManagerSheet: View {
     private var ignoredCard: some View {
         managerCard {
             HStack(spacing: 6) {
-                Label("已忽略设备", systemImage: "eye.slash")
+                Label(L10n.t("device_manager.ignored.title"), systemImage: "eye.slash")
                     .font(.system(size: 12.5, weight: .semibold))
                 countBadge("\(state.ignoredDeviceIds.count)")
                 Spacer()
             }
 
             if state.ignoredDeviceIds.isEmpty {
-                Text("暂无已忽略设备。在弹窗右上角菜单或附近广播中可一键忽略陌生耳机。")
+                Text(L10n.t("device_manager.ignored.empty"))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             } else {
@@ -911,7 +981,7 @@ private struct DeviceManagerSheet: View {
                             managerListRow(
                                 title: state.ignoredDeviceNames[devId] ?? devId,
                                 subtitle: devId,
-                                actionTitle: "恢复弹窗"
+                                actionTitle: L10n.t("device_manager.ignored.restore_popup")
                             ) {
                                 state.unignoreDevice(id: devId)
                             }

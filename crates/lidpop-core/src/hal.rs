@@ -8,15 +8,23 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum HalError {
-    #[error("当前平台不支持该能力")]
+    #[error("Unsupported capability on this platform")]
     Unsupported,
-    #[error("设备未找到: {0}")]
+    #[error("Device not found: {0}")]
     DeviceNotFound(String),
-    #[error("通道打开失败: {0}")]
+    #[error("Device is not connected: {0}")]
+    DeviceDisconnected(String),
+    #[error("Audio output endpoint not found: {0}")]
+    AudioEndpointNotFound(String),
+    #[error("Channel open timed out (l2cap={is_l2cap})")]
+    ChannelTimeoutBusy { is_l2cap: bool },
+    #[error("Channel open failed: {0}")]
     ChannelOpenFailed(String),
-    #[error("通道已关闭")]
+    #[error("Native control unavailable: {0}")]
+    NativeControlUnavailable(String),
+    #[error("Channel is closed")]
     ChannelClosed,
-    #[error("平台错误: {0}")]
+    #[error("Platform error: {0}")]
     Platform(String),
 }
 

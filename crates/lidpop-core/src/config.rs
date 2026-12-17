@@ -49,9 +49,9 @@ pub struct AppConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("读写配置文件失败: {0}")]
+    #[error("Failed to read or write config file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("配置文件格式不对: {0}")]
+    #[error("Invalid config file format: {0}")]
     Parse(#[from] serde_json::Error),
 }
 

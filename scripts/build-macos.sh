@@ -250,6 +250,11 @@ build_app() {
   if [[ -d "$mac_dir/Resources/Skins" ]]; then
     cp -R "$mac_dir/Resources/Skins" "$APP/Contents/Resources/Skins"
   fi
+  for lproj in "$mac_dir"/Resources/*.lproj; do
+    if [[ -d "$lproj" ]]; then
+      cp -R "$lproj" "$APP/Contents/Resources/"
+    fi
+  done
 
   # 从 Cargo.toml 读取统一版本号写入 Info.plist
   local app_version

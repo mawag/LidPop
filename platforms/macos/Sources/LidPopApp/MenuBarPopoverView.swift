@@ -24,6 +24,7 @@ struct MenuBarPopoverView: View {
     private let listAreaHeight: CGFloat = 286
 
     var body: some View {
+        let _ = state.appLanguage
         ZStack {
             mainContent
                 .opacity(showLogDrawer ? 0.15 : 1.0)
@@ -88,10 +89,10 @@ struct MenuBarPopoverView: View {
                     .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("默认输出：\(state.defaultOutput)")
+                    Text(L10n.f("menubar.default_output_format", state.defaultOutput))
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
-                    Text("输入：\(state.defaultInput)（保持独立 · 锁定高清音质）")
+                    Text(L10n.f("menubar.input_locked_format", state.defaultInput))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -99,7 +100,7 @@ struct MenuBarPopoverView: View {
 
                 Spacer(minLength: 4)
 
-                Button("切回扬声器") {
+                Button(L10n.t("menubar.switch_to_speakers")) {
                     state.switchToBuiltInSpeaker()
                 }
                 .font(.system(size: 11, weight: .medium))
@@ -107,6 +108,7 @@ struct MenuBarPopoverView: View {
                 .padding(.vertical, 5)
                 .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .buttonStyle(.plain)
+                .help(L10n.t("menubar.switch_to_speakers.help"))
             }
             .padding(10)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -124,13 +126,13 @@ struct MenuBarPopoverView: View {
 
             // 底部单行最新日志轮播条 + 滑出抽屉入口
             HStack(spacing: 8) {
-                Text(state.logs.first ?? "等待蓝牙设备广播…")
+                Text(state.logs.first?.formattedLine ?? L10n.t("menubar.logs.waiting"))
                     .font(.system(size: 10.5).monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
-                Button("查看日志") {
+                Button(L10n.t("menubar.logs.view")) {
                     withAnimation(LidPopMotion.springSnappy) {
                         showLogDrawer = true
                     }
@@ -150,25 +152,25 @@ struct MenuBarPopoverView: View {
                 Button {
                     state.previewPopup()
                 } label: {
-                    Label("打开弹窗", systemImage: "sparkles")
+                    Label(L10n.t("menubar.footer.open_popup"), systemImage: "sparkles")
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.plain)
                 .disabled(!state.canPreviewPopup)
                 .opacity(state.canPreviewPopup ? 1.0 : 0.45)
-                .help(state.canPreviewPopup ? "为当前耳机打开悬浮弹窗" : "暂无已配对或附近广播的耳机设备")
+                .help(state.canPreviewPopup ? L10n.t("menubar.footer.open_popup.help") : L10n.t("menubar.footer.open_popup.disabled_help"))
 
                 Button {
                     state.openSettings()
                 } label: {
-                    Label("设置与校准", systemImage: "slider.horizontal.3")
+                    Label(L10n.t("menubar.footer.settings"), systemImage: "slider.horizontal.3")
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
 
-                Button("退出") {
+                Button(L10n.t("menubar.footer.quit")) {
                     state.stopAndQuit()
                 }
                 .font(.system(size: 11.5, weight: .medium))
@@ -183,6 +185,7 @@ struct MenuBarPopoverView: View {
 
     @ViewBuilder
     private func deviceCard(for paired: FfiPairedDevice) -> some View {
+        let pairedName = state.displayPairedName(paired)
         let adv = state.matchedNearby(for: paired)
         let native = state.nativeStates[AppState.normMac(paired.address)]
         let displayBattery = adv?.battery ?? native?.battery
@@ -221,7 +224,7 @@ struct MenuBarPopoverView: View {
                             Circle()
                                 .fill(paired.connected ? LidPopPalette.batteryGreen : Color.secondary.opacity(0.45))
                                 .frame(width: 6, height: 6)
-                            Text(paired.name)
+                            Text(pairedName)
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .lineLimit(1)
                             if let wear = formatWear(displayWear) {
@@ -239,7 +242,7 @@ struct MenuBarPopoverView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text(paired.connected ? "已连接" : paired.address)
+                            Text(paired.connected ? L10n.t("menubar.status.connected") : paired.address)
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -273,7 +276,7 @@ struct MenuBarPopoverView: View {
                     ) { selected in
                         state.setNoiseMode(
                             target: paired.address,
-                            label: paired.name,
+                            label: pairedName,
                             mode: selected,
                             deviceId: adv?.id
                         )
@@ -287,19 +290,25 @@ struct MenuBarPopoverView: View {
                         } else if paired.connected {
                             state.switchAudioOutput(hint: paired.address)
                         } else {
-                            state.connectAndSwitchOutput(target: paired.address, label: paired.name)
+                            state.connectAndSwitchOutput(target: paired.address, label: pairedName)
                         }
                     } label: {
                         HStack(spacing: 4) {
                             if isConnecting {
                                 ProgressView().controlSize(.mini)
-                                Text("正在连接…")
+                                Text(L10n.t("menubar.card.connecting"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             } else if isOut {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 10, weight: .bold))
-                                Text("当前默认输出")
+                                Text(L10n.t("menubar.card.current_default_output"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             } else {
-                                Text(paired.connected ? "设为默认输出" : "连接并切输出")
+                                Text(paired.connected ? L10n.t("menubar.card.set_default_output") : L10n.t("menubar.card.connect_and_switch"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
                         }
                         .font(.system(size: 11.5, weight: .semibold))
@@ -314,10 +323,11 @@ struct MenuBarPopoverView: View {
                     .buttonStyle(.plain)
                     .disabled(isConnecting)
 
-                    Button("仅切输出") {
+                    Button(L10n.t("menubar.card.switch_output_only")) {
                         state.switchAudioOutput(hint: paired.address)
                     }
                     .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6.5)
                     .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
@@ -333,7 +343,7 @@ struct MenuBarPopoverView: View {
                                 .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .help("为此设备弹出卡片预览")
+                        .help(L10n.t("menubar.card.preview_popup.help"))
                     }
                 }
             }
@@ -359,12 +369,12 @@ struct MenuBarPopoverView: View {
             HStack(spacing: 2) {
                 deviceTabButton(
                     tab: .paired,
-                    title: "我的设备",
+                    title: L10n.t("menubar.tab.my_devices"),
                     count: state.pairedDevices.count
                 )
                 deviceTabButton(
                     tab: .nearby,
-                    title: "附近广播",
+                    title: L10n.t("menubar.tab.nearby"),
                     count: state.nearbyDevices.count
                 )
             }
@@ -376,7 +386,7 @@ struct MenuBarPopoverView: View {
             Button {
                 state.refreshPaired()
             } label: {
-                Label("刷新", systemImage: "arrow.clockwise")
+                Label(L10n.t("common.refresh"), systemImage: "arrow.clockwise")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -426,7 +436,7 @@ struct MenuBarPopoverView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 7) {
                     if state.sortedPairedDevices.isEmpty {
-                        Text("系统暂无已配对蓝牙耳机")
+                        Text(L10n.t("menubar.empty.paired"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
@@ -447,12 +457,14 @@ struct MenuBarPopoverView: View {
                             Image(systemName: "dot.radiowaves.left.and.right")
                                 .font(.system(size: 20))
                                 .foregroundStyle(.tertiary)
-                            Text("暂未收到附近耳机广播")
+                            Text(L10n.t("menubar.empty.nearby.title"))
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            Text("打开耳机充电盒靠近 Mac 即可自动发现")
+                            Text(L10n.t("menubar.empty.nearby.subtitle"))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 64)
@@ -492,12 +504,12 @@ struct MenuBarPopoverView: View {
 
             HStack(spacing: 4) {
                 if isUnbound {
-                    compactActionPill("绑定") {
+                    compactActionPill(L10n.t("common.bind")) {
                         state.openSettingsForBinding(nearbyDeviceId: dev.id)
                     }
                 }
                 compactActionPill(
-                    isIgnored ? "已忽略" : "忽略",
+                    isIgnored ? L10n.t("common.ignored") : L10n.t("common.ignore"),
                     tint: isIgnored ? LidPopPalette.batteryAmber : nil
                 ) {
                     if isIgnored {
@@ -506,7 +518,7 @@ struct MenuBarPopoverView: View {
                         state.ignoreDevice(id: dev.id, name: dev.name)
                     }
                 }
-                compactActionPill("连接", tint: Color.accentColor) {
+                compactActionPill(L10n.t("common.connect"), tint: Color.accentColor) {
                     state.connectAndSwitchOutput(target: dev.id, label: dev.name)
                 }
             }
@@ -547,7 +559,7 @@ struct MenuBarPopoverView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text("返回")
+                        Text(L10n.t("common.back"))
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .padding(.horizontal, 9)
@@ -557,7 +569,7 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(.plain)
 
-                Text("运行日志")
+                Text(L10n.t("menubar.logs_drawer.title"))
                     .font(.system(size: 13.5, weight: .semibold))
 
                 Spacer()
@@ -573,7 +585,7 @@ struct MenuBarPopoverView: View {
                             .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help(copiedLogs ? "已复制最近日志" : "复制最近日志")
+                    .help(copiedLogs ? L10n.t("menubar.logs_drawer.copied.help") : L10n.t("menubar.logs_drawer.copy.help"))
                 }
 
                 Button {
@@ -582,7 +594,7 @@ struct MenuBarPopoverView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up.forward.square")
                             .font(.system(size: 11))
-                        Text("日志文件")
+                        Text(L10n.t("menubar.logs_drawer.log_file"))
                             .font(.system(size: 11, weight: .medium))
                     }
                     .padding(.horizontal, 8)
@@ -590,13 +602,13 @@ struct MenuBarPopoverView: View {
                     .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("在外部文本编辑器中打开完整日志文件")
+                .help(L10n.t("menubar.logs_drawer.log_file.help"))
             }
 
             // 日志级别切换卡片：语义色点 + 弹性滑块
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Text("日志级别")
+                    Text(L10n.t("menubar.logs_drawer.level_label"))
                         .font(.system(size: 11.5, weight: .semibold))
                     Spacer()
                     Text(logLevel.name.uppercased())
@@ -619,7 +631,7 @@ struct MenuBarPopoverView: View {
                                     .fill(tint)
                                     .frame(width: 5.5, height: 5.5)
                                     .opacity(isSelected ? 1.0 : 0.55)
-                                Text(logLevelTitle(level))
+                                Text(level.localizedTitle)
                                     .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                             }
                             .frame(maxWidth: .infinity)
@@ -641,7 +653,7 @@ struct MenuBarPopoverView: View {
                 .padding(3)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10.5, style: .continuous))
 
-                Text(logLevel.hint)
+                Text(logLevel.localizedHint)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
@@ -660,13 +672,13 @@ struct MenuBarPopoverView: View {
                         Image(systemName: "doc.text.magnifyingglass")
                             .font(.system(size: 20))
                             .foregroundStyle(.tertiary)
-                        Text(logLevel == .error ? "暂无错误日志" : "暂无运行日志")
+                        Text(logLevel == .error ? L10n.t("menubar.logs_drawer.empty.error_title") : L10n.t("menubar.logs_drawer.empty.default_title"))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                         Text(
                             logLevel == .error
-                                ? "当前仅记录失败信息。想查看弹窗触发与设备连接过程，可切到「信息」级别。"
-                                : "已开始记录\(logLevelTitle(logLevel))级别日志，等待事件写入…"
+                                ? L10n.t("menubar.logs_drawer.empty.error_hint")
+                                : L10n.f("menubar.logs_drawer.empty.default_hint", logLevel.localizedTitle)
                         )
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
@@ -674,7 +686,7 @@ struct MenuBarPopoverView: View {
                         .padding(.horizontal, 16)
 
                         if logLevel == .error {
-                            Button("切换至信息级别") {
+                            Button(L10n.t("menubar.logs_drawer.switch_to_info")) {
                                 setLogLevel(.info)
                             }
                             .font(.system(size: 11, weight: .medium))
@@ -691,10 +703,10 @@ struct MenuBarPopoverView: View {
                 } else {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(state.logs.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
+                            ForEach(Array(state.logs.enumerated()), id: \.element.id) { idx, entry in
+                                Text(entry.formattedLine)
                                     .font(.system(size: 10.5).monospaced())
-                                    .foregroundStyle(logLineColor(line))
+                                    .foregroundStyle(logLineColor(entry))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)
                                 if idx < state.logs.count - 1 {
@@ -726,20 +738,12 @@ struct MenuBarPopoverView: View {
     }
 
     private func copyLogsToPasteboard() {
-        let text = state.logs.joined(separator: "\n")
+        let text = state.logs.map(\.formattedLine).joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         copiedLogs = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             copiedLogs = false
-        }
-    }
-
-    private func logLevelTitle(_ level: LidPopLogLevel) -> String {
-        switch level {
-        case .error: return "错误"
-        case .info: return "信息"
-        case .debug: return "调试"
         }
     }
 
@@ -751,11 +755,11 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func logLineColor(_ line: String) -> Color {
-        if line.contains("失败") || line.contains("错误") {
+    private func logLineColor(_ entry: AppLogEntry) -> Color {
+        if entry.level == .error || entry.kind == .error {
             return LidPopPalette.batteryRed
         }
-        if line.contains("触发弹窗") {
+        if entry.kind == .popupTriggered {
             return Color.accentColor
         }
         return Color.primary.opacity(0.78)
@@ -803,24 +807,29 @@ struct MenuBarPopoverView: View {
     private func formatWear(_ w: FfiWearState?) -> String? {
         guard let w else { return nil }
         switch (w.leftInEar, w.rightInEar) {
-        case (true?, true?): return "佩戴中"
-        case (true?, false?): return "左耳入耳"
-        case (false?, true?): return "右耳入耳"
-        case (true?, nil), (nil, true?): return "入耳中"
-        case (false?, false?): return "未佩戴"
+        case (true?, true?): return L10n.t("wear.wearing")
+        case (true?, false?): return L10n.t("wear.left_in_ear")
+        case (false?, true?): return L10n.t("wear.right_in_ear")
+        case (true?, nil), (nil, true?): return L10n.t("wear.in_ear")
+        case (false?, false?): return L10n.t("wear.not_worn")
         default: return nil
         }
     }
 
     private func formatBattery(_ b: FfiBatteryInfo) -> String {
         if let s = b.single {
-            return "电量 \(s)%\(b.chargingSingle ? " ⚡" : "")"
+            return L10n.f("menubar.battery.single_format", Int(s), b.chargingSingle ? " ⚡" : "")
         }
         let fmt: (UInt8?, Bool) -> String = { v, c in
             guard let v else { return "-" }
             return "\(v)%\(c ? "⚡" : "")"
         }
-        return "左 \(fmt(b.left, b.chargingLeft)) · 右 \(fmt(b.right, b.chargingRight)) · 盒 \(fmt(b.caseBox, b.chargingCase))"
+        return L10n.f(
+            "menubar.battery.tws_format",
+            fmt(b.left, b.chargingLeft),
+            fmt(b.right, b.chargingRight),
+            fmt(b.caseBox, b.chargingCase)
+        )
     }
 
     private func refreshOnPanelOpen() {

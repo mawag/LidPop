@@ -135,7 +135,7 @@ final class HeroSkinManager {
 
         // 1. 内置默认皮肤（优先读取无商标 3D 渲染图，缺失机型自动回退经典矢量）
         var defaultCount = 0
-        var defaultSubtitle = "无商标 3D 渲染皮肤占位，当前自动回退至内置矢量"
+        var defaultSubtitle = L10n.t("visual.skin.default.subtitle_fallback")
         if let defaultURL = builtInDefaultSkinURL, FileManager.default.fileExists(atPath: defaultURL.path) {
             let manifest = loadManifest(in: defaultURL)
             if let manifest {
@@ -143,13 +143,13 @@ final class HeroSkinManager {
             }
             defaultCount = countKnownModels(in: defaultURL, manifest: manifest)
             if defaultCount > 0 {
-                defaultSubtitle = "已内置 \(defaultCount) 款无商标 3D 渲染图，其余自动回退矢量"
+                defaultSubtitle = L10n.f("visual.skin.default.subtitle_count", defaultCount)
             }
         }
         packs.append(
             HeroSkinPack(
                 id: Self.defaultSkinId,
-                title: "默认（无商标 3D 渲染）",
+                title: L10n.t("visual.skin.default.title"),
                 subtitle: defaultSubtitle,
                 author: "LidPop",
                 isBuiltIn: true,
@@ -162,8 +162,8 @@ final class HeroSkinManager {
         packs.append(
             HeroSkinPack(
                 id: Self.vectorSkinId,
-                title: "经典矢量",
-                subtitle: "纯代码矢量绘制，开合盖动画完整",
+                title: L10n.t("visual.skin.vector.title"),
+                subtitle: L10n.t("visual.skin.vector.subtitle"),
                 author: "LidPop",
                 isBuiltIn: true,
                 assetCount: HeadphoneVisualCatalog.all.count,
@@ -201,9 +201,9 @@ final class HeroSkinManager {
                 let desc = manifest?.description?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let resolvedSubtitle: String
                 if let desc, !desc.isEmpty {
-                    resolvedSubtitle = "\(desc) · 已匹配 \(knownCount) 款"
+                    resolvedSubtitle = L10n.f("visual.skin.local.subtitle_desc", desc, knownCount)
                 } else {
-                    resolvedSubtitle = "本地皮肤 · 已匹配 \(knownCount) 款机型（缺失回退默认）"
+                    resolvedSubtitle = L10n.f("visual.skin.local.subtitle_default", knownCount)
                 }
 
                 packs.append(
@@ -228,7 +228,7 @@ final class HeroSkinManager {
         }
     }
 
-    /// 打开本地皮肤目录（若不存在则自动创建并写入一份中文说明文件）
+    /// 打开本地皮肤目录（若不存在则自动创建并写入一份当前语言的说明文件）
     func openUserSkinsDirectory() {
         let fm = FileManager.default
         let root = userSkinsRootURL
@@ -238,21 +238,7 @@ final class HeroSkinManager {
 
         let readmeURL = root.appendingPathComponent("README.txt")
         if !fm.fileExists(atPath: readmeURL.path) {
-            let guide = """
-            LidPop 本地弹窗皮肤目录
-            ========================
-
-            在当前目录下新建一个子文件夹（例如 MyCustomSkin），即可作为一个独立皮肤包：
-            - 支持直接按机型 id 命名 PNG / WebP / HEIC 透明图片：
-              airpods_pro.png / airpods_pro_front.png + airpods_pro_upper.png / airpods_pro_closed.png
-              xiaomi_white.png / xiaomi_white_front.png + xiaomi_white_upper.png
-              xiaomi_black.png
-              beats_black.png / beats_sandstone.png
-              airpods_max_silver.png / airpods_max_midnight.png
-            - 图片可直接放在皮肤包根目录，或放入其 png/、assets/ 子目录。
-            - 可选添加 skin.json 声明名称、作者、缩放(scale)与纵向微调(offsetY)。
-            - 放入后回到 LidPop「设置 → 设备管理 → 弹窗皮肤」点击刷新即可切换。
-            """
+            let guide = L10n.t("visual.skins_readme")
             try? guide.write(to: readmeURL, atomically: true, encoding: .utf8)
         }
 

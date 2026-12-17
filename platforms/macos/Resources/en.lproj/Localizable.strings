@@ -1,0 +1,240 @@
+/* 通用操作与词汇 */
+"common.done" = "Done";
+"common.refresh" = "Refresh";
+"common.save" = "Save";
+"common.back" = "Back";
+"common.bind" = "Bind";
+"common.unbind" = "Unbind";
+"common.ignore" = "Ignore";
+"common.ignored" = "Ignored";
+"common.connect" = "Connect";
+"common.unnamed_device" = "Unnamed Device";
+
+/* 应用语言 */
+"language.label" = "Language:";
+"language.follow_system" = "Follow System";
+
+/* 音频设备名称与切换 */
+"audio.unknown_output" = "Unknown Output";
+"audio.unknown_input" = "Unknown Input";
+"audio.built_in_speaker" = "Built-in Speakers";
+
+/* 佩戴状态 */
+"wear.wearing" = "In Ear";
+"wear.left_in_ear" = "Left In Ear";
+"wear.right_in_ear" = "Right In Ear";
+"wear.in_ear" = "In Ear";
+"wear.not_worn" = "Not Worn";
+
+/* 降噪模式 */
+"anc.off.title" = "Off";
+"anc.off.subtitle" = "Balanced · Noise control off";
+"anc.nc.title" = "ANC";
+"anc.nc.subtitle" = "Active Noise Cancellation · Blocks ambient noise";
+"anc.transparency.title" = "Transparent";
+"anc.transparency.subtitle" = "Transparency · Hear surroundings clearly";
+"anc.adaptive.title" = "Adaptive";
+"anc.adaptive.subtitle" = "Adaptive · Dynamically adjusts ambient sound";
+"anc.custom.subtitle" = "%@ · Custom Acoustic Preset";
+
+/* 菜单栏面板 */
+"menubar.default_output_format" = "Output: %@";
+"menubar.input_locked_format" = "Input: %@ (Independent · Hi-Fi Locked)";
+"menubar.switch_to_speakers" = "Speakers";
+"menubar.switch_to_speakers.help" = "Switch default audio output back to built-in speakers";
+"menubar.tab.my_devices" = "My Devices";
+"menubar.tab.nearby" = "Nearby";
+"menubar.empty.paired" = "No paired Bluetooth headphones found";
+"menubar.empty.nearby.title" = "No nearby headphone broadcasts yet";
+"menubar.empty.nearby.subtitle" = "Open your headphone case near this Mac to discover automatically";
+"menubar.status.connected" = "Connected";
+"menubar.card.connecting" = "Connecting…";
+"menubar.card.current_default_output" = "Default Output";
+"menubar.card.set_default_output" = "Set as Default Output";
+"menubar.card.connect_and_switch" = "Connect & Switch";
+"menubar.card.switch_output_only" = "Output Only";
+"menubar.card.preview_popup.help" = "Preview popup card for this device";
+"menubar.logs.waiting" = "Waiting for Bluetooth headphone broadcasts…";
+"menubar.logs.view" = "View Logs";
+"menubar.footer.open_popup" = "Open Popup";
+"menubar.footer.open_popup.help" = "Open floating popup for the current headphone";
+"menubar.footer.open_popup.disabled_help" = "No paired or nearby headphones available";
+"menubar.footer.settings" = "Settings & Calibration";
+"menubar.footer.quit" = "Quit";
+"menubar.battery.single_format" = "Battery %d%%%@";
+"menubar.battery.tws_format" = "L %@ · R %@ · Case %@";
+"menubar.logs_drawer.title" = "Runtime Logs";
+"menubar.logs_drawer.copy.help" = "Copy recent logs";
+"menubar.logs_drawer.copied.help" = "Recent logs copied";
+"menubar.logs_drawer.log_file" = "Log File";
+"menubar.logs_drawer.log_file.help" = "Open full log file in external editor";
+"menubar.logs_drawer.level_label" = "Log Level";
+"menubar.logs_drawer.empty.error_title" = "No error logs yet";
+"menubar.logs_drawer.empty.default_title" = "No runtime logs yet";
+"menubar.logs_drawer.empty.error_hint" = "Only failures are recorded. Switch to Info to inspect popup triggers and connections.";
+"menubar.logs_drawer.empty.default_hint" = "Recording %@ logs, waiting for events…";
+"menubar.logs_drawer.switch_to_info" = "Switch to Info";
+
+/* 悬浮弹窗卡片 */
+"popup.status.connected" = "Connected";
+"popup.status.nearby" = "Nearby";
+"popup.action.bind.help" = "Bind to a system-paired device";
+"popup.action.replay.help" = "Replay lid-open animation";
+"popup.action.more.help" = "More device actions";
+"popup.action.ignore_device" = "Stop Showing This Device";
+"popup.action.close.help" = "Close popup";
+"popup.battery.left" = "Left";
+"popup.battery.right" = "Right";
+"popup.battery.case" = "Case";
+"popup.battery.headphone_remaining" = "Headphone Battery";
+"popup.battery.charging" = "Charging";
+"popup.battery.low" = "Low Battery";
+"popup.button.connecting" = "Connecting…";
+"popup.button.already_default" = "Default Output (Switch to Speakers)";
+"popup.button.switch_default" = "Set as Default Output";
+"popup.button.connect_and_switch" = "Connect & Switch Output";
+"popup.countdown.paused" = "Auto-close paused · Move away to resume";
+"popup.countdown.closing_in" = "Closes in %ds · Hover to keep";
+
+/* 设置与校准 */
+"settings.window.title" = "LidPop Settings & Calibration";
+"settings.footer.default_hint" = "Changes take effect immediately after saving without restart";
+"settings.footer.restored_defaults" = "Defaults restored (click Save to apply)";
+"settings.footer.save_failed_mac" = "Save failed: check the Bluetooth MAC address format";
+"settings.footer.launch_login_failed" = "Launch at Login failed: %@";
+"settings.footer.restore_defaults" = "Restore Defaults";
+"settings.monitor.title" = "Live Nearby Signal Monitor";
+"settings.monitor.subtitle" = "(Drag thresholds below to preview zones)";
+"settings.monitor.fast_badge" = "Fast ≥ %d";
+"settings.monitor.normal_badge" = "Normal ≥ %d";
+"settings.monitor.pause" = "Pause";
+"settings.monitor.resume" = "Resume";
+"settings.monitor.empty.title" = "No nearby headphone broadcasts detected";
+"settings.monitor.empty.subtitle" = "Open the headphone case near your Mac to inspect live RSSI and trigger zones";
+"settings.monitor.zone.fast" = "Fast";
+"settings.monitor.zone.trigger" = "Trigger";
+"settings.monitor.zone.ignore" = "Ignore";
+"settings.policy.title" = "Signal Thresholds & Confirmation";
+"settings.policy.fast_rssi" = "Fast Popup Threshold";
+"settings.policy.normal_rssi" = "Normal Trigger Threshold";
+"settings.policy.window_packets" = "Normal Window Packets";
+"settings.policy.window_packets_value" = "%d pkts";
+"settings.policy.window_max_ms" = "Confirmation Window";
+"settings.rhythm.title" = "Popup Timing & Display";
+"settings.rhythm.auto_dismiss" = "Auto-Dismiss Delay";
+"settings.rhythm.cooldown" = "Popup Cooldown";
+"settings.rhythm.absence" = "Absence Reset Delay";
+"settings.rhythm.seconds_value" = "%d s";
+"settings.rhythm.screen" = "Popup Display";
+"settings.rhythm.host_mac" = "Host Bluetooth MAC";
+"settings.rhythm.host_mac.placeholder" = "Optional (e.g. aa:bb:cc)";
+"settings.prefs.menu_bar" = "Menu Bar:";
+"settings.prefs.motion" = "Motion:";
+"settings.prefs.quiet_presentation" = "Quiet During Presentations";
+"settings.prefs.device_manager" = "Device Manager";
+"settings.prefs.device_manager_count" = "Device Manager (%d)";
+"settings.launch_at_login" = "Launch at Login";
+"settings.launch_at_login.approval_help" = "Allow LidPop in System Settings → General → Login Items for Launch at Login to take effect";
+"settings.screen_mode.active" = "Active Screen";
+"settings.screen_mode.primary" = "Primary Screen";
+"settings.screen_mode.mouse" = "Screen With Cursor";
+"settings.menubar_style.icon_and_battery" = "Icon + Lowest Battery";
+"settings.menubar_style.icon_only" = "Icon Only";
+"settings.motion.always_enabled" = "Always On";
+"settings.motion.follow_system" = "Follow System";
+
+/* 设备管理弹窗 */
+"device_manager.title" = "Device Manager";
+"device_manager.subtitle" = "Manage popup skins, per-device appearance, manual bindings, and ignored list";
+"device_manager.skin_section.title" = "Popup Skin & Appearance";
+"device_manager.skin_section.open_folder" = "Open Folder";
+"device_manager.skin_section.reload.help" = "Rescan local skins folder";
+"device_manager.skin_section.current_skin" = "Active Skin";
+"device_manager.skin_section.per_device" = "Device Look";
+"device_manager.skin_section.broadcast_picker" = "Broadcast Device";
+"device_manager.skin_section.select_broadcast" = "Select broadcast device…";
+"device_manager.skin_section.appearance_picker" = "Appearance";
+"device_manager.skin_section.auto_with_title" = "Auto (%@)";
+"device_manager.skin_section.auto" = "Auto";
+"device_manager.skin_section.restore_auto" = "Use Auto";
+"device_manager.binding.title" = "Manual Device Binding";
+"device_manager.binding.bound_count" = "Bound %d";
+"device_manager.binding.subtitle" = "Fix matching when headphones are renamed or you own multiple pairs of the same model";
+"device_manager.binding.paired_picker" = "Paired Device";
+"device_manager.binding.select_paired" = "Select paired…";
+"device_manager.ignored.title" = "Ignored Devices";
+"device_manager.ignored.empty" = "No ignored devices. Use the popup menu or Nearby tab to ignore unfamiliar headphones.";
+"device_manager.ignored.restore_popup" = "Restore";
+
+/* 视觉造型与皮肤 */
+"visual.profile.xiaomi_white" = "Xiaomi · Ceramic White";
+"visual.profile.xiaomi_black" = "Xiaomi · Obsidian Black";
+"visual.profile.airpods_pro" = "AirPods Pro";
+"visual.profile.airpods_max_midnight" = "AirPods Max · Midnight";
+"visual.profile.airpods_max_silver" = "AirPods Max · Silver";
+"visual.profile.beats_sandstone" = "Beats Studio Pro · Sandstone";
+"visual.profile.beats_black" = "Beats Studio Pro · Obsidian Black";
+"visual.skin.default.title" = "Default (Generic 3D)";
+"visual.skin.default.subtitle_fallback" = "Generic 3D skin placeholder; currently falls back to built-in vector art";
+"visual.skin.default.subtitle_count" = "%d generic 3D models loaded; remaining models fall back to vector art";
+"visual.skin.vector.title" = "Classic Vector";
+"visual.skin.vector.subtitle" = "Procedural vector artwork with full lid-open animation";
+"visual.skin.local.subtitle_desc" = "%@ · Matched %d models";
+"visual.skin.local.subtitle_default" = "Local skin · Matched %d models (missing models fall back to default)";
+"visual.skins_readme" = "LidPop Local Popup Skins Directory\n===================================\n\nCreate a subfolder here (e.g., MyCustomSkin) to add a custom skin pack:\n- Name transparent PNG / WebP / HEIC images by model id:\n  airpods_pro.png / airpods_pro_front.png + airpods_pro_upper.png / airpods_pro_closed.png\n  xiaomi_white.png / xiaomi_white_front.png + xiaomi_white_upper.png\n  xiaomi_black.png\n  beats_black.png / beats_sandstone.png\n  airpods_max_silver.png / airpods_max_midnight.png\n- Images may be placed in the skin root folder, or inside png/ or assets/ subfolders.\n- Optionally add skin.json to specify name, author, scale, and offsetY.\n- Return to LidPop Settings → Device Manager → Popup Skin and click Refresh to apply.\n";
+
+/* 运行状态提示 */
+"status.initializing" = "Initializing…";
+"status.scanning" = "Scanning";
+"status.init_failed" = "Initialization failed: %@";
+"status.connecting" = "Connecting %@…";
+"status.connected_switched" = "Connected and switched output to %@";
+"status.switched_output" = "Switched output to %@";
+"status.switching_noise" = "Switching noise control for %@…";
+"status.noise_requested" = "Requested %@ (%@)";
+"status.no_preview_device" = "No headphone available to preview";
+
+/* 友好错误提示 */
+"error.action.connect" = "Connect";
+"error.action.switch_output" = "Switch output";
+"error.action.switch_noise" = "Noise control";
+"error.need_binding" = "%@ failed: no unique paired device matched. Click Bind in the top-right to link it once.";
+"error.device_disconnected" = "%@ failed: the headphone is not connected. Connect it first.";
+"error.audio_endpoint_not_found" = "%@ failed: audio output endpoint not found. Make sure the headphone is connected for audio.";
+"error.channel_timeout_l2cap" = "L2CAP channel timed out (5s); it may be held by macOS audio services.";
+"error.channel_timeout_rfcomm_busy" = "Control channel timed out (5s): the headphone may be connected to a phone (multipoint locks the control channel). Disconnect from the phone or retry on Mac only.";
+"error.native_lstm_missing" = "macOS audio endpoint did not expose 'lstm' control; switch from Control Center instead.";
+"error.native_lstm_readonly" = "macOS 'lstm' control is read-only right now; check lidpop.log or switch from Control Center.";
+"error.native_lstm_unchanged" = "macOS CoreAudio noise mode switch did not take effect; try switching from Control Center first.";
+"error.invalid_mac" = "Invalid Bluetooth MAC address format.";
+"error.generic_failed" = "%@ failed: %@";
+
+/* 日志级别与事件 */
+"log.level.error" = "Error";
+"log.level.info" = "Info";
+"log.level.debug" = "Debug";
+"log.level.error.hint" = "Only failures are recorded";
+"log.level.info.hint" = "Key events such as popups, connections, and config";
+"log.level.debug.hint" = "Most verbose, including Bluetooth frames and advertisements";
+"log.device_ignored" = "Ignored device (auto-popup disabled): %@";
+"log.device_unignored" = "Restored device notifications: %@";
+"log.host_mac_saved" = "Saved host Bluetooth MAC: %@";
+"log.host_mac_save_failed" = "Failed to save host Bluetooth MAC: %@";
+"log.ble_started" = "BLE scanning started";
+"log.runtime_error" = "Error: %@";
+"log.connected_switched" = "Connected & switched output: %@ (input unchanged: %@ -> %@)";
+"log.connect_failed" = "Connection failed (%@): %@";
+"log.switched_output" = "Switched output: %@ (input kept: %@ -> %@)";
+"log.switch_output_failed" = "Switch output failed (%@): %@";
+"log.noise_requested" = "Requested noise control (%@): %@";
+"log.noise_failed" = "Noise control failed (%@): %@";
+"log.preview_skipped" = "Popup skipped: no paired or nearby headphones found";
+"log.config_updated" = "Config hot-reloaded: fast=%d normal=%d";
+"log.config_save_failed" = "Failed to save config: %@";
+"log.device_bound" = "Bound: %@ ↔ %@";
+"log.device_unbound" = "Unbound: %@";
+"log.ignored_popup_skipped" = "Ignored device, popup skipped: %@";
+"log.presentation_quiet" = "Presentation or full-screen detected, muted popup: %@";
+"log.popup_triggered" = "Popup triggered: %@ (%@)";
+"log.popup_dismissed" = "Popup dismissed: %@ (%@)";
+"log.noise_synced" = "%@ noise control synced: %@";

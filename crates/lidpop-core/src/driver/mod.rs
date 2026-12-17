@@ -48,11 +48,11 @@ pub struct StatePatch {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DriverError {
-    #[error("会话还没准备好（握手/鉴权未完成）")]
+    #[error("Control session is not ready (handshake/auth pending)")]
     NotReady,
-    #[error("设备不支持该指令: {0}")]
+    #[error("Unsupported device command: {0}")]
     Unsupported(String),
-    #[error("协议错误: {0}")]
+    #[error("Protocol error: {0}")]
     Protocol(String),
 }
 

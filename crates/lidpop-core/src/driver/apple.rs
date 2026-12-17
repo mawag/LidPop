@@ -232,7 +232,7 @@ impl ControlSession for AppleAapSession {
                     out.push(DriverOutput::StateChanged(StatePatch {
                         toggles: Some(vec![FeatureToggle {
                             key: "conversation_awareness".into(),
-                            label: "对话感知".into(),
+                            label: "Conversation Awareness".into(),
                             enabled,
                         }]),
                         ..Default::default()

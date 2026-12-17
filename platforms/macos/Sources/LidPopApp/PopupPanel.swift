@@ -16,9 +16,9 @@ enum PopupScreenMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .active: return "当前活跃屏幕"
-        case .primary: return "固定主屏幕"
-        case .mouse: return "鼠标所在屏幕"
+        case .active: return L10n.t("settings.screen_mode.active")
+        case .primary: return L10n.t("settings.screen_mode.primary")
+        case .mouse: return L10n.t("settings.screen_mode.mouse")
         }
     }
 

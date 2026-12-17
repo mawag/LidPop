@@ -1,0 +1,240 @@
+/* 通用操作与词汇 */
+"common.done" = "完成";
+"common.refresh" = "刷新";
+"common.save" = "保存";
+"common.back" = "返回";
+"common.bind" = "绑定";
+"common.unbind" = "解绑";
+"common.ignore" = "忽略";
+"common.ignored" = "已忽略";
+"common.connect" = "连接";
+"common.unnamed_device" = "未命名设备";
+
+/* 应用语言 */
+"language.label" = "语言:";
+"language.follow_system" = "跟随系统";
+
+/* 音频设备名称与切换 */
+"audio.unknown_output" = "未知输出";
+"audio.unknown_input" = "未知输入";
+"audio.built_in_speaker" = "内置扬声器";
+
+/* 佩戴状态 */
+"wear.wearing" = "佩戴中";
+"wear.left_in_ear" = "左耳入耳";
+"wear.right_in_ear" = "右耳入耳";
+"wear.in_ear" = "入耳中";
+"wear.not_worn" = "未佩戴";
+
+/* 降噪模式 */
+"anc.off.title" = "关闭";
+"anc.off.subtitle" = "标准均衡 · 关闭降噪控制";
+"anc.nc.title" = "降噪";
+"anc.nc.subtitle" = "主动降噪 · 隔绝环境噪音";
+"anc.transparency.title" = "通透";
+"anc.transparency.subtitle" = "通透模式 · 清晰聆听周围";
+"anc.adaptive.title" = "自适应";
+"anc.adaptive.subtitle" = "自适应降噪 · 智能调节环境声";
+"anc.custom.subtitle" = "%@ · 自定义声学预设";
+
+/* 菜单栏面板 */
+"menubar.default_output_format" = "默认输出：%@";
+"menubar.input_locked_format" = "输入：%@（保持独立 · 锁定高清音质）";
+"menubar.switch_to_speakers" = "切回扬声器";
+"menubar.switch_to_speakers.help" = "将系统默认音频输出切回内置扬声器";
+"menubar.tab.my_devices" = "我的设备";
+"menubar.tab.nearby" = "附近广播";
+"menubar.empty.paired" = "系统暂无已配对蓝牙耳机";
+"menubar.empty.nearby.title" = "暂未收到附近耳机广播";
+"menubar.empty.nearby.subtitle" = "打开耳机充电盒靠近 Mac 即可自动发现";
+"menubar.status.connected" = "已连接";
+"menubar.card.connecting" = "正在连接…";
+"menubar.card.current_default_output" = "当前默认输出";
+"menubar.card.set_default_output" = "设为默认输出";
+"menubar.card.connect_and_switch" = "连接并切输出";
+"menubar.card.switch_output_only" = "仅切输出";
+"menubar.card.preview_popup.help" = "为此设备弹出卡片预览";
+"menubar.logs.waiting" = "等待蓝牙设备广播…";
+"menubar.logs.view" = "查看日志";
+"menubar.footer.open_popup" = "打开弹窗";
+"menubar.footer.open_popup.help" = "为当前耳机打开悬浮弹窗";
+"menubar.footer.open_popup.disabled_help" = "暂无已配对或附近广播的耳机设备";
+"menubar.footer.settings" = "设置与校准";
+"menubar.footer.quit" = "退出";
+"menubar.battery.single_format" = "电量 %d%%%@";
+"menubar.battery.tws_format" = "左 %@ · 右 %@ · 盒 %@";
+"menubar.logs_drawer.title" = "运行日志";
+"menubar.logs_drawer.copy.help" = "复制最近日志";
+"menubar.logs_drawer.copied.help" = "已复制最近日志";
+"menubar.logs_drawer.log_file" = "日志文件";
+"menubar.logs_drawer.log_file.help" = "在外部文本编辑器中打开完整日志文件";
+"menubar.logs_drawer.level_label" = "日志级别";
+"menubar.logs_drawer.empty.error_title" = "暂无错误日志";
+"menubar.logs_drawer.empty.default_title" = "暂无运行日志";
+"menubar.logs_drawer.empty.error_hint" = "当前仅记录失败信息。想查看弹窗触发与设备连接过程，可切到「信息」级别。";
+"menubar.logs_drawer.empty.default_hint" = "已开始记录%@级别日志，等待事件写入…";
+"menubar.logs_drawer.switch_to_info" = "切换至信息级别";
+
+/* 悬浮弹窗卡片 */
+"popup.status.connected" = "已连本机";
+"popup.status.nearby" = "在附近";
+"popup.action.bind.help" = "绑定到系统已配对设备";
+"popup.action.replay.help" = "重播开盖动画";
+"popup.action.more.help" = "更多设备操作";
+"popup.action.ignore_device" = "不再提示此设备";
+"popup.action.close.help" = "关闭弹窗";
+"popup.battery.left" = "左耳";
+"popup.battery.right" = "右耳";
+"popup.battery.case" = "充电盒";
+"popup.battery.headphone_remaining" = "耳机剩余电量";
+"popup.battery.charging" = "充电中";
+"popup.battery.low" = "电量偏低";
+"popup.button.connecting" = "正在连接…";
+"popup.button.already_default" = "已是默认输出（点击切回扬声器）";
+"popup.button.switch_default" = "切换为默认输出";
+"popup.button.connect_and_switch" = "连接并切输出";
+"popup.countdown.paused" = "已暂停自动关闭 · 移出后继续";
+"popup.countdown.closing_in" = "%d 秒后自动收起 · 悬停可保持";
+
+/* 设置与校准 */
+"settings.window.title" = "LidPop 设置与校准";
+"settings.footer.default_hint" = "参数保存后即时生效，无需重启 LidPop";
+"settings.footer.restored_defaults" = "已恢复默认参数（点击「保存」生效）";
+"settings.footer.save_failed_mac" = "保存失败，请检查 MAC 地址格式";
+"settings.footer.launch_login_failed" = "开机自启设置失败：%@";
+"settings.footer.restore_defaults" = "恢复默认";
+"settings.monitor.title" = "实时附近信号监测";
+"settings.monitor.subtitle" = "(拖动下方阈值可实时预览分区)";
+"settings.monitor.fast_badge" = "快弹区 ≥ %d";
+"settings.monitor.normal_badge" = "普通区 ≥ %d";
+"settings.monitor.pause" = "暂停";
+"settings.monitor.resume" = "继续";
+"settings.monitor.empty.title" = "暂未检测到附近耳机广播";
+"settings.monitor.empty.subtitle" = "打开耳机充电盒靠近 Mac，即可在此处看到实时信号强度与触发分区";
+"settings.monitor.zone.fast" = "快弹";
+"settings.monitor.zone.trigger" = "触发";
+"settings.monitor.zone.ignore" = "忽略";
+"settings.policy.title" = "信号阈值与确认策略";
+"settings.policy.fast_rssi" = "强信号快弹阈值";
+"settings.policy.normal_rssi" = "普通触发阈值";
+"settings.policy.window_packets" = "普通通道包数";
+"settings.policy.window_packets_value" = "%d 包";
+"settings.policy.window_max_ms" = "确认窗口时长";
+"settings.rhythm.title" = "弹窗节奏与显示偏好";
+"settings.rhythm.auto_dismiss" = "弹窗自动消失";
+"settings.rhythm.cooldown" = "弹窗冷却时间";
+"settings.rhythm.absence" = "离场解锁时间";
+"settings.rhythm.seconds_value" = "%d 秒";
+"settings.rhythm.screen" = "弹窗显示屏幕";
+"settings.rhythm.host_mac" = "本机蓝牙地址";
+"settings.rhythm.host_mac.placeholder" = "可选（如 aa:bb:cc）";
+"settings.prefs.menu_bar" = "菜单栏:";
+"settings.prefs.motion" = "动效:";
+"settings.prefs.quiet_presentation" = "投屏防打扰";
+"settings.prefs.device_manager" = "设备管理";
+"settings.prefs.device_manager_count" = "设备管理 (%d)";
+"settings.launch_at_login" = "开机自启";
+"settings.launch_at_login.approval_help" = "还需要在「系统设置 → 通用 → 登录项」里允许 LidPop，开机自启才会生效";
+"settings.screen_mode.active" = "当前活跃屏幕";
+"settings.screen_mode.primary" = "固定主屏幕";
+"settings.screen_mode.mouse" = "鼠标所在屏幕";
+"settings.menubar_style.icon_and_battery" = "图标 + 最低电量";
+"settings.menubar_style.icon_only" = "仅图标";
+"settings.motion.always_enabled" = "始终开启";
+"settings.motion.follow_system" = "跟随系统";
+
+/* 设备管理弹窗 */
+"device_manager.title" = "设备管理";
+"device_manager.subtitle" = "管理弹窗皮肤、单设备外观、手动绑定与忽略名单";
+"device_manager.skin_section.title" = "弹窗皮肤与外观";
+"device_manager.skin_section.open_folder" = "打开目录";
+"device_manager.skin_section.reload.help" = "重新扫描本地皮肤目录";
+"device_manager.skin_section.current_skin" = "当前皮肤";
+"device_manager.skin_section.per_device" = "单机外观";
+"device_manager.skin_section.broadcast_picker" = "广播设备";
+"device_manager.skin_section.select_broadcast" = "选择广播设备…";
+"device_manager.skin_section.appearance_picker" = "外观";
+"device_manager.skin_section.auto_with_title" = "自动识别（%@）";
+"device_manager.skin_section.auto" = "自动识别";
+"device_manager.skin_section.restore_auto" = "恢复自动";
+"device_manager.binding.title" = "手动绑定设备";
+"device_manager.binding.bound_count" = "已绑定 %d";
+"device_manager.binding.subtitle" = "解决自定义改名耳机或同款多副无法自动关联的问题";
+"device_manager.binding.paired_picker" = "系统已配对";
+"device_manager.binding.select_paired" = "选择已配对…";
+"device_manager.ignored.title" = "已忽略设备";
+"device_manager.ignored.empty" = "暂无已忽略设备。在弹窗右上角菜单或附近广播中可一键忽略陌生耳机。";
+"device_manager.ignored.restore_popup" = "恢复弹窗";
+
+/* 视觉造型与皮肤 */
+"visual.profile.xiaomi_white" = "小米 · 陶瓷白";
+"visual.profile.xiaomi_black" = "小米 · 曜石黑";
+"visual.profile.airpods_pro" = "AirPods Pro";
+"visual.profile.airpods_max_midnight" = "AirPods Max · 午夜色";
+"visual.profile.airpods_max_silver" = "AirPods Max · 银色";
+"visual.profile.beats_sandstone" = "Beats Studio Pro · 砂岩米";
+"visual.profile.beats_black" = "Beats Studio Pro · 曜石黑";
+"visual.skin.default.title" = "默认（无商标 3D 渲染）";
+"visual.skin.default.subtitle_fallback" = "无商标 3D 渲染皮肤占位，当前自动回退至内置矢量";
+"visual.skin.default.subtitle_count" = "已内置 %d 款无商标 3D 渲染图，其余自动回退矢量";
+"visual.skin.vector.title" = "经典矢量";
+"visual.skin.vector.subtitle" = "纯代码矢量绘制，开合盖动画完整";
+"visual.skin.local.subtitle_desc" = "%@ · 已匹配 %d 款";
+"visual.skin.local.subtitle_default" = "本地皮肤 · 已匹配 %d 款机型（缺失回退默认）";
+"visual.skins_readme" = "LidPop 本地弹窗皮肤目录\n========================\n\n在当前目录下新建一个子文件夹（例如 MyCustomSkin），即可作为一个独立皮肤包：\n- 支持直接按机型 id 命名 PNG / WebP / HEIC 透明图片：\n  airpods_pro.png / airpods_pro_front.png + airpods_pro_upper.png / airpods_pro_closed.png\n  xiaomi_white.png / xiaomi_white_front.png + xiaomi_white_upper.png\n  xiaomi_black.png\n  beats_black.png / beats_sandstone.png\n  airpods_max_silver.png / airpods_max_midnight.png\n- 图片可直接放在皮肤包根目录，或放入其 png/、assets/ 子目录。\n- 可选添加 skin.json 声明名称、作者、缩放(scale)与纵向微调(offsetY)。\n- 放入后回到 LidPop「设置 → 设备管理 → 弹窗皮肤」点击刷新即可切换。\n";
+
+/* 运行状态提示 */
+"status.initializing" = "正在初始化…";
+"status.scanning" = "扫描中";
+"status.init_failed" = "初始化失败: %@";
+"status.connecting" = "正在连接 %@…";
+"status.connected_switched" = "已连接并切输出到 %@";
+"status.switched_output" = "已切输出到 %@";
+"status.switching_noise" = "正在切换 %@ 降噪…";
+"status.noise_requested" = "已请求切换降噪: %@ (%@)";
+"status.no_preview_device" = "暂无可预览的耳机设备";
+
+/* 友好错误提示 */
+"error.action.connect" = "连接";
+"error.action.switch_output" = "切输出";
+"error.action.switch_noise" = "降噪切换";
+"error.need_binding" = "%@失败：未找到唯一配对设备，请点右上角「绑定」关联一次";
+"error.device_disconnected" = "%@失败：设备未连接，请先连接后再试";
+"error.audio_endpoint_not_found" = "%@失败：未找到匹配的音频输出端点，请确认设备已作为音频设备连接";
+"error.channel_timeout_l2cap" = "等待 L2CAP 通道超时（5s），可能被系统音频服务占用";
+"error.channel_timeout_rfcomm_busy" = "通道打开超时（5s）：耳机可能正连着手机（双连会占用控制通道），请断开手机蓝牙或单连本机后重试";
+"error.native_lstm_missing" = "当前 macOS 音频端点未暴露 'lstm' 降噪控制属性，可在系统控制中心切换";
+"error.native_lstm_readonly" = "CoreAudio 端点暴露了 'lstm' 属性但当前不可写，可查看 lidpop.log 或在系统控制中心切换";
+"error.native_lstm_unchanged" = "macOS CoreAudio 切换降噪未生效，请先在系统控制中心切换一次";
+"error.invalid_mac" = "本机蓝牙 MAC 地址格式无效。";
+"error.generic_failed" = "%@失败: %@";
+
+/* 日志级别与事件 */
+"log.level.error" = "错误";
+"log.level.info" = "信息";
+"log.level.debug" = "调试";
+"log.level.error.hint" = "只记录失败";
+"log.level.info.hint" = "关键事件，如弹窗、连接、配置";
+"log.level.debug.hint" = "最详细，含蓝牙收发字节和设备广播";
+"log.device_ignored" = "已忽略设备（不再自动弹窗）: %@";
+"log.device_unignored" = "已恢复提示设备: %@";
+"log.host_mac_saved" = "已写入本机蓝牙地址: %@";
+"log.host_mac_save_failed" = "写入本机蓝牙地址失败: %@";
+"log.ble_started" = "BLE 扫描已启动";
+"log.runtime_error" = "错误: %@";
+"log.connected_switched" = "连接并切输出: %@（输入保持不变: %@ -> %@）";
+"log.connect_failed" = "连接失败(%@): %@";
+"log.switched_output" = "切输出: %@（输入保持: %@ -> %@）";
+"log.switch_output_failed" = "切输出失败(%@): %@";
+"log.noise_requested" = "已请求切换降噪(%@): %@";
+"log.noise_failed" = "降噪失败(%@): %@";
+"log.preview_skipped" = "打开弹窗已跳过：当前没有已配对或附近广播的耳机设备";
+"log.config_updated" = "配置已热更新: fast=%d normal=%d";
+"log.config_save_failed" = "保存配置失败: %@";
+"log.device_bound" = "已绑定: %@ ↔ %@";
+"log.device_unbound" = "已解绑: %@";
+"log.ignored_popup_skipped" = "已忽略设备，跳过弹窗: %@";
+"log.presentation_quiet" = "检测到投屏/全屏演示，已静默: %@";
+"log.popup_triggered" = "触发弹窗事件: %@ (%@)";
+"log.popup_dismissed" = "弹窗结束: %@ (%@)";
+"log.noise_synced" = "%@ 降噪状态同步: %@";

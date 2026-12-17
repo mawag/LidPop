@@ -391,9 +391,11 @@ impl LidPopRuntime {
                     last_err = None;
                     break;
                 }
-                Err(HalError::DeviceNotFound(m)) if attempt < 10 => {
+                Err(HalError::DeviceNotFound(m) | HalError::AudioEndpointNotFound(m))
+                    if attempt < 10 =>
+                {
                     debug!("切输出第 {attempt} 次未找到音频端点，300ms 后重试: {m}");
-                    last_err = Some(HalError::DeviceNotFound(m));
+                    last_err = Some(HalError::AudioEndpointNotFound(m));
                     std::thread::sleep(Duration::from_millis(300));
                 }
                 Err(e) => {
@@ -657,7 +659,7 @@ impl LidPopRuntime {
         let Some(session) = DriverRegistry::with_builtins().create_session(brand, None) else {
             error!("不支持的品牌，无法创建控制会话: {brand}");
             return Err(FfiError::Unsupported {
-                msg: format!("暂不支持 {brand} 的控制会话"),
+                msg: format!("Unsupported control session for brand: {brand}"),
             });
         };
 
@@ -794,12 +796,10 @@ impl LidPopRuntime {
             let res = self.store.lock().unwrap().resolve(&dev, paired);
             return match res {
                 BindingResolution::Matched(p) => Ok((p, Some(dev))),
-                BindingResolution::Ambiguous(_) => Err(FfiError::DeviceNotFound {
-                    msg: format!("匹配到多台同名设备，请先在设置中手动绑定: {}", dev.name),
-                }),
-                BindingResolution::Unmatched => Err(FfiError::DeviceNotFound {
-                    msg: format!("系统已配对列表里没找到: {}", dev.name),
-                }),
+                BindingResolution::Ambiguous(_) => {
+                    Err(FfiError::AmbiguousDevice { name: dev.name })
+                }
+                BindingResolution::Unmatched => Err(FfiError::DeviceNotPaired { name: dev.name }),
             };
         }
 
@@ -817,7 +817,7 @@ impl LidPopRuntime {
         }
 
         Err(FfiError::DeviceNotFound {
-            msg: format!("未找到设备: {key}"),
+            msg: key.to_string(),
         })
     }
 }
@@ -949,9 +949,7 @@ mod tests {
             let mut miss = self.audio_miss_times.lock().unwrap();
             if *miss > 0 {
                 *miss -= 1;
-                return Err(FfiError::DeviceNotFound {
-                    msg: "等待系统音频注册".into(),
-                });
+                return Err(FfiError::AudioEndpointNotFound { hint: device_hint });
             }
             *self.audio_out.lock().unwrap() = Some(device_hint);
             Ok(())
@@ -1388,5 +1386,91 @@ mod tests {
                     && patch.noise_control.as_ref().map(|n| &n.mode) == Some(&FfiAncMode::Transparency)
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 解析多台同名或未配对设备返回结构化语义错误() {
+        let dir_amb = temp_dir("ambiguous-dev");
+        let _ = std::fs::remove_dir_all(&dir_amb);
+        let hal_amb = MockFfiHal::new(vec![
+            FfiPairedDevice {
+                name: "Beats Studio Pro".into(),
+                address: "02:00:00:11:22:01".into(),
+                connected: false,
+                vendor_id: Some(0x004C),
+                product_id: Some(0x2017),
+            },
+            FfiPairedDevice {
+                name: "Beats Studio Pro".into(),
+                address: "02:00:00:11:22:02".into(),
+                connected: false,
+                vendor_id: Some(0x004C),
+                product_id: Some(0x2017),
+            },
+        ]);
+        let rt_amb = LidPopRuntime::new(
+            Some(dir_amb.to_string_lossy().into()),
+            hal_amb,
+            MockListener::new(),
+        )
+        .unwrap();
+
+        let pkt = lidpop_core::model::RawBlePacket {
+            timestamp_ms: 1000,
+            event_kind: "manufacturer_data".into(),
+            peripheral_id: "beats-uuid-amb".into(),
+            local_name: Some("LE-Beats".into()),
+            rssi: Some(-55),
+            tx_power: None,
+            manufacturer_data: [(
+                0x004C,
+                "071901172000088007070000550f0f0000000000000000905cdbb2".into(),
+            )]
+            .into_iter()
+            .collect(),
+            service_data: Default::default(),
+            services: vec![],
+        };
+        rt_amb.engine.lock().unwrap().handle_packet(&pkt);
+        let dev_id = rt_amb.list_devices()[0].id.clone();
+        let err_amb = rt_amb.connect(dev_id.clone());
+        assert!(matches!(err_amb, Err(FfiError::AmbiguousDevice { .. })));
+        let _ = std::fs::remove_dir_all(&dir_amb);
+
+        // 未配对场景应返回 DeviceNotPaired
+        let dir_unp = temp_dir("unpaired-dev");
+        let _ = std::fs::remove_dir_all(&dir_unp);
+        let rt_unp = LidPopRuntime::new(
+            Some(dir_unp.to_string_lossy().into()),
+            MockFfiHal::new(vec![]),
+            MockListener::new(),
+        )
+        .unwrap();
+        rt_unp.engine.lock().unwrap().handle_packet(&pkt);
+        let err_unp = rt_unp.connect(dev_id);
+        assert!(matches!(err_unp, Err(FfiError::DeviceNotPaired { .. })));
+        let _ = std::fs::remove_dir_all(&dir_unp);
+    }
+
+    #[test]
+    fn 通道超时及语义错误在_hal_与_ffi_间无损转换() {
+        for is_l2cap in [true, false] {
+            let hal_err = HalError::ChannelTimeoutBusy { is_l2cap };
+            let ffi_err: FfiError = hal_err.clone().into();
+            assert!(matches!(
+                ffi_err,
+                FfiError::ChannelTimeoutBusy { is_l2cap: v } if v == is_l2cap
+            ));
+            let back: HalError = ffi_err.into();
+            assert_eq!(back, hal_err);
+        }
+
+        let disconn = HalError::DeviceDisconnected("aa:bb".into());
+        let back_disconn: HalError = FfiError::from(disconn.clone()).into();
+        assert_eq!(back_disconn, disconn);
+
+        let ep = HalError::AudioEndpointNotFound("speaker".into());
+        let back_ep: HalError = FfiError::from(ep.clone()).into();
+        assert_eq!(back_ep, ep);
     }
 }

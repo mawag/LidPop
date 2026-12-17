@@ -30,6 +30,8 @@ jobs:
       - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: 检查多语言资源与代码引用
+        run: python3 scripts/check-i18n.py
       - name: 构建 LidPop.app（debug，arm64 + x86_64 通用二进制）
         run: ./scripts/build-macos.sh --debug --universal
       - name: 构建单文件采集 CLI（arm64 + x86_64 通用二进制）
@@ -40,6 +42,13 @@ jobs:
           archs="$(lipo -archs target/LidPop.app/Contents/MacOS/LidPopApp)"
           echo "App 架构: $archs"
           [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
+          for lang in en zh-Hans; do
+            test -f "target/LidPop.app/Contents/Resources/${lang}.lproj/Localizable.strings"
+            test -f "target/LidPop.app/Contents/Resources/${lang}.lproj/InfoPlist.strings"
+          done
+          dev_region="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDevelopmentRegion' target/LidPop.app/Contents/Info.plist)"
+          echo "CFBundleDevelopmentRegion: $dev_region"
+          [[ "$dev_region" == "en" ]]
           cap_archs="$(lipo -archs target/lidpop-capture-macos-universal)"
           echo "Capture CLI 架构: $cap_archs"
           [[ " $cap_archs " == *" arm64 "* && " $cap_archs " == *" x86_64 "* ]]

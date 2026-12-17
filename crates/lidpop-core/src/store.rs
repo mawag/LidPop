@@ -31,9 +31,9 @@ pub enum BindingResolution {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("读写绑定文件失败: {0}")]
+    #[error("Failed to read or write bindings file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("绑定文件格式不对: {0}")]
+    #[error("Invalid bindings file format: {0}")]
     Parse(#[from] serde_json::Error),
 }
 

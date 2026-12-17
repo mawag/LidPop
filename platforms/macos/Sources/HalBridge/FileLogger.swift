@@ -17,14 +17,6 @@ public enum LidPopLogLevel: Int, CaseIterable, Identifiable, Comparable {
         }
     }
 
-    public var hint: String {
-        switch self {
-        case .debug: return "最详细，含蓝牙收发字节和设备广播"
-        case .info: return "关键事件，如弹窗、连接、配置"
-        case .error: return "只记录失败"
-        }
-    }
-
     public static func < (lhs: LidPopLogLevel, rhs: LidPopLogLevel) -> Bool {
         lhs.rawValue < rhs.rawValue
     }

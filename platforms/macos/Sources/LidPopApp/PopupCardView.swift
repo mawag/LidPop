@@ -24,7 +24,10 @@ struct PopupCardView: View {
     }
 
     private var displayTitle: String {
-        pairedMatch?.name ?? device.name
+        if let pairedMatch {
+            return state.displayPairedName(pairedMatch)
+        }
+        return device.name
     }
 
     private var isConnecting: Bool {
@@ -60,6 +63,8 @@ struct PopupCardView: View {
     }
 
     var body: some View {
+        // 订阅语言切换状态，确保弹窗展开期间切语言也能即时刷新全部文案
+        let _ = state.appLanguage
         ZStack(alignment: .top) {
             VStack(spacing: 12) {
                 // 顶部：设备名 + 状态胶囊 + 3D视角切换/更多/关闭
@@ -106,7 +111,7 @@ struct PopupCardView: View {
                 primaryActionButton
 
                 // 底部倒计时进度提示文案（隔离在独立子视图内，避免 50ms 重建主卡片）
-                PopupCountdownFooter(countdown: model.countdown)
+                PopupCountdownFooter(countdown: model.countdown, language: state.appLanguage)
             }
             .padding(.horizontal, 18)
             .padding(.top, 18)
@@ -139,7 +144,7 @@ struct PopupCardView: View {
                         Circle()
                             .fill(device.connection == .connected ? LidPopPalette.batteryGreen : Color.secondary.opacity(0.6))
                             .frame(width: 5.5, height: 5.5)
-                        Text(device.connection == .connected ? "已连本机" : "在附近")
+                        Text(device.connection == .connected ? L10n.t("popup.status.connected") : L10n.t("popup.status.nearby"))
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(device.connection == .connected ? LidPopPalette.batteryGreen : Color.secondary)
                     }
@@ -182,7 +187,7 @@ struct PopupCardView: View {
                             .foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(.plain)
-                    .help("绑定到系统已配对设备")
+                    .help(L10n.t("popup.action.bind.help"))
                 }
 
                 // 重播开盖动画
@@ -196,11 +201,11 @@ struct PopupCardView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("重播开盖动画")
+                .help(L10n.t("popup.action.replay.help"))
 
                 if !device.id.hasPrefix("paired:") {
                     Menu {
-                        Button("不再提示此设备", role: .destructive) {
+                        Button(L10n.t("popup.action.ignore_device"), role: .destructive) {
                             state.ignoreDevice(id: device.id, name: displayTitle)
                         }
                     } label: {
@@ -213,7 +218,7 @@ struct PopupCardView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .frame(width: 24, height: 24)
-                    .help("更多设备操作")
+                    .help(L10n.t("popup.action.more.help"))
                 }
 
                 Button {
@@ -226,7 +231,7 @@ struct PopupCardView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("关闭弹窗")
+                .help(L10n.t("popup.action.close.help"))
             }
         }
     }
@@ -249,7 +254,7 @@ struct PopupCardView: View {
 
             HStack(spacing: 10) {
                 BatteryRingTile(
-                    label: "左耳",
+                    label: L10n.t("popup.battery.left"),
                     percent: device.battery.left,
                     charging: device.battery.chargingLeft,
                     dimmed: leftDimmed,
@@ -257,7 +262,7 @@ struct PopupCardView: View {
                     reduceMotion: reduceMotion
                 )
                 BatteryRingTile(
-                    label: "右耳",
+                    label: L10n.t("popup.battery.right"),
                     percent: device.battery.right,
                     charging: device.battery.chargingRight,
                     dimmed: rightDimmed,
@@ -265,7 +270,7 @@ struct PopupCardView: View {
                     reduceMotion: reduceMotion
                 )
                 BatteryRingTile(
-                    label: "充电盒",
+                    label: L10n.t("popup.battery.case"),
                     percent: device.battery.caseBox,
                     charging: device.battery.chargingCase,
                     dimmed: false,
@@ -332,19 +337,27 @@ struct PopupCardView: View {
                 if isConnecting {
                     ProgressView()
                         .controlSize(.small)
-                    Text("正在连接…")
+                    Text(L10n.t("popup.button.connecting"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 } else if isCurrentDefaultOutput {
                     Image(systemName: "checkmark.circle.fill")
                         .modifier(SymbolReplaceModifier())
-                    Text("已是默认输出（点击切回扬声器）")
+                    Text(L10n.t("popup.button.already_default"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 } else if device.connection == .connected {
                     Image(systemName: "speaker.wave.2.fill")
                         .modifier(SymbolReplaceModifier())
-                    Text("切换为默认输出")
+                    Text(L10n.t("popup.button.switch_default"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 } else {
                     Image(systemName: "headphones")
                         .modifier(SymbolReplaceModifier())
-                    Text("连接并切输出")
+                    Text(L10n.t("popup.button.connect_and_switch"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
             }
             .font(.system(size: 13, weight: .semibold))
@@ -377,11 +390,11 @@ struct PopupCardView: View {
     private func wearLabel(_ w: FfiWearState?) -> String? {
         guard let w else { return nil }
         switch (w.leftInEar, w.rightInEar) {
-        case (true?, true?): return "佩戴中"
-        case (true?, false?): return "左耳入耳"
-        case (false?, true?): return "右耳入耳"
-        case (true?, nil), (nil, true?): return "入耳中"
-        case (false?, false?): return "未佩戴"
+        case (true?, true?): return L10n.t("wear.wearing")
+        case (true?, false?): return L10n.t("wear.left_in_ear")
+        case (false?, true?): return L10n.t("wear.right_in_ear")
+        case (true?, nil), (nil, true?): return L10n.t("wear.in_ear")
+        case (false?, false?): return L10n.t("wear.not_worn")
         default: return nil
         }
     }
@@ -391,9 +404,15 @@ struct PopupCardView: View {
 
 private struct PopupCountdownFooter: View {
     @ObservedObject var countdown: PopupCountdownModel
+    let language: AppLanguage
 
     var body: some View {
-        Text(countdown.isHovered ? "已暂停自动关闭 · 移出后继续" : "\(countdown.remainingSeconds) 秒后自动收起 · 悬停可保持")
+        let _ = language
+        Text(
+            countdown.isHovered
+                ? L10n.t("popup.countdown.paused")
+                : L10n.f("popup.countdown.closing_in", countdown.remainingSeconds)
+        )
             .font(.system(size: 10.5))
             .foregroundStyle(countdown.isHovered ? LidPopPalette.batteryAmber : .secondary)
             .animation(.easeInOut(duration: 0.2), value: countdown.isHovered)
@@ -505,15 +524,15 @@ private struct OverEarBatteryWideCard: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("耳机剩余电量")
+                    Text(L10n.t("popup.battery.headphone_remaining"))
                         .font(.system(size: 12, weight: .medium))
                     Spacer()
                     if charging {
-                        Label("充电中", systemImage: "bolt.fill")
+                        Label(L10n.t("popup.battery.charging"), systemImage: "bolt.fill")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(LidPopPalette.batteryGreen)
                     } else if let p = percent, p <= 20 {
-                        Text("电量偏低")
+                        Text(L10n.t("popup.battery.low"))
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(LidPopPalette.batteryRed)
                     }

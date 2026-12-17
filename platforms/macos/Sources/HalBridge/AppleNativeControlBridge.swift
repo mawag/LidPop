@@ -72,19 +72,19 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
     /// 切换 Apple/Beats 设备的聆听模式（只信任 CoreAudio 'lstm' 写入且真实回读一致）
     public func setListeningMode(address: String, mode: FfiAncMode) throws -> FfiStatePatch? {
         guard let targetByte = Self.ancModeToByte(mode) else {
-            throw FfiError.Unsupported(msg: "Apple 原生接口不支持该降噪模式")
+            throw FfiError.Unsupported(msg: "Unsupported Apple listening mode")
         }
         guard let device = findPairedDevice(address: address) else {
-            throw FfiError.DeviceNotFound(msg: "未在已配对列表中找到: \(address)")
+            throw FfiError.DeviceNotPaired(name: address)
         }
         guard device.isConnected() else {
-            throw FfiError.Platform(msg: "设备未连接，请先连接后再切换降噪")
+            throw FfiError.DeviceDisconnected(address: address)
         }
 
         let devices = findMatchingAudioDevices(address: address)
         if devices.isEmpty {
             LidPopLogger.error("APPLE", "切换失败 addr=\(address): CoreAudio 中未找到任何包含该 MAC 的音频端点")
-            throw FfiError.Platform(msg: "未找到匹配的 CoreAudio 蓝牙音频端点，请确认耳机已作为音频设备连接")
+            throw FfiError.AudioEndpointNotFound(hint: address)
         }
 
         let summary = devices.map { "\($0.id)(\($0.uid), out=\($0.hasOutput))" }.joined(separator: "; ")
@@ -98,7 +98,7 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
 
         if lstmTargets.isEmpty {
             LidPopLogger.error("APPLE", "所有匹配 CoreAudio 端点及其 Control/Stream 均未暴露 'lstm' 属性")
-            throw FfiError.Platform(msg: "当前 macOS 音频端点未暴露 'lstm' 降噪控制属性，可运行 probe-apple 核对端点信息，或在系统控制中心切换")
+            throw FfiError.NativeControlUnavailable(reason: "lstm_missing")
         }
 
         for t in lstmTargets {
@@ -110,7 +110,7 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
 
         let writable = lstmTargets.filter(\.settable)
         if writable.isEmpty {
-            throw FfiError.Platform(msg: "CoreAudio 端点暴露了 'lstm' 属性但当前不可写，可查看 lidpop.log 诊断或用系统控制中心切换")
+            throw FfiError.NativeControlUnavailable(reason: "lstm_readonly")
         }
 
         var writeErrors: [String] = []
@@ -132,33 +132,33 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
             if readBack.byte == targetByte {
                 return buildStatePatch(device: device, address: address, overrideMode: mode)
             }
-            writeErrors.append("\(t.label)[\(t.scopeName)] 写入无报错但回读=\(readBack.byte.map(String.init) ?? "nil")")
+            writeErrors.append("\(t.label)[\(t.scopeName)] readback=\(readBack.byte.map(String.init) ?? "nil")")
         }
 
-        let detail = writeErrors.joined(separator: "；")
+        let detail = writeErrors.joined(separator: "; ")
         LidPopLogger.error("APPLE", "CoreAudio 'lstm' 切换未生效: \(detail)")
-        throw FfiError.Platform(msg: "macOS CoreAudio 切换降噪未生效（\(detail)），请先用系统控制中心切换")
+        throw FfiError.NativeControlUnavailable(reason: "lstm_unchanged:\(detail)")
     }
 
     /// 切换功能开关（目前支持入耳检测；对话感知在 macOS 端暂需系统控制中心）
     public func setToggle(address: String, key: String, enabled: Bool) throws -> FfiStatePatch? {
         guard let device = findPairedDevice(address: address) else {
-            throw FfiError.DeviceNotFound(msg: "未在已配对列表中找到: \(address)")
+            throw FfiError.DeviceNotPaired(name: address)
         }
         guard device.isConnected() else {
-            throw FfiError.Platform(msg: "设备未连接，无法修改设置")
+            throw FfiError.DeviceDisconnected(address: address)
         }
 
         switch key {
         case "ear_detection":
             guard Self.callSetBool(device, "setInEarDetect:", enabled) else {
-                throw FfiError.Unsupported(msg: "当前设备不支持通过 macOS 修改入耳检测")
+                throw FfiError.Unsupported(msg: "In-ear detection toggle is unsupported on this device via macOS")
             }
             return buildStatePatch(device: device, address: address, overrideMode: nil)
         case "conversation_awareness":
-            throw FfiError.Unsupported(msg: "macOS 端对话感知暂需在系统控制中心切换")
+            throw FfiError.Unsupported(msg: "Conversation awareness requires Control Center on macOS")
         default:
-            throw FfiError.Unsupported(msg: "不支持的原生开关: \(key)")
+            throw FfiError.Unsupported(msg: "Unsupported native toggle: \(key)")
         }
     }
 
