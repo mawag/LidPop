@@ -10,11 +10,13 @@ An open-source Bluetooth headphone companion that lives in the macOS menu bar. O
 
 ## What it does
 
-- **Lid-open proximity popup with 3D motion.** LidPop listens passively to BLE advertisements and triggers on a signal-strength window plus a cooldown lock. The popup is a native frosted-glass floating panel that does not steal focus from full-screen IDEs or videos. For in-ear models it animates the 3D case opening and both earbuds rising; over-ear models unfold in 3D. You can click to flip the card 360°, hover for 3D parallax, and the auto-dismiss timer pauses while the pointer is over it. It stays quiet during screen sharing or full-screen presentations, and any unknown device can be ignored with one click.
-- **Live battery and menu bar controls.** Over-ear models get a horizontal battery card; true-wireless models get three ring gauges for left bud, right bud and case. The menu bar can show the lowest battery of the connected headphone, the active device is expanded on top when you open it, and a one-line log strip slides out into a full log drawer.
+- **Lid-open proximity popup with 3D motion.** LidPop listens passively to BLE advertisements and triggers on a signal-strength window plus a cooldown lock. The popup is a native frosted-glass floating panel that does not steal focus from full-screen IDEs or videos. In-ear models play a four-stage damped-spring lid opening with both earbuds rising; over-ear models unfold and settle into a showcase angle. Switching noise-control modes sends an acoustic pulse through the visual, the replay button in the corner plays the opening again, and the auto-dismiss timer pauses while the pointer is over the popup. It stays quiet during screen sharing or full-screen presentations, and any unknown device can be ignored with one click.
+- **Live battery and menu bar controls.** Over-ear models get a horizontal battery card; true-wireless models get three ring gauges for left bud, right bud and case. The menu bar can show the lowest battery of the connected headphone, the active device is expanded on top when you open it, and a one-line log strip slides out into a full log drawer. If Bluetooth is off or LidPop was denied access, the panel says so and links straight to the right page in System Settings.
 - **Switch the output, never the microphone.** Connecting only changes the system default audio *output*. The input is never moved to the headphones, so audio does not drop to low-quality HFP call mode. Once it takes effect, the main button changes to "Already the default output (click to switch back to speakers)".
 - **Cross-brand noise control.** Options are rendered from what each device actually supports (segmented capsule plus a three-state acoustic ripple for noise cancelling / transparency), with no hard-coded brand branches. The current state is synced silently right after connecting.
-- **Visual proximity calibration and preferences.** A single two-column page shows the live signal bar with the fast-popup and normal thresholds overlaid. You can pause the readout, manage renamed/bound and ignored devices, and set the menu bar style, motion preference and launch at login.
+- **Visual proximity calibration and preferences.** A single two-column page shows the live signal bar with the fast-popup and normal thresholds overlaid. You can pause the readout, manage renamed/bound and ignored devices, and set the menu bar style, motion preference, interface language and launch at login.
+- **Local popup skins.** The built-in look is procedural vector art. Drop transparent PNG / WebP / HEIC images into `~/Library/Application Support/LidPop/Skins/<name>/` and hit Refresh in Device Manager to swap the popup artwork without restarting; models a skin doesn't cover fall back to the vector art. See the [skin spec](docs/skins.md) (Chinese). You can also pick the look for a single device by hand when its broadcast doesn't reveal the color.
+- **English and Simplified Chinese.** The interface follows the system language by default, and you can switch between English and 简体中文 in Settings without relaunching.
 
 ## Supported devices
 
@@ -75,7 +77,7 @@ By default only the host architecture is built. To package a universal DMG or th
    ```bash
    xattr -cr /Applications/LidPop.app   # or wherever you put LidPop.app
    ```
-2. **Bluetooth permission.** LidPop asks for Bluetooth access on first launch; click "Allow". If you missed the prompt, enable `LidPop` under System Settings → Privacy & Security → Bluetooth.
+2. **Bluetooth permission.** LidPop asks for Bluetooth access on first launch; click "Allow". If you missed the prompt, enable `LidPop` under System Settings → Privacy & Security → Bluetooth; the "Open Settings" button in the menu bar panel takes you there.
 3. **Logs.** Click "View logs" at the bottom of the menu bar panel (the drawer can open the log in an external app), or read `~/Library/Logs/LidPop/lidpop.log`.
 
 ## Standalone device capture CLI

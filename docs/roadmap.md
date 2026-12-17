@@ -1,11 +1,21 @@
 # LidPop 路线图与待办跟进
 
-> 现状基线：`v0.1.0` 早期预览版，约 1.13 万行（Rust 6.1k + Swift 5.2k），57 个单元测试通过。
-> 基线核对日期：2026-12-10。做完一项就把 `[ ]` 改成 `[x]`，顺手写上日期或 PR 号。
+> 现状基线：`v0.1.0-rc.1` 之后（PR #1～#11 已合入 `main`，待发 `v0.1.0-rc.2` / 预览版），约 1.57 万行（Rust 核心 7,674 行 + macOS Swift 6,394 行 + 单文件采集 CLI `lidpop-capture.swift` 1,615 行），67 个 Rust 单元测试通过（`cargo clippy -- -D warnings`、`cargo fmt`、`check-i18n.py` 均通过）。
+> 基线核对日期：2026-12-17。做完一项就把 `[ ]` 改成 `[x]`，顺手写上日期或 PR 号。
 
-**状态（2026-12-10）：P0 已全部完成（PR #1～#4），现在进入 P1。**
+**状态（2026-12-17）：P0 全部完成，P1 已完成大半（PR #1～#11），现处于发版收口、真机校准与品牌扩展阶段。**
 
 整体思路只有一句话：先把已有东西收拾体面（P0），再让普通用户装得上、社区贡献得动（P1），最后才去啃协议和签名这些硬骨头（P2）。
+
+### 近期进展快照（PR #5～#11，尚未打进新 Release tag）
+
+- **PR #5（2026-12-10）**：补齐离场软回收、菜单栏重开刷新与降噪状态实时同步；增加日志分级与 Rust 引擎日志汇入；确认离场静默阈值不低于 15 秒（D3），沉淀排查记录。
+- **PR #6（2026-12-11）**：支持 arm64 + x86_64 通用二进制与 DMG 拖拽安装包，Release 同时出 DMG、Zip 与 SHA256。
+- **PR #7（2026-12-11）**：Release 改为先生成草稿，真机验收后再手动发布。
+- **PR #8（2026-12-11）**：CI / Release Actions 升级到 `checkout@v7` 与 `action-gh-release@v3`。
+- **PR #9（2026-12-11）**：接入新版四段式阻尼弹簧开盖动画（移除悬停视差与假设备兜底）；修复蓝牙休眠恢复断扫与未知设备猜成 Apple 的问题；新增零依赖单文件脱敏采集工具 `lidpop-capture` 与适配文档 `docs/add-a-device.md`；补齐 Bose BMAP 协议调研 `docs/bose-protocol-research.md`。
+- **PR #10（2026-12-11）**：弹窗升级浮光磁悬与声学共振动效，接入本地皮肤热加载链（内置目录 → 本地皮肤 → 矢量回退）；修复菜单栏附近广播展开裁切，优化日志抽屉与设备管理布局。
+- **PR #11（2026-12-17）**：macOS 界面与 `lidpop-capture` 补齐中英双语及应用内实时切换，新增 `scripts/check-i18n.py` CI 门禁，优化英文模式设置页排版。
 
 ## P0：低成本、立刻见效
 
@@ -37,39 +47,64 @@
 - 菜单栏面板的演示 GIF：要先给面板加一个用假设备数据的演示模式，不然会把周围真实设备的名称和蓝牙地址录进去。
 - App 图标的另外 3 套配色、运行时切换、菜单栏单色图标，见上面“App 图标”一条的说明。
 
-## P1：v0.2 里程碑，打通普通用户和社区贡献
+## P1：v0.1.0-rc.2 → v0.2 里程碑，打通普通用户和社区贡献
 
-- [ ] **`lidpop-cli sanitize` 子命令**
-  按设备过滤，自动哈希替换 MAC、设备名等敏感字段，取代 `docs/add-a-device.md` 里的手动脱敏步骤。做完后同步改这份文档。
-- [ ] **导出诊断包**：菜单栏加“导出诊断信息”，打包脱敏日志、系统版本、蓝牙设备能力快照。
-- [x] **Release 出 Universal Binary**（arm64 + x86_64，2026-12-11）
+### 发版收口（近期优先，目标 `v0.1.0-rc.2` / 公开预览版）
+
+- [x] **内置默认皮肤收口**（2026-12-17）
+  定了走矢量：删掉空壳 `Resources/Skins/default/skin.json`，`HeroSkinManager` 的 `default` 直接就是矢量造型，皮肤列表不再单列「经典矢量」，占位回退提示一并去掉；旧偏好里存的 `vector` 启动时迁移到 `default`。回退链简化为「本地皮肤 → 矢量」，`docs/skins.md`、`docs/architecture.md` 已同步。
+  以后真有合规的无商标渲染图，走本地皮肤目录就能挂上，构建脚本里拷贝 `Resources/Skins` 的逻辑也还留着。
+- [x] **同步 README 与最新动效/皮肤能力**（2026-12-17）
+  中英 README 删掉「悬停 3D 视差」「点击 360° 翻转」，改成四段阻尼开盖、声学脉冲和重播按钮；新增本地皮肤、中英双语两条，蓝牙权限说明里补了面板跳转入口。
+- [x] **蓝牙权限与关闭态引导**（2026-12-17）
+  btleplug 的 `CentralState` 只有开 / 关 / 未知，分不出未授权，所以没改 `ble.rs`，改在 Swift 侧新增 `BluetoothAvailabilityMonitor`（只读 `CBCentralManager`，不扫描，关掉系统自带的开蓝牙弹框）。菜单栏列表区顶部出引导卡（放在定高区域内，面板总高不变），关闭态跳蓝牙设置，未授权跳「隐私与安全性 → 蓝牙」；顶栏状态点变琥珀色。启动时因没授权导致扫描失败的，蓝牙恢复可用后自动重试 `start()`。
+  授权后没重启的情况：实测在系统设置里补开权限后，进程内的 `CBManager.authorization` 和 CoreBluetooth 状态都不会变，重建 `CBCentralManager` 也没用，只能重启。所以每次点开面板、当前又是未授权时，用 `--probe-bluetooth-authorization` 参数拉起自己的可执行文件当探针（`App.init` 里读完授权就 `exit`，不建界面），探针读到已允许就把提示切成「蓝牙权限已开启，重启后生效」+「立即重启」（用 `NSWorkspace.openApplication` + `createsNewApplicationInstance` 先拉起新实例，回调成功后再退出当前进程；最初写的「子进程等退出再 `open`」不行，App 退出时子进程会被系统一并清掉）。
+  遗留：真机只验证了编译和零警告；关蓝牙、撤销授权、授权后免重启恢复 / 一键重启这几条路径，还要在 `/Applications` 安装版上点一遍。
+- [ ] **`/Applications` 实机回归并发布 `v0.1.0-rc.2`**
+  PR #9～#11 尚未打新 Release tag。挂载 DMG 装进 `/Applications` 验证开机自启重启拉起（含 `requiresApproval` 分支）和 x86_64 实机冒烟后，发一版新预发布，把 `lidpop-capture-macos-universal` 同步放给社区。
+- [x] **拆分 `SettingsView.swift`**（2026-12-17，工程防膨胀）
+  原 1,059 行拆到 `Sources/LidPopApp/Settings/`：`SettingsView.swift`（窗口、保存与底栏，217 行）、`SettingsProximityCards.swift`（近场校准：信号监测、阈值、弹窗节奏）、`SettingsGeneralSection.swift`（通用偏好与开机自启）、`DeviceManagerSheet.swift`（绑定与忽略）、`SkinAppearanceCard.swift`（皮肤与单机外观）。纯搬运，视图结构和状态归属不变，只把「暂停读数」的快照状态挪进了监测卡片自己。
+
+### 已完成
+
+- [x] **Release 出 Universal Binary**（arm64 + x86_64，2026-12-11，PR #6）
   `build-macos.sh --universal` 把 Rust 静态库和 Swift 可执行文件各按两个架构编一遍，再用 `lipo` 合起来。两个架构的 Rust 编译目标写在 `rust-toolchain.toml` 里，rustup 会自动装。Release 和 CI 都用这个参数，CI 里还会检查产物确实包含两个架构，Intel 那一半编不过的话在 PR 阶段就能发现。产物改名为 `LidPop-macos-universal.dmg` / `.zip`。
   遗留：手头没有 Intel Mac，本机也没装 Rosetta，x86_64 那一半只确认了能编译链接、架构和最低系统版本（13.0）都对，还没实际跑过。Xcode 已经提示 x86_64 被标为过时，哪天 Apple 彻底不支持了再说。
-- [x] **DMG 安装包**（2026-12-11）
+- [x] **DMG 安装包**（2026-12-11，PR #6）
   `scripts/build-macos.sh --dmg`（已合并原 `build-dmg.sh`）用系统自带的 `hdiutil` 把 `target/LidPop.app` 打成 DMG（文件名按 App 架构自动取，通用版是 `LidPop-macos-universal.dmg`），里面放 App 和指向 `/Applications` 的链接，打开后直接拖进去。Release 同时上传 DMG 和 Zip，各带一份 SHA256，Zip 暂时保留。
   DMG 不解决 Gatekeeper：下载的 DMG 带隔离标记，拖出来的 App 也会带上（本机 macOS 27.2.1 实测确认），所以 ad-hoc 签名下还是要执行 `xattr -cr`，见 D1。
-- [ ] **自建 Homebrew tap**（`brew install --cask mawag/lidpop/lidpop` 这类形式）。
-  受决策 D1 影响：官方 homebrew-cask 不收过不了 Gatekeeper 的应用，所以只能自建 tap，且用户首次运行仍要处理 Gatekeeper 提示。cask 可以直接指向 Release 里的 DMG。tap 的具体写法落地时再核对 Homebrew 当时的文档。
-- [ ] **检查更新**：只做轻量版，调 GitHub Release API 比对版本号，发现新版就提示并跳转下载页。不接 Sparkle（见 D1）。
-- [ ] **AirPods 系列实机校验**
-  `apple.rs` 头部仍标注“偏移与位定义来自社区资料、未实机验证”。要验证左右耳翻转 `flipped`、自适应模式和降噪切换，并补 AirPods 4、AirPods Max (USB-C)、Beats Solo 4 等新型号 ID。每个结论都要有脱敏回放样本。
-- [ ] **设备兼容清单**：拆出 `DEVICES.md`（或结构化 JSON），标固件版本和各功能实测状态，别让 README 表格膨胀。
-- [ ] **公开 Roadmap，给合适的任务打 `good first issue`**：本文件整理后可直接作为公开版本。GitHub Discussions 已在 2026-12-10 开启。
+- [x] **单文件脱敏采集工具与适配引导**（2026-12-11，PR #9）
+  已先推出零依赖通用单文件工具 `lidpop-capture-macos-universal`（源码 `scripts/lidpop-capture.swift`，支持中英双语，自动完成蓝牙探测、动作引导录制、脱敏与打包 `.zip`），并配套 `docs/add-a-device.md`。进阶用的 `lidpop-cli sanitize` 保留在下文作为可选补充。
+
+### 待推进（v0.2 核心项）
+
+- [ ] **AirPods 系列实机校准与新型号补全**（性价比最高）
+  `apple.rs` 头部仍标注“偏移与位定义来自社区资料、未实机验证”。要验证左右耳翻转 `flipped`、开合盖 `lid_byte`、自适应模式与 CoreAudio `'lstm'` 切换，并补 AirPods 4、AirPods Max (USB-C)、Beats Solo 4 等新型号 ID 与矢量造型。每个结论都要有脱敏回放样本。
+- [ ] **Bose 驱动落地（优先排在四品牌最前）**
+  调研已完成（见 `docs/bose-protocol-research.md`，2026-12-11），确认 BMAP `GET/SETGET/START` 免云端鉴权、支持 RFCOMM 与新款 BLE GATT `0xFEBE`。待选一副 Bose 耳机补齐实机验证与回放 fixture 后实现驱动。
+- [ ] **导出诊断包**：菜单栏加“导出诊断信息”，打包脱敏日志、系统版本、蓝牙设备能力快照。
+- [ ] **`lidpop-cli sanitize` 子命令**（进阶补充）：按设备过滤，自动哈希替换 MAC、设备名等敏感字段，补齐 CLI 单独录制时的脱敏路径。
 - [ ] **弹窗位置可配置**（2026-12-10 提出）
-  现状：`PopupWindowController.computeFrame` 写死在目标屏幕可见区域的水平居中、距底部 48pt。屏幕只能选「当前活跃 / 主屏 / 鼠标所在」，位置不能选。
-  想要的效果：设置页可以选弹出位置，并支持相对某个参照物定位。待定的几个点：
+  现状：已支持屏幕选择（`PopupScreenMode`：活跃 / 主屏 / 鼠标所在），但 `PopupWindowController.computeFrame` 写死在可见区域水平居中、距底部 48pt。
+  想要的效果：设置页可以选屏幕内弹出位置，并支持相对某个参照物定位。待定的几个点：
   - 锚点：屏幕九宫格（上/中/下 × 左/中/右），外加「菜单栏图标下方」「鼠标附近」。
   - 偏移：距屏幕边缘的边距，默认保持现在的 48pt。
   - 动画方向要跟着变：现在是从下往上滑入、往下滑出，放到顶部时要反过来。
   - 要避开刘海屏和 Dock，沿用 `visibleFrame`。
   - 设置存 `UserDefaults`，和 `PopupScreenMode` 放在一起；先做九宫格，其余看反馈。
+- [ ] **菜单栏演示模式**：用假设备数据支持干净截屏/录屏，补齐 README 菜单栏展示素材，避免暴露真实设备名与蓝牙地址。
+- [ ] **设备兼容清单**：拆出 `DEVICES.md`（或结构化 JSON），标固件版本和各功能实测状态，别让 README 表格膨胀。
+- [ ] **自建 Homebrew tap**（`brew install --cask mawag/lidpop/lidpop` 这类形式）。
+  受决策 D1 影响：官方 homebrew-cask 不收过不了 Gatekeeper 的应用，所以只能自建 tap，且用户首次运行仍要处理 Gatekeeper 提示。cask 可以直接指向 Release 里的 DMG。tap 的具体写法落地时再核对 Homebrew 当时的文档。
+- [ ] **检查更新**：只做轻量版，调 GitHub Release API 比对版本号，发现新版就提示并跳转下载页。不接 Sparkle（见 D1）。
+- [ ] **公开 Roadmap，给合适的任务打 `good first issue`**：本文件整理后可直接作为公开版本。GitHub Discussions 已在 2026-12-10 开启。
 - [ ] **依赖与安全自动化**：Dependabot（Cargo + GitHub Actions）、`cargo-deny`（许可证和已知漏洞）。
 
 ## P2：v0.3+，长期投入
 
-- [ ] **声明式驱动补完**：`driver/declarative.rs` 目前只有 99 行占位，只会按厂商前缀匹配。要补电量解析、开合盖、控制指令，以及本地 manifest 加载，目标是社区只写 JSON 就能适配新机型。
+- [ ] **声明式驱动补完**：`driver/declarative.rs` 目前只有 99 行占位，仅按 `company_id + payload_prefix_hex` 匹配型号名，电量、开合盖与控制指令均为空实现，也未接入本地目录 `~/Library/Application Support/LidPop/Drivers/` 热加载。建议等 Apple 校准和 Bose 落地拿到足够多品牌真实样本后再定稿 JSON schema，避免过早抽象。
 - [ ] **Apple 签名与公证**（搁置，见 D1）：替换现在的 ad-hoc 签名加 `xattr -cr` 方案。决策变更后再启动。
-- [ ] **四个品牌驱动**：华为、三星、索尼、Bose。目前只有 `docs/protocols.md` 里的调研，没有协议实现和回放 fixture。
+- [ ] **其余品牌驱动**：华为、三星、索尼（Bose 调研已完成，优先在 P1 推进）。目前仅 `docs/protocols.md` 调研，无协议实现和回放 fixture。
 - [ ] **Swift 侧自动化测试**：`Package.swift` 里还没有 `testTarget`。
 - [x] **界面多语言**（2026-12-17）：
   - **macOS App 一期**：采用标准 `.lproj`（`en.lproj` + `zh-Hans.lproj`，`Localizable.strings` + `InfoPlist.strings`）实现中英双语与设置页应用内实时切换（跟随系统 / 简体中文 / English），未用 `.xcstrings` 以保留纯 Xcode Command Line Tools 的源码编译能力。同步完成内置扬声器 CoreAudio 传输类型识别（摆脱中文设备名依赖）、结构化 `FfiError` 错误语义映射，以及 CI `scripts/check-i18n.py` 自动校验。
@@ -105,5 +140,8 @@
 - 2026-12-10：新增决策 D3（离场静默阈值不低于 15 秒）和排查记录 [popup-false-trigger.md](popup-false-trigger.md)。
 - 2026-12-11：完成 P1「DMG 安装包」，Release 改为 DMG 拖拽安装（Zip 保留）；Homebrew tap 拆成单独一项。
 - 2026-12-11：完成 P1「Universal Binary」，Release 产物同时支持 Apple 芯片和 Intel，文件名改为 `universal`。
+- 2026-12-11：完成 PR #6～#10（DMG 与通用包、Release 草稿流、CI Actions 升级、新版开盖动效与 `lidpop-capture` 单文件脱敏工具、Bose BMAP 调研文档、声学共振动效、本地皮肤机制与菜单栏裁切修复）。
 - 2026-12-17：完成 P2「界面多语言（macOS App 一期）」，新增 `en.lproj` / `zh-Hans.lproj` 双语资源、应用内实时语言切换、内置扬声器 CoreAudio 无语言依赖识别、结构化 FFI 错误映射与 `check-i18n.py` CI 门禁。
-- 2026-12-17：完成 P2「界面多语言（单文件采集 CLI 二期）」，`scripts/lidpop-capture.swift` 支持自动语言识别与 `--lang en|zh` 参数切换，`check-i18n.py` 与 CI 同步覆盖双语校验。
+- 2026-12-17：完成 P2「界面多语言（单文件采集 CLI 二期）」，`scripts/lidpop-capture.swift` 支持自动语言识别与 `--lang en|zh` 参数切换，`check-i18n.py` 与 CI 同步覆盖双语校验（PR #11）。
+- 2026-12-17：同步基线统计与 PR #5～#11 进展快照，将发版收口项（内置默认皮肤收口、README 同步、蓝牙权限引导、`/Applications` 实机回归发 `rc.2`、拆分 `SettingsView.swift`）和 P1/P2 优先级整理进路线图。
+- 2026-12-17：发版收口完成 4 项（默认皮肤切矢量、README 同步、蓝牙关闭 / 未授权引导、拆分 `SettingsView.swift`），剩 `/Applications` 实机回归与发 `v0.1.0-rc.2`。
