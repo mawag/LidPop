@@ -52,3 +52,5 @@ jobs:
           cap_archs="$(lipo -archs target/lidpop-capture-macos-universal)"
           echo "Capture CLI 架构: $cap_archs"
           [[ " $cap_archs " == *" arm64 "* && " $cap_archs " == *" x86_64 "* ]]
+          target/lidpop-capture-macos-universal --lang en --help | grep -q "Usage:"
+          target/lidpop-capture-macos-universal --lang zh --help | grep -q "用法:"

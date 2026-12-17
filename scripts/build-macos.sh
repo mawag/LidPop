@@ -304,7 +304,7 @@ build_capture_cli() {
   <key>CFBundleIdentifier</key><string>io.github.mawag.lidpop.capture</string>
   <key>CFBundleName</key><string>lidpop-capture</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>LidPop 采集工具需要蓝牙权限，用于读取耳机服务信息并录制 BLE 广播。</string>
+  <string>LidPop Capture needs Bluetooth access to inspect headphone services and record BLE advertisements. (LidPop 采集工具需要蓝牙权限，用于读取耳机服务信息并录制 BLE 广播。)</string>
 </dict>
 </plist>
 PLIST

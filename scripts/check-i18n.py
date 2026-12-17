@@ -20,6 +20,7 @@ from typing import Dict, List, Set, Tuple
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RESOURCES_DIR = ROOT / "platforms" / "macos" / "Resources"
 APP_SRC_DIR = ROOT / "platforms" / "macos" / "Sources" / "LidPopApp"
+CAPTURE_CLI_PATH = ROOT / "scripts" / "lidpop-capture.swift"
 LANGUAGES = ["en", "zh-Hans"]
 BASE_LANG = "en"
 TABLES = ["Localizable.strings", "InfoPlist.strings"]
@@ -217,6 +218,163 @@ def strip_swift_comments_keeping_ignores(text: str) -> List[Tuple[int, str]]:
     return results
 
 
+def check_capture_cli_i18n(errors: List[str]) -> int:
+    """校验单文件采集 CLI (scripts/lidpop-capture.swift) 的双语 tr(...) 调用与残留中文"""
+    if not CAPTURE_CLI_PATH.is_file():
+        errors.append(f"缺少单文件采集 CLI: {CAPTURE_CLI_PATH.relative_to(ROOT)}")
+        return 0
+
+    text = CAPTURE_CLI_PATH.read_text(encoding="utf-8")
+    n = len(text)
+    rel = CAPTURE_CLI_PATH.relative_to(ROOT)
+
+    # 先按行标记带有 // i18n-ignore 的行范围
+    ignored_line_ranges: List[Tuple[int, int]] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        if "// i18n-ignore" in line:
+            ignored_line_ranges.append((offset, offset + len(line)))
+        offset += len(line)
+
+    def is_ignored(pos: int) -> bool:
+        return any(a <= pos < b for a, b in ignored_line_ranges)
+
+    def line_of(pos: int) -> int:
+        return text.count("\n", 0, pos) + 1
+
+    # 用词法栈同时支持多行三引号与任意层级的 \(...) 字符串插值嵌套
+    tr_calls: List[Tuple[int, Tuple[int, int], Tuple[int, int]]] = []
+    literal_segments: List[Tuple[int, int]] = []
+
+    # 栈元素描述：
+    # - ("code", paren_depth, tr_info)
+    #     tr_info 为 None 或 [call_pos, arg1_start, arg1_end, arg2_start]
+    # - ("str", is_multiline, seg_start)
+    # - ("interp", paren_depth)
+    stack: List[list] = [["code", 0, None]]
+    i = 0
+    block_depth = 0
+
+    while i < n:
+        top = stack[-1]
+
+        # 处于字符串模式时，只认结束引号、转义与 \( 插值入口
+        if top[0] == "str":
+            is_ml = top[1]
+            if is_ml and text.startswith('"""', i):
+                literal_segments.append((top[2], i))
+                stack.pop()
+                i += 3
+                continue
+            if not is_ml and text[i] == '"':
+                literal_segments.append((top[2], i))
+                stack.pop()
+                i += 1
+                continue
+            if text[i] == "\\":
+                if i + 1 < n and text[i + 1] == "(":
+                    literal_segments.append((top[2], i))
+                    top[2] = i + 2
+                    stack.append(["interp", 1])
+                    i += 2
+                    continue
+                i += 2
+                continue
+            i += 1
+            continue
+
+        # 代码模式 / 插值表达式模式：先处理注释
+        if block_depth > 0:
+            if text.startswith("/*", i):
+                block_depth += 1
+                i += 2
+            elif text.startswith("*/", i):
+                block_depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if text.startswith("/*", i):
+            block_depth = 1
+            i += 2
+            continue
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+
+        # 进入字符串（普通或三引号）
+        if text[i] == '"':
+            is_ml = text.startswith('"""', i)
+            delim = 3 if is_ml else 1
+            stack.append(["str", is_ml, i + delim])
+            i += delim
+            continue
+
+        # 在任意非字符串代码/插值层内检测 tr( 调用（排除 func tr( 声明）
+        if (
+            text.startswith("tr(", i)
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            before = text[max(0, i - 16) : i]
+            if not re.search(r"\bfunc\s+$", before):
+                stack.append(["code", 1, [i, i + 3, -1, -1]])
+                i += 3
+                continue
+
+        ch = text[i]
+        if ch == "(":
+            top[1] += 1
+        elif ch == ",":
+            if top[0] == "code" and top[2] is not None and top[1] == 1 and top[2][2] == -1:
+                top[2][2] = i
+                top[2][3] = i + 1
+        elif ch == ")":
+            top[1] -= 1
+            if top[0] == "interp" and top[1] == 0:
+                stack.pop()
+                # 更新恢复后的外层字符串片段起点，把插值表达式排除在外
+                stack[-1][2] = i + 1
+            elif top[0] == "code" and top[2] is not None and top[1] == 0:
+                call_pos, a1_start, a1_end, a2_start = top[2]
+                a2_end = i
+                stack.pop()
+                if a1_end != -1 and a2_start != -1:
+                    tr_calls.append((call_pos, (a1_start, a1_end), (a2_start, a2_end)))
+                else:
+                    errors.append(f"{rel}:{line_of(call_pos)} 无法解析 tr(...) 双语参数")
+        i += 1
+
+    if len(tr_calls) < 20:
+        errors.append(f"{rel} 检测到的 tr(...) 调用过少（{len(tr_calls)}），请检查是否遗漏双语化")
+
+    # 校验每处 tr(zh, en) 的英文参数非空且不含中文
+    arg1_ranges = [a1 for _, a1, _ in tr_calls]
+    for call_pos, a1, a2 in tr_calls:
+        zh_raw = text[a1[0] : a1[1]].strip()
+        en_raw = text[a2[0] : a2[1]].strip()
+        if not zh_raw:
+            errors.append(f"{rel}:{line_of(call_pos)} tr(...) 中文参数为空")
+        if not en_raw or en_raw in ('""', '""""""'):
+            errors.append(f"{rel}:{line_of(call_pos)} tr(...) 英文参数为空")
+        elif CJK_RE.search(en_raw):
+            errors.append(f"{rel}:{line_of(call_pos)} tr(...) 英文参数仍包含中文: {en_raw[:60]}")
+
+    # 校验非 tr 第一参数区不允许出现未双语化的中文字符串片段
+    for seg_start, seg_end in literal_segments:
+        if is_ignored(seg_start):
+            continue
+        if any(a1_start <= seg_start < a1_end for a1_start, a1_end in arg1_ranges):
+            continue
+        piece = text[seg_start:seg_end]
+        if CJK_RE.search(piece):
+            snippet = piece.strip().splitlines()[0][:50]
+            errors.append(f"发现未双语化中文字符串 {rel}:{line_of(seg_start)} -> \"{snippet}\"")
+
+    return len(tr_calls)
+
+
 def main() -> int:
     errors: List[str] = []
     parsed_tables: Dict[str, Dict[str, Dict[str, str]]] = {t: {} for t in TABLES}
@@ -309,6 +467,9 @@ def main() -> int:
             f"Localizable.strings 中存在未被代码引用的孤立 key ({len(unused_keys)}): {', '.join(unused_keys)}"
         )
 
+    # 4. 校验单文件采集 CLI (scripts/lidpop-capture.swift) 的双语完整性
+    capture_tr_count = check_capture_cli_i18n(errors)
+
     if errors:
         print(f"i18n 校验失败，共发现 {len(errors)} 个问题：", file=sys.stderr)
         for err in errors:
@@ -318,7 +479,7 @@ def main() -> int:
     print(
         f"i18n 校验通过：Localizable.strings={len(base_localizable)} keys，"
         f"InfoPlist.strings={len(parsed_tables['InfoPlist.strings'].get(BASE_LANG, {}))} keys，"
-        f"语言={','.join(LANGUAGES)}，代码无遗漏引用或残留中文。"
+        f"语言={','.join(LANGUAGES)}，lidpop-capture tr()={capture_tr_count} 处，无遗漏或残留中文。"
     )
     return 0
 
