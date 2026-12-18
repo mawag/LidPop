@@ -84,7 +84,7 @@ struct SignalMonitorCard: View {
                             let rssi = Int(dev.rssi ?? -100)
                             let zone = zoneMeta(for: rssi)
                             HStack(spacing: 10) {
-                                Text(dev.name)
+                                Text(state.displayName(for: dev))
                                     .font(.system(size: 12, weight: .medium))
                                     .frame(width: 160, alignment: .leading)
                                     .lineLimit(1)

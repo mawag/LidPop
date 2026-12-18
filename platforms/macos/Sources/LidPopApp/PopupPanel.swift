@@ -190,7 +190,7 @@ final class PopupWindowController {
         isDismissing = false
 
         if currentDeviceId == device.id, let panel, panel.isVisible, let model = popupModel {
-            LidPopLogger.debug("UI", "弹窗已在显示，重置倒计时: \(device.name)")
+            LidPopLogger.debug("UI", "弹窗已在显示，重置倒计时: \(state.displayName(for: device))")
             model.beginPresentation(device: device, autoDismissSecs: autoDismissSecs) { [weak self] devId in
                 self?.handleLocalTimeout(deviceId: devId)
             }
@@ -272,7 +272,7 @@ final class PopupWindowController {
         p.alphaValue = 0
         // 关键：只 orderFrontRegardless，绝不 activate 应用，避免切走全屏
         p.orderFrontRegardless()
-        LidPopLogger.info("UI", "显示悬浮弹窗: \(device.name) frame=\(Int(targetFrame.origin.x)),\(Int(targetFrame.origin.y))")
+        LidPopLogger.info("UI", "显示悬浮弹窗: \(state.displayName(for: device)) frame=\(Int(targetFrame.origin.x)),\(Int(targetFrame.origin.y))")
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = reduceMotion ? 0.15 : 0.24
@@ -297,6 +297,22 @@ final class PopupWindowController {
         guard currentDeviceId == device.id, let panel, panel.isVisible, let model = popupModel else { return }
         model.updateDevice(device)
         adjustPanelHeightIfNeeded(animated: true)
+    }
+
+    /// 判断当前悬浮窗是否正在展示指定设备（按广播 ID 或归一化 MAC 匹配，用于开盖弹窗与连接弹窗去重）
+    func isShowing(deviceId: String?, mac: String?) -> Bool {
+        guard let panel, panel.isVisible, !isDismissing, let active = popupModel?.device else {
+            return false
+        }
+        if let deviceId, active.id == deviceId {
+            return true
+        }
+        if let mac,
+           let activeMac = active.classicMac.map(AppState.normMac),
+           activeMac == AppState.normMac(mac) {
+            return true
+        }
+        return false
     }
 
     func shouldDeferTimeoutDismiss(for deviceId: String) -> Bool {

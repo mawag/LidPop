@@ -104,8 +104,11 @@ fn apply_patch_and_notify(
             if let Some(paired) = paired_hint.or(owned_paired.as_deref()) {
                 let resolved_id = {
                     let st = store.lock().unwrap();
+                    // Apple 广播不含 MAC，只通过精确 keys（matched_id 或 bindings 手动绑定）回写，
+                    // 绝不靠名字猜附近未绑定的 Apple 轨迹（避免在办公室把本机状态写入别人同型号耳机）
                     let cands: Vec<String> = devices
                         .into_iter()
+                        .filter(|dev| dev.brand != "apple")
                         .filter_map(|dev| match st.resolve(&dev, paired) {
                             BindingResolution::Matched(p)
                                 if normalize_mac(&p.address) == norm_mac =>
@@ -298,11 +301,14 @@ impl LidPopRuntime {
             .build()
             .map_err(|e| FfiError::Runtime { msg: e.to_string() })?;
 
+        let mut engine = ProximityEngine::with_builtins(config);
+        engine.set_bound_device_ids(store.list().into_iter().map(|b| b.device_id));
+
         Ok(Arc::new(Self {
             rt,
             config_path,
             bindings_path,
-            engine: Arc::new(Mutex::new(ProximityEngine::with_builtins(config))),
+            engine: Arc::new(Mutex::new(engine)),
             store: Arc::new(Mutex::new(store)),
             hal: Arc::new(FfiHalAdapter::new(hal)),
             listener,
@@ -622,26 +628,49 @@ impl LidPopRuntime {
         paired_name: String,
     ) -> Result<(), FfiError> {
         info!("绑定设备 {device_id} <-> {paired_name} ({paired_address})");
-        let mut store = self.store.lock().unwrap();
-        store.bind(DeviceBinding {
-            device_id,
-            paired_address,
-            paired_name,
-            custom_name: None,
-            last_bound_ms: now_ms(),
-        });
-        store
-            .save(&self.bindings_path)
-            .map_err(|e| FfiError::Config { msg: e.to_string() })
+        {
+            let mut store = self.store.lock().unwrap();
+            store.bind(DeviceBinding {
+                device_id,
+                paired_address,
+                paired_name,
+                custom_name: None,
+                last_bound_ms: now_ms(),
+            });
+            store
+                .save(&self.bindings_path)
+                .map_err(|e| FfiError::Config { msg: e.to_string() })?;
+        }
+        self.sync_bound_device_ids();
+        Ok(())
     }
 
     pub fn unbind_device(&self, device_id: String) -> Result<(), FfiError> {
         info!("解绑设备 {device_id}");
-        let mut store = self.store.lock().unwrap();
-        store.unbind(&device_id);
-        store
-            .save(&self.bindings_path)
-            .map_err(|e| FfiError::Config { msg: e.to_string() })
+        {
+            let mut store = self.store.lock().unwrap();
+            store.unbind(&device_id);
+            store
+                .save(&self.bindings_path)
+                .map_err(|e| FfiError::Config { msg: e.to_string() })?;
+        }
+        self.sync_bound_device_ids();
+        Ok(())
+    }
+}
+
+impl LidPopRuntime {
+    /// 把绑定表里的 device_id 同步给核心引擎（独立取锁，避免与 store 锁嵌套死锁）
+    fn sync_bound_device_ids(&self) {
+        let ids: Vec<String> = self
+            .store
+            .lock()
+            .unwrap()
+            .list()
+            .into_iter()
+            .map(|b| b.device_id)
+            .collect();
+        self.engine.lock().unwrap().set_bound_device_ids(ids);
     }
 }
 
@@ -1241,12 +1270,12 @@ mod tests {
     }
 
     #[test]
-    fn 原生刷新按设备名解析补丁回写_apple_轨迹() {
-        let dir = temp_dir("apple-resolve");
+    fn 原生刷新不按名字回写未绑定的_apple_轨迹() {
+        let dir = temp_dir("apple-no-guess");
         let _ = std::fs::remove_dir_all(&dir);
         let hal = MockFfiHal::new(vec![FfiPairedDevice {
             name: "Beats Studio Pro".into(),
-            address: "00:97:f1:cc:cb:d3".into(),
+            address: "02:00:00:11:22:33".into(),
             connected: true,
             vendor_id: Some(0x004C),
             product_id: Some(0x2017),
@@ -1268,7 +1297,7 @@ mod tests {
         )
         .unwrap();
 
-        // 喂入一包 Beats BLE 广播（无 classic_mac、无手动绑定）
+        // 喂入一包未绑定的 Beats BLE 广播（无 classic_mac、无手动绑定）
         let pkt = lidpop_core::model::RawBlePacket {
             timestamp_ms: 1000,
             event_kind: "manufacturer_data".into(),
@@ -1287,7 +1316,72 @@ mod tests {
         };
         rt.engine.lock().unwrap().handle_packet(&pkt);
 
-        let patch = rt.refresh_native_state("00:97:f1:cc:cb:d3".into());
+        let patch = rt.refresh_native_state("02:00:00:11:22:33".into());
+        assert!(patch.is_some());
+        let events = listener.events.lock().unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, FfiEngineEvent::DeviceUpdated { .. })));
+        let devs = rt.list_devices();
+        assert_eq!(devs.len(), 1);
+        assert!(devs[0].noise_control.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 原生刷新精确回写已绑定的_apple_轨迹() {
+        let dir = temp_dir("apple-bound-patch");
+        let _ = std::fs::remove_dir_all(&dir);
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Beats Studio Pro".into(),
+            address: "02:00:00:11:22:33".into(),
+            connected: true,
+            vendor_id: Some(0x004C),
+            product_id: Some(0x2017),
+        }]);
+        *hal.native_l2cap.lock().unwrap() = true;
+        *hal.native_state.lock().unwrap() = Some(FfiStatePatch {
+            noise_control: Some(crate::types::FfiNoiseControlState {
+                mode: FfiAncMode::Transparency,
+                level: None,
+                active_toggles: vec![],
+            }),
+            ..Default::default()
+        });
+        let listener = MockListener::new();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            listener.clone(),
+        )
+        .unwrap();
+
+        let pkt = lidpop_core::model::RawBlePacket {
+            timestamp_ms: 1000,
+            event_kind: "manufacturer_data".into(),
+            peripheral_id: "beats-uuid-1".into(),
+            local_name: Some("LE-Beats".into()),
+            rssi: Some(-60),
+            tx_power: None,
+            manufacturer_data: [(
+                0x004C,
+                "071901172000088007070404550f0faabbcc0000000000905cdbb2".into(),
+            )]
+            .into_iter()
+            .collect(),
+            service_data: Default::default(),
+            services: vec![],
+        };
+        rt.engine.lock().unwrap().handle_packet(&pkt);
+        let dev_id = rt.list_devices()[0].id.clone();
+        rt.bind_device(
+            dev_id,
+            "02:00:00:11:22:33".into(),
+            "Beats Studio Pro".into(),
+        )
+        .unwrap();
+
+        let patch = rt.refresh_native_state("02:00:00:11:22:33".into());
         assert!(patch.is_some());
         let events = listener.events.lock().unwrap();
         assert!(events.iter().any(|e| matches!(
@@ -1486,5 +1580,47 @@ mod tests {
         let ep = HalError::AudioEndpointNotFound("speaker".into());
         let back_ep: HalError = FfiError::from(ep.clone()).into();
         assert_eq!(back_ep, ep);
+    }
+
+    #[test]
+    fn 绑定后弱信号开盖的_airpods_立即在引擎触发弹窗() {
+        let dir = temp_dir("bind-lid-open");
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            MockFfiHal::new(vec![]),
+            MockListener::new(),
+        )
+        .unwrap();
+
+        rt.bind_device(
+            "apple:0f20:own".into(),
+            "02:00:00:11:22:33".into(),
+            "AirPods".into(),
+        )
+        .unwrap();
+
+        let pkt = lidpop_core::model::RawBlePacket {
+            timestamp_ms: 1000,
+            event_kind: "manufacturer_data".into(),
+            peripheral_id: "own".into(),
+            local_name: Some("AirPods".into()),
+            rssi: Some(-66),
+            tx_power: None,
+            manufacturer_data: [(
+                0x004C,
+                "0719010f2074aab701000000000000000000000000000000000000".into(),
+            )]
+            .into_iter()
+            .collect(),
+            service_data: Default::default(),
+            services: vec![],
+        };
+        let events = rt.engine.lock().unwrap().handle_packet(&pkt);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            lidpop_core::model::EngineEvent::PopupTriggered { device } if device.id == "apple:0f20:own"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,7 +36,7 @@ fn capabilities_for(model: AppleModel) -> DeviceCapabilities {
             toggles: vec![],
             control_transport: transport,
         },
-        AppleModel::AirPods3 => DeviceCapabilities {
+        AppleModel::AirPods3 | AppleModel::AirPods4 => DeviceCapabilities {
             form_factor: FormFactor::TwsWithCase,
             has_lid_event: true,
             has_wear_detection: true,
@@ -56,7 +56,7 @@ fn capabilities_for(model: AppleModel) -> DeviceCapabilities {
             toggles: vec![],
             control_transport: transport,
         },
-        AppleModel::AirPodsPro2 => DeviceCapabilities {
+        AppleModel::AirPodsPro2 | AppleModel::AirPods4Anc => DeviceCapabilities {
             form_factor: FormFactor::TwsWithCase,
             has_lid_event: true,
             has_wear_detection: true,
@@ -107,6 +107,15 @@ fn capabilities_for(model: AppleModel) -> DeviceCapabilities {
     }
 }
 
+/// 从 BLE 广播 local_name 提取展示名称：过滤空串及「LE-」低功耗协议前缀，避免用「LE-Beats」等技术名盖过系统显示名。
+fn ble_display_name(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("le-") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 impl AdvertisementParser for AppleDriver {
     fn matches(&self, adv: &RawBlePacket) -> bool {
         // 只认 Proximity Pairing（Type 0x07），邻居的 Watch / Handoff 等包直接略过
@@ -141,17 +150,28 @@ impl AdvertisementParser for AppleDriver {
             battery.charging_case = p.charging_raw & 0x04 != 0;
         }
 
+        // 仅在带盒事件、且至少一只耳机在盒内（实测：在盒开盖时 status 在盒位非 0 且盒电量有效，
+        // 双耳戴在耳上时 status 仅含入耳/主耳位且 case=0xF、lid_byte=0x00）才判定开合盖，
+        // 避免戴着听歌时把 bit3==0 误认成一直开着盖。
+        let any_in_case = p.case_battery.is_some() || (p.status_byte & 0x14) != 0;
+        let (lid_open, lid_counter) = if caps.has_lid_event && any_in_case {
+            (Some((p.lid_byte & 0x08) == 0), Some(p.lid_byte & 0x07))
+        } else {
+            (None, None)
+        };
+
+        let explicit_name = ble_display_name(adv.local_name.as_deref());
+        let has_explicit_name = explicit_name.is_some();
+        let name = explicit_name.unwrap_or_else(|| p.model.display_name());
+
         Some(AdvertisementInfo {
             device_id: format!("apple:{:04x}:{}", p.model_raw, adv.peripheral_id),
             brand: "apple".into(),
-            name: p.model.display_name(),
+            name,
+            has_explicit_name,
             model_id: Some(format!("0x{:04X}", p.model_raw)),
-            lid_open: None,
-            lid_counter: if caps.has_lid_event {
-                Some(p.lid_byte)
-            } else {
-                None
-            },
+            lid_open,
+            lid_counter,
             battery,
             wear: None,
             capabilities: caps,
@@ -339,6 +359,90 @@ mod tests {
         assert_eq!(info.battery.left, Some(80));
         assert_eq!(info.battery.right, Some(70));
         assert_eq!(info.battery.case_box, Some(50));
+    }
+
+    #[test]
+    fn airpods2_实测开盖在盒解析为开盖_戴耳离盒不判开盖() {
+        // 真机实录：AirPods 2 开盖在盒，status=0x74、左/右=100% 充电、盒=70%、lid_byte=0x01
+        let open = AppleDriver
+            .parse(&包(
+                "0719010f2074aab701000000000000000000000000000000000000",
+                "own",
+            ))
+            .unwrap();
+        assert_eq!(open.name, "AirPods 2");
+        assert_eq!(open.lid_open, Some(true));
+        assert_eq!(open.lid_counter, Some(1));
+        assert_eq!(open.battery.left, Some(100));
+        assert_eq!(open.battery.right, Some(100));
+        assert_eq!(open.battery.case_box, Some(70));
+        assert!(open.battery.charging_left);
+        assert!(open.battery.charging_right);
+        assert!(!open.battery.charging_case);
+
+        // 将 lid_byte 置 bit3=1（0x09）：在盒合盖 -> lid_open == Some(false)
+        let closed = AppleDriver
+            .parse(&包(
+                "0719010f2074aab701000000000000000000000000000000000000"
+                    .replacen("aab701", "aab709", 1)
+                    .as_str(),
+                "own",
+            ))
+            .unwrap();
+        assert_eq!(closed.lid_open, Some(false));
+        assert_eq!(closed.lid_counter, Some(1));
+
+        // 真机实录：AirPods 2 戴耳离盒（status=0x01，case=0xF），不能误判成开盖
+        let in_ear = AppleDriver
+            .parse(&包(
+                "0719010f2001888f01000000000000000000000000000000000000",
+                "other",
+            ))
+            .unwrap();
+        assert_eq!(in_ear.lid_open, None);
+        assert_eq!(in_ear.lid_counter, None);
+    }
+
+    #[test]
+    fn airpods4_降噪版型号解析() {
+        let info = AppleDriver
+            .parse(&包(
+                "0719011b200b658f11000000000000000000000000000000000000",
+                "ap4",
+            ))
+            .unwrap();
+        assert_eq!(info.name, "AirPods 4 (ANC)");
+        assert!(info.capabilities.noise_control.is_some());
+        assert_eq!(info.lid_open, None);
+    }
+
+    #[test]
+    fn 采纳广播显式名称并过滤_le_技术前缀() {
+        let mut pkt = 包(
+            "0719010f2074aab701000000000000000000000000000000000000",
+            "own",
+        );
+        pkt.local_name = Some("  My AirPods 🎧  ".into());
+        let named = AppleDriver.parse(&pkt).unwrap();
+        assert_eq!(named.name, "My AirPods 🎧");
+        assert!(named.has_explicit_name);
+
+        let mut le_pkt = 包(
+            "071901172000088007070404550f0faabbcc0000000000905cdbb2",
+            "beats",
+        );
+        le_pkt.local_name = Some("LE-Beats".into());
+        let beats = AppleDriver.parse(&le_pkt).unwrap();
+        assert_eq!(beats.name, "Beats Studio Pro");
+        assert!(!beats.has_explicit_name);
+
+        let empty_pkt = 包(
+            "0719010f2074aab701000000000000000000000000000000000000",
+            "own",
+        );
+        let fallback = AppleDriver.parse(&empty_pkt).unwrap();
+        assert_eq!(fallback.name, "AirPods 2");
+        assert!(!fallback.has_explicit_name);
     }
 
     #[test]

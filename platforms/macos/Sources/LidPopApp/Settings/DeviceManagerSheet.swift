@@ -71,7 +71,7 @@ struct DeviceManagerSheet: View {
                 Picker(L10n.t("device_manager.skin_section.broadcast_picker"), selection: $selectedNearbyId) {
                     Text(L10n.t("device_manager.skin_section.select_broadcast")).tag("")
                     ForEach(state.sortedNearbyDevices, id: \.id) { d in
-                        Text("\(d.name) (\(d.rssi.map { "\($0)dBm" } ?? "-"))").tag(d.id)
+                        Text("\(state.displayName(for: d)) (\(d.rssi.map { "\($0)dBm" } ?? "-"))").tag(d.id)
                     }
                 }
                 .labelsHidden()
@@ -106,7 +106,7 @@ struct DeviceManagerSheet: View {
                     VStack(spacing: 5) {
                         ForEach(state.bindings, id: \.deviceId) { b in
                             ManagerListRow(
-                                title: b.pairedName,
+                                title: state.displayName(for: b),
                                 subtitle: "\(b.deviceId) ↔ \(b.pairedAddress)",
                                 actionTitle: L10n.t("common.unbind")
                             ) {

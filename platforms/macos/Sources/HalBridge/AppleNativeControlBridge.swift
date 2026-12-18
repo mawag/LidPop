@@ -62,6 +62,14 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         }
     }
 
+    /// 判断系统已配对设备是否为 Apple / Beats 设备（支持蓝牙芯片厂商与系统私有标记）
+    internal static func isAppleDevice(_ device: IOBluetoothDevice) -> Bool {
+        if callBool(device, "isAppleDevice") == true {
+            return true
+        }
+        return readDeviceIds(device: device).vendorId == 0x004C
+    }
+
     /// 读取系统已配对设备的 Vendor ID 与 Product ID（用于精确识别 Apple 0x004C 设备）
     public static func readDeviceIds(device: IOBluetoothDevice) -> (vendorId: UInt16?, productId: UInt16?) {
         let vid = callUInt16(device, "vendorID").flatMap { $0 == 0 ? nil : $0 }
@@ -167,9 +175,7 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         guard let device = findPairedDevice(address: address), device.isConnected() else {
             return nil
         }
-        let ids = Self.readDeviceIds(device: device)
-        let isApple = Self.callBool(device, "isAppleDevice") == true || ids.vendorId == 0x004C
-        guard isApple else {
+        guard Self.isAppleDevice(device) else {
             return nil
         }
         let patch = buildStatePatch(device: device, address: address, overrideMode: nil)
@@ -192,8 +198,8 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
             FfiNoiseControlState(mode: $0, level: nil, activeToggles: [])
         }
 
-        let wear = readWearState(device: device)
-        let battery = readBatteryState(device: device)
+        let wear = Self.readWearState(device: device)
+        let battery = Self.readBatteryState(device: device)
 
         return FfiStatePatch(
             battery: battery,
@@ -203,22 +209,22 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         )
     }
 
-    private func readWearState(device: IOBluetoothDevice) -> FfiWearState? {
-        let primary = Self.callUInt8(device, "primaryInEar").flatMap(Self.decodeInEarByte)
-        let secondary = Self.callUInt8(device, "secondaryInEar").flatMap(Self.decodeInEarByte)
+    internal static func readWearState(device: IOBluetoothDevice) -> FfiWearState? {
+        let primary = callUInt8(device, "primaryInEar").flatMap(decodeInEarByte)
+        let secondary = callUInt8(device, "secondaryInEar").flatMap(decodeInEarByte)
         if primary != nil || secondary != nil {
             return FfiWearState(leftInEar: primary, rightInEar: secondary)
         }
-        if Self.callBool(device, "isInEarDetectionSupported") == true,
-           let inEar = Self.callBool(device, "inEar") {
+        if callBool(device, "isInEarDetectionSupported") == true,
+           let inEar = callBool(device, "inEar") {
             return FfiWearState(leftInEar: inEar, rightInEar: inEar)
         }
         return nil
     }
 
-    private func readBatteryState(device: IOBluetoothDevice) -> FfiBatteryInfo? {
+    internal static func readBatteryState(device: IOBluetoothDevice) -> FfiBatteryInfo? {
         func validPercent(_ sel: String) -> UInt8? {
-            guard let v = Self.callUInt8(device, sel), (1...100).contains(v) else {
+            guard let v = callUInt8(device, sel), (1...100).contains(v) else {
                 return nil
             }
             return v

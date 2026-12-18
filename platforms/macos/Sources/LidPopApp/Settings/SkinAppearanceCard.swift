@@ -12,7 +12,7 @@ struct SkinAppearanceCard: View {
     }
 
     private func displayName(_ d: FfiHeadphoneState) -> String {
-        state.matchedPaired(for: d)?.name ?? d.name
+        state.displayName(for: d)
     }
 
     var body: some View {
@@ -119,7 +119,7 @@ struct SkinAppearanceCard: View {
                         ForEach(keys, id: \.self) { devId in
                             let profileId = state.heroProfileOverrides[devId] ?? ""
                             ManagerListRow(
-                                title: state.heroProfileOverrideNames[devId] ?? devId,
+                                title: state.displayName(forDeviceId: devId) ?? state.heroProfileOverrideNames[devId] ?? devId,
                                 subtitle: "\(HeadphoneVisualCatalog.profile(id: profileId)?.title ?? profileId) · \(devId)",
                                 actionTitle: L10n.t("device_manager.skin_section.restore_auto")
                             ) {

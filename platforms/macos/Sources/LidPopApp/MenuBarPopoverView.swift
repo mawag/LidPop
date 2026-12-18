@@ -257,19 +257,17 @@ struct MenuBarPopoverView: View {
         let adv = state.matchedNearby(for: paired)
         let native = state.nativeStates[AppState.normMac(paired.address)]
         let displayBattery = state.displayBattery(for: paired, adv: adv)
-        // 未连接时不展示佩戴状态，避免耳机刚关机、BLE 离场倒计时未到时短暂残留"佩戴中"
-        let displayWear = paired.connected ? (adv?.wear ?? native?.wear) : nil
+        let displayWear = state.displayWear(for: paired, adv: adv)
         let activeMode = state.effectiveNoiseMode(
             deviceId: adv?.id,
             mac: paired.address,
             adv: adv,
             native: native
         )
-        let modes = ancModes(paired: paired, adv: adv, native: native)
+        let modes = state.ancModes(for: paired, adv: adv, native: native)
         let isExpanded = expandedAddress == paired.address
         let isOut = state.isDefaultOutput(mac: paired.address, names: [paired.name, adv?.name ?? ""])
-        let isOverEar = (adv?.capabilities.formFactor == .overEarSingle)
-            || (displayBattery?.single != nil && displayBattery?.left == nil && displayBattery?.right == nil)
+        let isOverEar = state.isOverEar(for: paired, adv: adv, battery: displayBattery)
         let isConnecting = state.pendingConnectDevice == paired.address || (adv != nil && state.pendingConnectDevice == adv?.id)
         let isSwitchingNoise = state.pendingNoiseDevice == paired.address || (adv != nil && state.pendingNoiseDevice == adv?.id)
 
@@ -401,18 +399,16 @@ struct MenuBarPopoverView: View {
                     .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
                     .buttonStyle(.plain)
 
-                    if adv != nil || state.isLikelyHeadphone(paired) {
-                        Button {
-                            state.previewPopup(for: adv ?? state.previewState(for: paired))
-                        } label: {
-                            Image(systemName: "rectangle.portrait.and.arrow.right")
-                                .font(.system(size: 11))
-                                .padding(6.5)
-                                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.t("menubar.card.preview_popup.help"))
+                    Button {
+                        state.previewPopup(for: state.previewState(for: paired))
+                    } label: {
+                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                            .font(.system(size: 11))
+                            .padding(6.5)
+                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
                     }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("menubar.card.preview_popup.help"))
                 }
             }
         }
@@ -550,10 +546,11 @@ struct MenuBarPopoverView: View {
     private func nearbyDeviceRow(_ dev: FfiHeadphoneState) -> some View {
         let isIgnored = state.ignoredDeviceIds.contains(dev.id)
         let isUnbound = state.matchedPaired(for: dev) == nil
+        let title = state.displayName(for: dev)
 
         return HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 2.5) {
-                Text(dev.name)
+                Text(title)
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
                 Text(formatBattery(dev.battery))
@@ -583,11 +580,11 @@ struct MenuBarPopoverView: View {
                     if isIgnored {
                         state.unignoreDevice(id: dev.id)
                     } else {
-                        state.ignoreDevice(id: dev.id, name: dev.name)
+                        state.ignoreDevice(id: dev.id, name: title)
                     }
                 }
                 compactActionPill(L10n.t("common.connect"), tint: Color.accentColor) {
-                    state.connectAndSwitchOutput(target: dev.id, label: dev.name)
+                    state.connectAndSwitchOutput(target: dev.id, label: title)
                 }
             }
         }
@@ -849,27 +846,6 @@ struct MenuBarPopoverView: View {
             return firstConnected.address
         }
         return devices.first?.address
-    }
-
-    private func ancModes(
-        paired: FfiPairedDevice,
-        adv: FfiHeadphoneState?,
-        native: FfiStatePatch?
-    ) -> [FfiAncMode] {
-        if let caps = adv?.capabilities.noiseControl {
-            return caps.modes.map(\.mode)
-        }
-        if paired.connected, paired.vendorId == 0x004C, native?.noiseControl != nil {
-            if native?.noiseControl?.mode == .adaptive {
-                return [.off, .noiseCancellation, .transparency, .adaptive]
-            }
-            return [.off, .noiseCancellation, .transparency]
-        }
-        let low = paired.name.lowercased()
-        if low.contains("redmi") || low.contains("xiaomi") || low.contains("buds") {
-            return [.off, .noiseCancellation, .transparency]
-        }
-        return []
     }
 
     private func formatWear(_ w: FfiWearState?) -> String? {
