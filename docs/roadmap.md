@@ -1,13 +1,13 @@
 # LidPop 路线图与待办跟进
 
-> 现状基线：`v0.1.0-rc.1` 之后（PR #1～#11 已合入 `main`，待发 `v0.1.0-rc.2` / 预览版），约 1.57 万行（Rust 核心 7,674 行 + macOS Swift 6,394 行 + 单文件采集 CLI `lidpop-capture.swift` 1,615 行），67 个 Rust 单元测试通过（`cargo clippy -- -D warnings`、`cargo fmt`、`check-i18n.py` 均通过）。
-> 基线核对日期：2026-12-17。做完一项就把 `[ ]` 改成 `[x]`，顺手写上日期或 PR 号。
+> 现状基线：`v0.1.0-rc.1` 之后（PR #1～#12 已合入 `main`，待发 `v0.1.0-rc.2` / 预览版），约 1.95 万行（Rust 核心 8,147 行 + macOS Swift 9,761 行 + 单文件采集 CLI `lidpop-capture.swift` 1,615 行），76 个 Rust 单元测试通过（`cargo clippy -- -D warnings`、`cargo fmt`、`check-i18n.py` 均通过）。
+> 基线核对日期：2026-12-18。做完一项就把 `[ ]` 改成 `[x]`，顺手写上日期或 PR 号。
 
-**状态（2026-12-17）：P0 全部完成，P1 已完成大半（PR #1～#11），现处于发版收口、真机校准与品牌扩展阶段。**
+**状态（2026-12-18）：P0 全部完成，P1 已完成大半（PR #1～#12），现处于发版收口、真机校准与品牌扩展阶段。**
 
 整体思路只有一句话：先把已有东西收拾体面（P0），再让普通用户装得上、社区贡献得动（P1），最后才去啃协议和签名这些硬骨头（P2）。
 
-### 近期进展快照（PR #5～#11，尚未打进新 Release tag）
+### 近期进展快照（PR #5～#12 及收口补丁，尚未打进新 Release tag）
 
 - **PR #5（2026-12-10）**：补齐离场软回收、菜单栏重开刷新与降噪状态实时同步；增加日志分级与 Rust 引擎日志汇入；确认离场静默阈值不低于 15 秒（D3），沉淀排查记录。
 - **PR #6（2026-12-11）**：支持 arm64 + x86_64 通用二进制与 DMG 拖拽安装包，Release 同时出 DMG、Zip 与 SHA256。
@@ -16,6 +16,8 @@
 - **PR #9（2026-12-11）**：接入新版四段式阻尼弹簧开盖动画（移除悬停视差与假设备兜底）；修复蓝牙休眠恢复断扫与未知设备猜成 Apple 的问题；新增零依赖单文件脱敏采集工具 `lidpop-capture` 与适配文档 `docs/add-a-device.md`；补齐 Bose BMAP 协议调研 `docs/bose-protocol-research.md`。
 - **PR #10（2026-12-11）**：弹窗升级浮光磁悬与声学共振动效，接入本地皮肤热加载链（内置目录 → 本地皮肤 → 矢量回退）；修复菜单栏附近广播展开裁切，优化日志抽屉与设备管理布局。
 - **PR #11（2026-12-17）**：macOS 界面与 `lidpop-capture` 补齐中英双语及应用内实时切换，新增 `scripts/check-i18n.py` CI 门禁，优化英文模式设置页排版。
+- **PR #12 及收口补丁（2026-12-17）**：去掉空壳默认皮肤改为纯矢量，菜单栏新增蓝牙关闭/未授权引导与授权后重启探针；拆分 `SettingsView.swift` 到 `Settings/` 目录并同步文档；修复从英文切回中文后设置页部分卡片、下拉框与头戴式电量卡未刷新的问题。
+- **AirPods 真机校准与原生架构（2026-12-18）**：Apple/Beats 全面切到系统原生优先与 `productId` 能力真源；底层过滤非耳机已配对蓝牙设备；完成 AirPods 2 开合盖字节校准、`IOPSCopyPowerSourcesByType` 零猜测 UUID 自动绑定、实时连接弹窗、外设电源 Darwin 通知驱动电量刷新，并统一读取系统 `getDisplayName` 对齐 AirPods 设备名；补全 AirPods 4 / 4 (ANC) 型号定义。
 
 ## P0：低成本、立刻见效
 
@@ -61,7 +63,7 @@
   授权后没重启的情况：实测在系统设置里补开权限后，进程内的 `CBManager.authorization` 和 CoreBluetooth 状态都不会变，重建 `CBCentralManager` 也没用，只能重启。所以每次点开面板、当前又是未授权时，用 `--probe-bluetooth-authorization` 参数拉起自己的可执行文件当探针（`App.init` 里读完授权就 `exit`，不建界面），探针读到已允许就把提示切成「蓝牙权限已开启，重启后生效」+「立即重启」（用 `NSWorkspace.openApplication` + `createsNewApplicationInstance` 先拉起新实例，回调成功后再退出当前进程；最初写的「子进程等退出再 `open`」不行，App 退出时子进程会被系统一并清掉）。
   遗留：真机只验证了编译和零警告；关蓝牙、撤销授权、授权后免重启恢复 / 一键重启这几条路径，还要在 `/Applications` 安装版上点一遍。
 - [ ] **`/Applications` 实机回归并发布 `v0.1.0-rc.2`**
-  PR #9～#11 尚未打新 Release tag。挂载 DMG 装进 `/Applications` 验证开机自启重启拉起（含 `requiresApproval` 分支）和 x86_64 实机冒烟后，发一版新预发布，把 `lidpop-capture-macos-universal` 同步放给社区。
+  PR #9～#12 及发版收口补丁尚未打新 Release tag。挂载 DMG 装进 `/Applications` 验证开机自启重启拉起（含 `requiresApproval` 分支）、关蓝牙 / 撤销授权 / 一键重启引导、中英来回切换后设置页卡片与下拉框刷新，以及 x86_64 实机冒烟后，发一版新预发布，把 `lidpop-capture-macos-universal` 同步放给社区。
 - [x] **拆分 `SettingsView.swift`**（2026-12-17，工程防膨胀）
   原 1,059 行拆到 `Sources/LidPopApp/Settings/`：`SettingsView.swift`（窗口、保存与底栏，217 行）、`SettingsProximityCards.swift`（近场校准：信号监测、阈值、弹窗节奏）、`SettingsGeneralSection.swift`（通用偏好与开机自启）、`DeviceManagerSheet.swift`（绑定与忽略）、`SkinAppearanceCard.swift`（皮肤与单机外观）。纯搬运，视图结构和状态归属不变，只把「暂停读数」的快照状态挪进了监测卡片自己。
 
@@ -78,8 +80,8 @@
 
 ### 待推进（v0.2 核心项）
 
-- [ ] **AirPods 系列实机校准与新型号补全**（性价比最高）
-  `apple.rs` 头部仍标注“偏移与位定义来自社区资料、未实机验证”。要验证左右耳翻转 `flipped`、开合盖 `lid_byte`、自适应模式与 CoreAudio `'lstm'` 切换，并补 AirPods 4、AirPods Max (USB-C)、Beats Solo 4 等新型号 ID 与矢量造型。每个结论都要有脱敏回放样本。
+- [ ] **AirPods 系列实机校准与新型号补全**（进行中）
+  2026-12-18 已完成 AirPods 2 实机校准（`[8]` bit3/低 3 位开合盖状态机、在盒门槛避免戴耳误判、`IOPSCopyPowerSourcesByType` 自动绑定精确 UUID、1% 系统电量与连接弹窗），并补全 `AirPods 4`（`0x1920`）与 `AirPods 4 (ANC)`（`0x1B20`）定义。待补真机验证：AirPods Pro / Pro 2 / AirPods 4 (ANC) 的 CoreAudio `'lstm'` 降噪与自适应模式切换、AirPods Max (USB-C) 与 Beats Solo 4 新型号，以及多机型脱敏回放样本。
 - [ ] **Bose 驱动落地（优先排在四品牌最前）**
   调研已完成（见 `docs/bose-protocol-research.md`，2026-12-11），确认 BMAP `GET/SETGET/START` 免云端鉴权、支持 RFCOMM 与新款 BLE GATT `0xFEBE`。待选一副 Bose 耳机补齐实机验证与回放 fixture 后实现驱动。
 - [ ] **导出诊断包**：菜单栏加“导出诊断信息”，打包脱敏日志、系统版本、蓝牙设备能力快照。
@@ -145,3 +147,5 @@
 - 2026-12-17：完成 P2「界面多语言（单文件采集 CLI 二期）」，`scripts/lidpop-capture.swift` 支持自动语言识别与 `--lang en|zh` 参数切换，`check-i18n.py` 与 CI 同步覆盖双语校验（PR #11）。
 - 2026-12-17：同步基线统计与 PR #5～#11 进展快照，将发版收口项（内置默认皮肤收口、README 同步、蓝牙权限引导、`/Applications` 实机回归发 `rc.2`、拆分 `SettingsView.swift`）和 P1/P2 优先级整理进路线图。
 - 2026-12-17：发版收口完成 4 项（默认皮肤切矢量、README 同步、蓝牙关闭 / 未授权引导、拆分 `SettingsView.swift`），剩 `/Applications` 实机回归与发 `v0.1.0-rc.2`。
+- 2026-12-17：合入 PR #12 及切回中文后设置页部分卡片 / 下拉框 / 头戴式电量卡未刷新的修复；补齐 README、架构文档、贡献指南与 PR 模板里的最新代码结构、双语校验门禁、Bose 调研和皮肤规范入口。
+- 2026-12-18：Apple 设备改为系统原生优先，过滤非耳机蓝牙设备，完成 AirPods 2 真机开合盖/连接弹窗、外设电源事件驱动电量刷新及系统显示名对齐。

@@ -11,7 +11,7 @@ An open-source Bluetooth headphone companion that lives in the macOS menu bar. O
 ## What it does
 
 - **Lid-open proximity popup with 3D motion.** LidPop listens passively to BLE advertisements and triggers on a signal-strength window plus a cooldown lock. The popup is a native frosted-glass floating panel that does not steal focus from full-screen IDEs or videos. In-ear models play a four-stage damped-spring lid opening with both earbuds rising; over-ear models unfold and settle into a showcase angle. Switching noise-control modes sends an acoustic pulse through the visual, the replay button in the corner plays the opening again, and the auto-dismiss timer pauses while the pointer is over the popup. It stays quiet during screen sharing or full-screen presentations, and any unknown device can be ignored with one click.
-- **Live battery and menu bar controls.** Over-ear models get a horizontal battery card; true-wireless models get three ring gauges for left bud, right bud and case. The menu bar can show the lowest battery of the connected headphone, the active device is expanded on top when you open it, and a one-line log strip slides out into a full log drawer. If Bluetooth is off or LidPop was denied access, the panel says so and links straight to the right page in System Settings.
+- **Live battery and menu bar controls.** Over-ear models get a horizontal battery card; true-wireless models get three ring gauges for left bud, right bud and case. The menu bar can show the lowest battery of the connected headphone, the active device is expanded on top when you open it, and a one-line log strip slides out into a full log drawer. Non-headphone Bluetooth devices are filtered out automatically, and connected headphones refresh their battery levels on system power-source events. If Bluetooth is off or LidPop was denied access, the panel says so and links straight to the right page in System Settings.
 - **Switch the output, never the microphone.** Connecting only changes the system default audio *output*. The input is never moved to the headphones, so audio does not drop to low-quality HFP call mode. Once it takes effect, the main button changes to "Already the default output (click to switch back to speakers)".
 - **Cross-brand noise control.** Options are rendered from what each device actually supports (segmented capsule plus a three-state acoustic ripple for noise cancelling / transparency), with no hard-coded brand branches. The current state is synced silently right after connecting.
 - **Visual proximity calibration and preferences.** A single two-column page shows the live signal bar with the fast-popup and normal thresholds overlaid. You can pause the readout, manage renamed/bound and ignored devices, and set the menu bar style, motion preference, interface language and launch at login.
@@ -24,8 +24,9 @@ An open-source Bluetooth headphone companion that lives in the macOS menu bar. O
 | :--- | :---: | :---: | :---: | :--- |
 | **Beats Studio Pro** | ✅ | ✅ | ✅ | Native CoreAudio `'lstm'` control, verified on real hardware |
 | **Redmi Buds 5 Pro** | ✅ | ✅ | ✅ | RFCOMM RCSP with mutual authentication, verified on real hardware |
-| **AirPods family** | 🚧 Protocol implemented | ✅ | 🚧 Needs real-device verification | Model and advertisement decoding are in place; hardware reports are welcome |
-| **Huawei / Samsung / Sony / Bose** | 📋 Planned | — | — | Protocol research is done and the unified model has room for them, see the [protocol reference](docs/protocols.md) (Chinese) |
+| **AirPods family** | ✅ (AirPods 2 verified) | ✅ | 🚧 Pro / 4 ANC needs verification | Lid-open & connect popups, 1% native battery and auto UUID binding; Pro ANC reports welcome |
+| **Bose** | 📋 Planned (researched) | — | — | BMAP protocol, unauthenticated ops and transport plan are documented; see the [Bose protocol research](docs/bose-protocol-research.md) (Chinese) |
+| **Huawei / Samsung / Sony** | 📋 Planned | — | — | Protocol research is done and the unified model has room for them, see the [protocol reference](docs/protocols.md) (Chinese) |
 
 ## Download and install (macOS 13+)
 
@@ -77,8 +78,8 @@ By default only the host architecture is built. To package a universal DMG or th
    ```bash
    xattr -cr /Applications/LidPop.app   # or wherever you put LidPop.app
    ```
-2. **Bluetooth permission.** LidPop asks for Bluetooth access on first launch; click "Allow". If you missed the prompt, enable `LidPop` under System Settings → Privacy & Security → Bluetooth; the "Open Settings" button in the menu bar panel takes you there.
-3. **Logs.** Click "View logs" at the bottom of the menu bar panel (the drawer can open the log in an external app), or read `~/Library/Logs/LidPop/lidpop.log`.
+2. **Bluetooth permission.** LidPop asks for Bluetooth access on first launch; click "Allow". If you missed the prompt, enable `LidPop` under System Settings → Privacy & Security → Bluetooth; the "Open Settings" button in the menu bar panel takes you there. If you grant permission after launching, opening the panel shows a "Bluetooth permission enabled — restart to apply" prompt with a one-click "Restart Now" button.
+3. **Logs.** Click "View logs" at the bottom of the menu bar panel (you can switch between error / info / debug levels, or open the log in an external app from the drawer), or read `~/Library/Logs/LidPop/lidpop.log`.
 
 ## Standalone device capture CLI
 
@@ -109,6 +110,8 @@ The documents under `docs/` are currently written in Chinese only.
 
 - [Architecture](docs/architecture.md) (Chinese): layers, directory layout and the proximity debounce state machine
 - [Protocol reference](docs/protocols.md) (Chinese): how different brands talk over Bluetooth, with field notes
+- [Bose protocol research](docs/bose-protocol-research.md) (Chinese): BMAP protocol breakdown, unauthenticated operations and integration plan
+- [Skin spec](docs/skins.md) (Chinese): local popup skin directory layout, naming convention and fallback rules
 - [Add a new device](docs/add-a-device.md) (Chinese): record and sanitize advertisement samples for your headphones with the CLI
 - [Contributing](CONTRIBUTING.md) (Chinese): local checks, sanitization rules and PR notes
 - [Roadmap](docs/roadmap.md) (Chinese): what is planned and what has been decided

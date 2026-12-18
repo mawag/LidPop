@@ -18,14 +18,15 @@
 
 ### 2.1 Apple / Beats
 - **BLE 广播（Proximity Pairing）**：Company ID `0x004C`、Type `0x07`、长度 `0x19`（27 字节）。
-  - `[3..5)` 为 Model ID：如 AirPods 2 为 `0x0F20`，Beats Studio Pro 为 `0x1720`。
+  - `[3..5)` 为 Model ID：如 AirPods 2 为 `0x0F20`，AirPods 4 为 `0x1920`，AirPods 4 (ANC) 为 `0x1B20`，Beats Studio Pro 为 `0x1720`。
   - `[6]` 为 10% 精度电量 nibble，`[7]` 含盒电量与充电标志。
+  - `[8]` 开合盖字节（AirPods 2 实机校准）：`bit3 == 0` 为开盖、`bit3 == 1` 为合盖，低 3 位（`& 0x07`）为事件计数；仅在至少一只耳机在盒（盒电量有效或 `status_byte & 0x14 != 0`）时有效，戴耳离盒态不判开盖。
   - Beats Studio Pro 实测 `[12]` 为 1% 精度单电量（低 7 位百分比，bit7 为充电标志），`[15..18)` 为当前已连接主机的蓝牙地址尾 3 字节。
-- **macOS 上的降噪控制限制与解法**：
+- **macOS 上的降噪控制与系统状态融合**：
   - 在 Windows / Linux 下可直接连接 L2CAP PSM `0x1001` 走 `aap.rs` 帧格式。
   - 在 macOS 上系统会拦截用户态直连 L2CAP `0x1001`（返回 `kIOReturnError`），同时 `IOBluetoothDevice.setListeningMode:` 仅修改本地字段不会下发耳机。
-  - LidPop 在 `AppleNativeControlBridge.swift` 中通过扫描匹配 MAC 的 CoreAudio `:output` / `:input` 端点及其控制列表，直接读写公开属性选择器 `'lstm'`（`1=关闭 / 2=降噪 / 3=通透`），写入后等待 150ms 回读校验，已在 Beats Studio Pro 真机跑通。
-  - 电量读取在 macOS 上以 BLE 广播为主路径，已连接时辅以系统设备属性兜底。
+  - LidPop 在 `AppleNativeControlBridge.swift` 中通过扫描匹配 MAC 的 CoreAudio `:output` / `:input` 端点及其控制列表，直接读写公开属性选择器 `'lstm'`（`1=关闭 / 2=降噪 / 3=通透 / 4=自适应`），写入后等待 150ms 回读校验，已在 Beats Studio Pro 真机跑通。
+  - macOS 上已连接时以系统原生状态（1% 精度电量、入耳状态、`'lstm'` 降噪模式）和蓝牙 `productId` 能力表为真源，同时通过 `IOPSCopyPowerSourcesByType` 拿到精确 CoreBluetooth UUID 完成绑定，并由 `AccessoryPowerMonitor` 监听系统外设电源 Darwin 通知刷新状态。
 
 ### 2.2 Xiaomi / Redmi（Redmi Buds 5 Pro 实测）
 - **多广播源聚合**：同一副耳机在 macOS 上会同时出现多个 `peripheral_id`：带有 `0xFF00` 载荷的广播内含经典蓝牙真实 MAC（去首字节后 6 字节倒序），带 `0x038F` 的载荷包含左/右/盒电量和当前连接主机 MAC 尾号（倒序），同时三者均发 Service Data `0xFD2D`。
