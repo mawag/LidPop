@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::store::normalize_mac;
 use log::{debug, info};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// 同一个 peripheral_id 在这个时间内的多次事件视为同一次广播拆分，不重复计包
 const SAME_PERIPHERAL_MERGE_MS: u64 = 10;
@@ -50,6 +50,8 @@ enum DebouncePhase {
 
 struct DeviceTrack {
     state: HeadphoneState,
+    /// 当前记录的名称是否来自广播显式名，防止后续不含名称的包用型号兜底名将其覆写
+    has_explicit_name: bool,
     phase: DebouncePhase,
     /// 当前是否处于在场态（软离场后置 false，UI 不再展示，但短时保留轨迹记忆防误弹）
     present: bool,
@@ -57,6 +59,7 @@ struct DeviceTrack {
     window: VecDeque<(u64, i16)>,
     last_sample_counted_ms: Option<u64>,
     last_lid_open: Option<bool>,
+    last_lid_counter: Option<u8>,
     last_primary_battery_ms: Option<u64>,
     /// 分别记录 left / right / case_box / single 连续收到 None 的次数
     missing_bat_ticks: [u8; 4],
@@ -91,6 +94,7 @@ impl DeviceTrack {
         } else {
             None
         };
+        let has_explicit_name = info.has_explicit_name;
         Self {
             state: HeadphoneState {
                 id: info.device_id,
@@ -110,11 +114,13 @@ impl DeviceTrack {
                 classic_mac: info.classic_mac,
                 connected_host_tail: info.connected_host_tail,
             },
+            has_explicit_name,
             phase: DebouncePhase::Idle,
             present: true,
             window: VecDeque::new(),
             last_sample_counted_ms: None,
             last_lid_open: info.lid_open,
+            last_lid_counter: info.lid_counter,
             last_primary_battery_ms: primary_ms,
             missing_bat_ticks: [0; 4],
         }
@@ -153,7 +159,10 @@ impl DeviceTrack {
     }
 
     fn merge_adv(&mut self, info: AdvertisementInfo, ts: u64, config: &AppConfig) {
-        self.state.name = info.name;
+        if info.has_explicit_name || !self.has_explicit_name {
+            self.state.name = info.name;
+            self.has_explicit_name = info.has_explicit_name;
+        }
         self.state.rssi = info.rssi;
         if info.lid_open.is_some() {
             self.state.lid_open = info.lid_open;
@@ -201,6 +210,8 @@ pub struct ProximityEngine {
     tracks: HashMap<String, DeviceTrack>,
     /// 记录每个 peripheral_id 上次到达时刻，合并 btleplug 同毫秒拆分事件
     last_peripheral_ts: HashMap<String, u64>,
+    /// 已绑定到本机配对设备的蓝牙指纹集合：带开盖信号的已绑定耳机开盖直接触发弹窗，不卡近场阈值
+    bound_device_ids: HashSet<String>,
 }
 
 impl ProximityEngine {
@@ -210,11 +221,17 @@ impl ProximityEngine {
             registry,
             tracks: HashMap::new(),
             last_peripheral_ts: HashMap::new(),
+            bound_device_ids: HashSet::new(),
         }
     }
 
     pub fn with_builtins(config: AppConfig) -> Self {
         Self::new(config, DriverRegistry::with_builtins())
+    }
+
+    /// 同步已绑定设备 ID 集合：对已绑定且带明确开盖信号的耳机，开盖直接触发弹窗，不再卡近场 RSSI 阈值
+    pub fn set_bound_device_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.bound_device_ids = ids.into_iter().collect();
     }
 
     /// 实际生效的离场静默阈值（毫秒）：配置值与协议下限取大
@@ -266,8 +283,10 @@ impl ProximityEngine {
 
         let dev_id = info.device_id.clone();
         let prev_lid = self.tracks.get(&dev_id).and_then(|t| t.last_lid_open);
+        let prev_lid_counter = self.tracks.get(&dev_id).and_then(|t| t.last_lid_counter);
         let prev_seen_ms = self.tracks.get(&dev_id).map(|t| t.state.last_seen_ms);
         let new_lid = info.lid_open;
+        let new_lid_counter = info.lid_counter;
         let is_new_track = !self.tracks.contains_key(&dev_id);
         let absence_ms_for_log = self.effective_absence_ms();
 
@@ -291,6 +310,9 @@ impl ProximityEngine {
         // 仅在广播明确携带开合盖状态时更新记忆，避免多帧协议中夹杂的 None 帧冲掉已开盖状态
         if new_lid.is_some() {
             track.last_lid_open = new_lid;
+        }
+        if new_lid_counter.is_some() {
+            track.last_lid_counter = new_lid_counter;
         }
 
         if is_new_track {
@@ -382,11 +404,14 @@ impl ProximityEngine {
         };
 
         let prox = &self.config.proximity;
+        let lid_counter_changed = new_lid_counter.is_some()
+            && prev_lid_counter.is_some()
+            && new_lid_counter != prev_lid_counter;
         let lid_trigger_ok = if !track.state.capabilities.has_lid_event {
             true
         } else {
-            // 能判开盖的设备：首次进近场就是开盖，或从 Closed -> Open
-            new_lid == Some(true) && prev_lid != Some(true)
+            // 首次开盖、Closed -> Open，或开盖计数器变更（兼容合盖静默休眠未发关盖帧的真机情况）
+            new_lid == Some(true) && (prev_lid != Some(true) || lid_counter_changed)
         };
 
         // 如果已经在弹窗、冷却或本轮已静默锁定，只刷新状态，不重复触发
@@ -404,10 +429,19 @@ impl ProximityEngine {
 
         track.last_sample_counted_ms = Some(ts);
 
-        // 强信号快速通道
-        if rssi >= prox.fast_trigger_rssi_dbm && lid_trigger_ok {
+        // 已绑定且带明确开盖信号的耳机（例如用户自己的 AirPods）开盖直接触发，不再卡近场阈值；
+        // 强信号快速通道仍沿用全局 fast_trigger_rssi_dbm
+        let is_bound_lid_open = self.bound_device_ids.contains(&dev_id)
+            && track.state.capabilities.has_lid_event
+            && lid_trigger_ok;
+        if (is_bound_lid_open || rssi >= prox.fast_trigger_rssi_dbm) && lid_trigger_ok {
             info!(
-                "触发弹窗(强信号快速通道) dev={} name={} rssi={} 阈值={} has_lid_event={} lid={:?}",
+                "触发弹窗({}) dev={} name={} rssi={} 阈值={} has_lid_event={} lid={:?}",
+                if is_bound_lid_open {
+                    "已绑定开盖直弹"
+                } else {
+                    "强信号快速通道"
+                },
                 dev_id,
                 track.state.name,
                 rssi,
@@ -1131,6 +1165,7 @@ mod tests {
                 device_id: format!("mock:lid:{}", adv.peripheral_id),
                 brand: "mock".into(),
                 name: "Mock Lid Buds".into(),
+                has_explicit_name: false,
                 model_id: None,
                 lid_open,
                 lid_counter: None,
@@ -1217,5 +1252,123 @@ mod tests {
         assert!(ev_reopen
             .iter()
             .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+    }
+
+    fn airpods2_real_pkt(ts: u64, uuid: &str, rssi: i16, lid_hex: &str) -> RawBlePacket {
+        RawBlePacket {
+            timestamp_ms: ts,
+            event_kind: "manufacturer_data".into(),
+            peripheral_id: uuid.into(),
+            local_name: Some("My AirPods 🎧".into()),
+            rssi: Some(rssi),
+            tx_power: None,
+            manufacturer_data: [(
+                0x004C,
+                format!("0719010f2074aab7{lid_hex}000000000000000000000000000000000000"),
+            )]
+            .into_iter()
+            .collect(),
+            service_data: Default::default(),
+            services: vec![],
+        }
+    }
+
+    #[test]
+    fn 已绑定_airpods_开盖不卡近场阈值直接弹窗_且合盖收起后再开盖可重弹() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+        eng.set_bound_device_ids(["apple:0f20:own".to_string()]);
+
+        // 桌边实测 RSSI=-66 dBm 开盖包 -> 已绑定直接弹窗
+        let ev1 = eng.handle_packet(&airpods2_real_pkt(1000, "own", -66, "01"));
+        assert!(ev1
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+
+        // 同轮开盖持续广播不再反复弹
+        let ev2 = eng.handle_packet(&airpods2_real_pkt(1500, "own", -64, "01"));
+        assert!(!ev2
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+
+        // 合盖信号（bit3=1, 0x09）立即收起弹窗
+        let ev_close = eng.handle_packet(&airpods2_real_pkt(2000, "own", -65, "09"));
+        assert!(ev_close.iter().any(|e| matches!(
+            e,
+            EngineEvent::PopupDismissed {
+                reason: DismissReason::DeviceLeft,
+                ..
+            }
+        )));
+
+        // 合盖后再开盖，重新触发弹窗
+        let ev_reopen = eng.handle_packet(&airpods2_real_pkt(3000, "own", -66, "02"));
+        assert!(ev_reopen
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+
+        // 模拟合盖静默休眠未发关盖帧、15 秒后软离场，再次开盖时计数器递增（02 -> 03）仍可重新弹窗
+        let ev_lost = eng.tick(20_000);
+        assert!(ev_lost
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DeviceLost { .. })));
+        let ev_reopen_after_sleep = eng.handle_packet(&airpods2_real_pkt(21_000, "own", -66, "03"));
+        assert!(ev_reopen_after_sleep
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+    }
+
+    #[test]
+    fn 未绑定_airpods_弱信号开盖与戴耳离盒均不触发弹窗() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+
+        // 未绑定在 -66 dBm 开盖不触发
+        let ev_unbound = eng.handle_packet(&airpods2_real_pkt(1000, "stranger", -66, "01"));
+        assert!(!ev_unbound
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+
+        // 已绑定但收到双耳戴在耳上（不在盒，case=0xF）的广播，即便极近也不应误弹
+        eng.set_bound_device_ids(["apple:0f20:own".to_string()]);
+        let in_ear_pkt = RawBlePacket {
+            timestamp_ms: 2000,
+            event_kind: "manufacturer_data".into(),
+            peripheral_id: "own".into(),
+            local_name: Some("My AirPods 🎧".into()),
+            rssi: Some(-42),
+            tx_power: None,
+            manufacturer_data: [(
+                0x004C,
+                "0719010f2001888f01000000000000000000000000000000000000".into(),
+            )]
+            .into_iter()
+            .collect(),
+            service_data: Default::default(),
+            services: vec![],
+        };
+        let ev_in_ear = eng.handle_packet(&in_ear_pkt);
+        assert!(!ev_in_ear
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PopupTriggered { .. })));
+    }
+
+    #[test]
+    fn 显式广播名不会被后续无名包覆盖回型号兜底名() {
+        let mut eng = ProximityEngine::with_builtins(AppConfig::default());
+
+        // 1. 先收到带系统设备名 local_name 的开盖包
+        let _ = eng.handle_packet(&airpods2_real_pkt(1000, "own", -60, "01"));
+        assert_eq!(eng.devices()[0].name, "My AirPods 🎧");
+
+        // 2. 后续收到不含 local_name 的同设备广播，名称仍保持 My AirPods 🎧，不能退回 "AirPods 2"
+        let mut unnamed_pkt = airpods2_real_pkt(1500, "own", -61, "01");
+        unnamed_pkt.local_name = None;
+        let _ = eng.handle_packet(&unnamed_pkt);
+        assert_eq!(eng.devices()[0].name, "My AirPods 🎧");
+
+        // 3. 收到新的显式 local_name 时允许正常更新
+        let mut renamed_pkt = airpods2_real_pkt(2000, "own", -61, "01");
+        renamed_pkt.local_name = Some("NewPods".into());
+        let _ = eng.handle_packet(&renamed_pkt);
+        assert_eq!(eng.devices()[0].name, "NewPods");
     }
 }

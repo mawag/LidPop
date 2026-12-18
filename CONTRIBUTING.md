@@ -18,7 +18,13 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-这两条和 CI 完全一致，本地过了，CI 就不会因为格式或告警红灯。
+改了 macOS 界面文案或单文件采集工具 `lidpop-capture.swift` 时，记得同步补齐 `en.lproj` / `zh-Hans.lproj` 的双语字符串，并跑一下一致性检查：
+
+```bash
+python3 scripts/check-i18n.py
+```
+
+上面这几条和 CI 完全一致，本地过了，CI 就不会因为格式、告警或双语遗漏红灯。
 
 ## 隐私与脱敏底线
 

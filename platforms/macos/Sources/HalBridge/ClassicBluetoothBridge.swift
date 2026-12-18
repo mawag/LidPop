@@ -81,18 +81,98 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         IOBluetoothHostController.default()?.addressAsString()
     }
 
+    /// 优先读取 macOS 蓝牙显示别名（`getDisplayName`）：AirPods 在已连接状态下 `device.name` 会回退为固件默认名 "AirPods"，
+    /// 而用户在系统设置中命名的名称保存在 `getDisplayName`；未设别名的设备该字段为空时再回退到 `device.name`。
+    public static func displayName(of device: IOBluetoothDevice) -> String {
+        let sel = NSSelectorFromString("getDisplayName")
+        if device.responds(to: sel), let imp = device.method(for: sel) {
+            typealias Fn = @convention(c) (NSObject, Selector) -> Unmanaged<NSString>?
+            if let raw = unsafeBitCast(imp, to: Fn.self)(device, sel) {
+                let trimmed = (raw.takeUnretainedValue() as String)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return device.name ?? ""
+    }
+
     public func listPairedDevices() -> [FfiPairedDevice] {
-        let list = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
-        LidPopLogger.debug("BT", "已配对设备 \(list.count) 台，已连接 \(list.filter { $0.isConnected() }.map { $0.name ?? "?" })")
+        let all = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
+        let list = all.filter(Self.isHeadphoneDevice)
+        LidPopLogger.debug(
+            "BT",
+            "已配对蓝牙设备 \(all.count) 台，过滤后耳机 \(list.count) 台，已连接 \(list.filter { $0.isConnected() }.map { Self.displayName(of: $0) })"
+        )
         return list.map { d in
             let ids = AppleNativeControlBridge.readDeviceIds(device: d)
             return FfiPairedDevice(
-                name: d.name ?? "",
+                name: Self.displayName(of: d),
                 address: (d.addressString ?? "").lowercased().replacingOccurrences(of: "-", with: ":"),
                 connected: d.isConnected(),
                 vendorId: ids.vendorId,
                 productId: ids.productId
             )
+        }
+    }
+
+    /// 判定已配对蓝牙设备是否为耳机（过滤手机、手表、键鼠、音箱等非耳机设备）。
+    /// 优先级：蓝牙标准 CoD -> Apple/Beats 耳机 Product ID -> 明确非耳机 CoD 直接排除 -> 名称与 SDP 缓存保守兜底。
+    public static func isHeadphoneDevice(_ device: IOBluetoothDevice) -> Bool {
+        let majorAudio = BluetoothDeviceClassMajor(kBluetoothDeviceClassMajorAudio)
+        let headphoneMinors: [BluetoothDeviceClassMinor] = [
+            BluetoothDeviceClassMinor(kBluetoothDeviceClassMinorAudioHeadset),
+            BluetoothDeviceClassMinor(kBluetoothDeviceClassMinorAudioHandsFree),
+            BluetoothDeviceClassMinor(kBluetoothDeviceClassMinorAudioHeadphones),
+        ]
+        // 1. 蓝牙标准 Class of Device：Audio 大类且小类为耳机 / 免提 / 头戴耳机
+        if device.deviceClassMajor == majorAudio && headphoneMinors.contains(device.deviceClassMinor) {
+            return true
+        }
+
+        // 2. Apple/Beats 耳机 Product ID 区间为 0x20xx（兜住 iCloud 同步后 CoD 为 0 的耳机，并排除 Magic 键鼠与 Watch）
+        let ids = AppleNativeControlBridge.readDeviceIds(device: device)
+        if ids.vendorId == 0x004C, let pid = ids.productId, (pid >> 8) == 0x20 {
+            return true
+        }
+
+        // 3. CoD 明确标明不是音频大类，或属于音箱/麦克风/车载/HiFi 等非耳机音频小类，直接排除
+        let unclassifiedAudio = BluetoothDeviceClassMinor(kBluetoothDeviceClassMinorAudioUnclassified)
+        if device.classOfDevice != 0 {
+            if device.deviceClassMajor != majorAudio || device.deviceClassMinor != unclassifiedAudio {
+                return false
+            }
+        }
+
+        // 4. CoD 为 0 或音频未分类时的保守兜底：先排除常见非耳机名称，再看已缓存的耳机 SDP 与耳机名称关键词
+        let low = displayName(of: device).lowercased()
+        let nonHeadphoneKeywords = [
+            "watch", "iphone", "ipad", "macbook", "imac", "phone",
+            "keyboard", "mouse", "trackpad", "pencil", "controller", "gamepad",
+            "speaker", "soundbar", "homepod", "tv", "printer", "car",
+            "手机", "手表", "键盘", "鼠标", "触控板", "音箱", "音响", "电视", "车载"
+        ]
+        if nonHeadphoneKeywords.contains(where: { low.contains($0) }) {
+            return false
+        }
+        if hasHeadphoneSdpProfile(device) {
+            return true
+        }
+        let headphoneKeywords = [
+            "airpods", "beats", "buds", "pods", "headphone", "headset", "earbud", "earphone",
+            "studio pro", "studio3", "solo", "freebuds", "soundcore", "quietcomfort",
+            "wh-1000", "wf-1000", "xm4", "xm5", "shokz", "耳机"
+        ]
+        return headphoneKeywords.contains(where: { low.contains($0) })
+    }
+
+    /// 仅检查系统已缓存的 SDP 记录是否含 Headset(0x1108) / Hands-Free(0x111E) 服务，不触发蓝牙空口查询
+    private static func hasHeadphoneSdpProfile(_ device: IOBluetoothDevice) -> Bool {
+        let services = (device.services as? [IOBluetoothSDPServiceRecord]) ?? []
+        return services.contains { record in
+            let uuids = uuidString(of: record).lowercased()
+            return uuids.contains("0x1108") || uuids.contains("0x111e")
         }
     }
 
@@ -256,7 +336,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         let want = serviceUuid.lowercased()
         let services = (device.services as? [IOBluetoothSDPServiceRecord]) ?? []
         for s in services {
-            let u = uuidString(of: s).lowercased()
+            let u = Self.uuidString(of: s).lowercased()
             if u.contains(want) {
                 var ch: BluetoothRFCOMMChannelID = 0
                 if s.getRFCOMMChannelID(&ch) == kIOReturnSuccess {
@@ -267,7 +347,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         return fallback
     }
 
-    private func formatSDPUUID(_ uuid: IOBluetoothSDPUUID) -> String {
+    private static func formatSDPUUID(_ uuid: IOBluetoothSDPUUID) -> String {
         let d = Data(referencing: uuid)
         let hex = d.map { String(format: "%02x", $0) }.joined()
         switch d.count {
@@ -282,7 +362,7 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         }
     }
 
-    private func uuidString(of record: IOBluetoothSDPServiceRecord) -> String {
+    private static func uuidString(of record: IOBluetoothSDPServiceRecord) -> String {
         guard let attr = record.getAttributeDataElement(0x0001) else { return "" }
         var parts: [String] = []
         if let u = attr.getUUIDValue() { parts.append(formatSDPUUID(u)) }

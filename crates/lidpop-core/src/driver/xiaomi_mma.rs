@@ -130,12 +130,17 @@ impl AdvertisementParser for XiaomiMmaDriver {
             ),
         };
 
-        let name = if pid == PID_REDMI_BUDS_5_PRO {
-            "Redmi Buds 5 Pro".to_string()
+        let (name, has_explicit_name) = if pid == PID_REDMI_BUDS_5_PRO {
+            ("Redmi Buds 5 Pro".to_string(), false)
+        } else if let Some(local) = adv
+            .local_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            (local.to_string(), true)
         } else {
-            adv.local_name
-                .clone()
-                .unwrap_or_else(|| format!("Xiaomi Audio 0x{pid:04X}"))
+            (format!("Xiaomi Audio 0x{pid:04X}"), false)
         };
 
         let capabilities = DeviceCapabilities {
@@ -160,6 +165,7 @@ impl AdvertisementParser for XiaomiMmaDriver {
             device_id,
             brand: "xiaomi".into(),
             name,
+            has_explicit_name,
             model_id: Some(format!("0x{pid:04X}")),
             lid_open: None,
             lid_counter: Some(b[15]),

@@ -8,7 +8,7 @@ LidPop 采用「跨平台 Rust 核心引擎 + 原生平台壳」的分层架构�
 ┌────────────────────────────────────────────────────────────────────┐
 │           macOS 原生壳（SwiftPM · SwiftUI + AppKit）                │
 │  PopupPanel 悬浮窗 │ MenuBarExtra 菜单栏 │ 设置与校准页               │
-│  HalBridge: IOBluetooth(L2CAP/RFCOMM) · CoreAudio · IORegistry      │
+│  HalBridge: IOBluetooth · CoreAudio · IOPS 外设电源与非耳机过滤     │
 └──────────────────────────────▲─────────────────────────────────────┘
                                │ UniFFI proc-macro（静态库 liblidpop_ffi.a）
 ┌──────────────────────────────┴─────────────────────────────────────┐
@@ -47,20 +47,43 @@ LidPop/
 │   │   │       └── declarative.rs     # 声明式设备描述基础支持
 │   │   └── tests/fixtures/            # 脱敏后的回放测试样本
 │   ├── lidpop-ffi/                    # UniFFI 绑定层（proc-macro）
+│   │   └── src/
+│   │       ├── lib.rs                 # FFI 暴露接口与对象入口
+│   │       ├── runtime.rs             # 引擎运行循环与经典蓝牙会话调度
+│   │       ├── types.rs               # FFI 数据结构与结构化错误映射
+│   │       ├── hal_bridge.rs          # Rust 到平台 HAL Trait 的回调桥接
+│   │       ├── logging.rs             # Rust log 回调汇入 Swift 文件日志
+│   │       └── bin/uniffi-bindgen.rs  # Swift 绑定生成器
 │   └── lidpop-cli/                    # 广播扫描、离线回放与诊断 CLI
 ├── platforms/macos/
 │   ├── Package.swift                  # SwiftPM 工程配置
-│   ├── Resources/Info.plist
+│   ├── Resources/
+│   │   ├── Info.plist
+│   │   ├── AppIcon.svg / AppIcon.icns
+│   │   ├── en.lproj/                  # 英文资源（Localizable.strings / InfoPlist.strings）
+│   │   └── zh-Hans.lproj/             # 简体中文资源（Localizable.strings / InfoPlist.strings）
 │   └── Sources/
-│       ├── HalBridge/                 # IOBluetooth / CoreAudio / IORegistry / 文件日志
-│       ├── LidPopApp/                 # 菜单栏(MenuBarPopoverView)、无焦点悬浮窗(PopupPanel/PopupCardView)、3D舞台(HeadphoneStageView)、校准页(SettingsView)、Token(DesignTokens)与状态(AppState)
+│       ├── HalBridge/                 # IOBluetooth（别名与非耳机过滤）/ CoreAudio / IOPS 外设电源通知 / 文件日志
+│       ├── LidPopApp/                 # 菜单栏、无焦点悬浮窗、状态与平台辅助
+│       │   ├── AppState.swift         # 全局状态机与 FFI 事件消费
+│       │   ├── BluetoothAvailabilityMonitor.swift  # 蓝牙关闭/未授权检测与重启探针
+│       │   ├── Localization.swift     # 双语字符串读取与应用内实时切换
+│       │   ├── LoginItem.swift        # SMAppService 开机自启封装
+│       │   ├── LogBridge.swift        # Rust 核心日志接入文件日志
+│       │   ├── MenuBarPopoverView.swift / PopupPanel.swift / PopupCardView.swift
+│       │   ├── Settings/              # 按分区拆分的设置页（窗口框架 / 近场校准 / 通用偏好 / 设备管理 / 皮肤外观）
+│       │   └── HeroVisual/            # 矢量造型、阻尼动效引擎与本地皮肤加载回退
 │       ├── LidPopFFI/                 # 构建脚本生成的 Swift 绑定（Git 忽略）
 │       └── LidPopFFIHeaders/          # C 头文件与 modulemap（构建时生成）
 ├── scripts/
-│   ├── build-macos.sh                 # 一键构建 Rust FFI + UniFFI + SwiftPM + .app 打包
+│   ├── build-macos.sh                 # 一键构建 Rust FFI + UniFFI + SwiftPM + .app / DMG / 采集 CLI
+│   ├── capture-device.sh              # 编译并运行单文件脱敏采集工具 lidpop-capture
+│   ├── lidpop-capture.swift           # 零依赖单文件脱敏采集向导（支持中英双语）
+│   ├── check-i18n.py                  # 校验 en / zh-Hans 与 lidpop-capture 双语 key 完整性
+│   ├── generate-app-icon.sh           # 用系统自带工具由 SVG 生成 .icns
 │   ├── run-probe-app.sh               # 打包临时 .app 探测系统蓝牙与 SDP 服务
 │   └── probe-macos-bt.swift
-└── docs/
+└── docs/                              # 协议参考、适配指南、皮肤规范、Bose 调研、路线图与排查记录
 ```
 
 ## 3. 几个关键工程设计
@@ -69,10 +92,11 @@ LidPop/
 直接拿固定 RSSI 阈值弹窗，往往会遇到两种体验问题：开盖放到桌面上一直弹，或者拿近耳朵时要等好几包才反应。LidPop 在 `engine.rs` 里把信号拆成两档窗口：
 - **极近强信号**直接快弹；
 - **常规近场信号**在短时间窗内按去重时间戳计满包数再弹；
-- 弹窗消失后进入冷却期与锁定态（`Latched`），只要设备还留在附近就不会反复打扰，直到广播真正离开一段时间（离场超时）才重置状态。
+- **已绑定开盖直弹**：绑定过且带开盖信号的耳机（如 AirPods）直接凭在盒开盖边沿或事件计数器变化触发，不额外卡近场阈值，收到明确合盖信号时立即收起；
+- **防误弹与锁定**：未绑定的 Apple BLE 广播在应用层直接拦截（避免办公室里别人开盖误弹）；弹窗消失后进入冷却期与锁定态（`Latched`），只要设备还留在附近就不会反复打扰，直到广播真正离开一段时间（离场超时）或明确关盖才重置状态。
 
 ### 3.2 只切输出，不动输入
-在 macOS 上连蓝牙耳机时，如果顺手把系统默认输入也切到耳机，会触发 HFP/SCO 通话模式，音频采样率直接掉到单声道低码率。`CoreAudioBridge` 严格只切换默认输出设备，并在设备刚连上系统、CoreAudio 还没来得及注册端点时做短轮询等待，切回外放也只恢复扬声器输出。
+在 macOS 上连蓝牙耳机时，如果顺手把系统默认输入也切到耳机，会触发 HFP/SCO 通话模式，音频采样率直接掉到单声道低码率。`CoreAudioBridge` 严格只切换默认输出设备，并在设备刚连上系统、CoreAudio 还没来得及注册端点时做短轮询等待；切回外放时通过 `kAudioDevicePropertyTransportType` 识别内置扬声器，摆脱多语言系统下按设备名匹配的依赖。
 
 ### 3.3 Sans-I/O 驱动与回放测试
 协议驱动本身不碰 socket 或异步 I/O，只实现「输入字节流 -> 输出指令帧 / 状态补丁」。这样每一家耳机的握手、鉴权、拆包和电量解析都能直接用脱敏样本做离线单元测试，不依赖真机就能跑 CI。
@@ -82,6 +106,9 @@ LidPop/
 - **主视觉造型与本地皮肤回退链**：每个型号在 `HeroSpecs` 有一份纯代码矢量 `EarbudsCaseSpec` / `OverEarSpec` 作为兜底渲染，同时支持通过 `HeroSkinManager` + `HeroSpriteView` 加载用户本地皮肤目录（`~/Library/Application Support/LidPop/Skins/`）里的贴图，按「本地皮肤 → 内置矢量」回退（详见 [skins.md](skins.md)）。`HeadphoneVisualCatalog` 统一做型号解析，品牌判断只出现在这一处，弹窗卡片仍只读 capabilities。
 - **悬停交互与防打扰**：`TrackingVisualEffectView` 在非激活 `NSPanel` 上追踪鼠标移入/移出，悬停时冻结自动收起倒计时；接入 `PresentationGuard` 在镜像投屏或前台全屏演示时自动静默，同时支持陌生设备忽略名单与独立于系统的应用内动效开关（`MotionPreference`）。
 - **降噪防闪烁与静默同步**：切换降噪时启用带代际号的 2.5 秒保护窗口（`PendingNoiseSwitch`），屏蔽硬件生效前到达的旧广播回弹；设备刚连上刷新时，Apple/Beats 查 CoreAudio `'lstm'`，小米等经典蓝牙通过 `ensure_control_session_quietly` 静默建链握手拉取初始降噪态。
+- **蓝牙可用性引导与授权探针**：`BluetoothAvailabilityMonitor` 监听蓝牙关闭、未授权与硬件不支持 BLE 三类异常态并在菜单栏顶部给出引导卡片；启动时因未授权没扫起来的，蓝牙一恢复可用就自动重试 `start()`。由于进程内 `CBManager.authorization` 不会热刷新，补开权限后通过 `--probe-bluetooth-authorization` 只读子进程探针感知并提示「立即重启」。
+- **统一日志与中英双语**：Rust 引擎与 BLE 扫描日志通过 `lidpop-ffi/src/logging.rs` 汇入 Swift `FileLogger`，由日志抽屉统一按 error / info / debug 分级；界面文案与单文件采集工具共享 `en.lproj` / `zh-Hans.lproj` 双语资源，切语言时依赖 `appLanguage` 触发局部视图刷新，并由 `scripts/check-i18n.py` 在 CI 里拦截漏翻。
+- **Apple 原生优先、事件驱动刷新与名称对齐**：`AppleProductSpec` 按蓝牙 `productId` 判定形态和降噪能力，已连接时电量、佩戴和模式以系统原生状态为准，不再按名字盲猜附近 BLE 广播；首次连上时从系统外设电源 `IOPSCopyPowerSourcesByType` 读取精确 CoreBluetooth UUID 完成零猜测自动绑定，并通过 `IOBluetoothDevice` 实时连接通知支持连上即弹窗（与开盖弹窗去重）；`AccessoryPowerMonitor` 监听外设电源 Darwin 通知（`com.apple.system.accpowersources.*`，0.5 秒防抖）配合 3 秒连接采样快照脏检查驱动电量刷新；`ClassicBluetoothBridge.displayName(of:)` 优先读取系统显示别名 `getDisplayName`，确保连接前后名称与系统一致。
 
 ## 4. 后续演进方向
 - **声明式插件体系**：把广播特征、电量偏移、RCSP/RFCOMM 指令模板逐步下沉到 JSON Manifest，让社区给常见新机型做适配时不需要改 Rust 核心代码；

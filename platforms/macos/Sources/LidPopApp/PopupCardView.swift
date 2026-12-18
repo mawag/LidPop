@@ -23,6 +23,29 @@ struct PopupCardView: View {
         state.matchedPaired(for: device)
     }
 
+    private var isPreviewFromPaired: Bool {
+        device.id.hasPrefix("paired:")
+    }
+
+    private var effectiveConnected: Bool {
+        pairedMatch?.connected ?? (device.connection == .connected)
+    }
+
+    private var effectiveBattery: FfiBatteryInfo {
+        if let pairedMatch,
+           let bat = state.displayBattery(for: pairedMatch, adv: isPreviewFromPaired ? nil : device) {
+            return bat
+        }
+        return device.battery
+    }
+
+    private var effectiveWear: FfiWearState? {
+        if let pairedMatch {
+            return state.displayWear(for: pairedMatch, adv: isPreviewFromPaired ? nil : device)
+        }
+        return device.wear
+    }
+
     private var displayTitle: String {
         if let pairedMatch {
             return state.displayPairedName(pairedMatch)
@@ -40,7 +63,7 @@ struct PopupCardView: View {
     }
 
     private var isAnyCharging: Bool {
-        let b = device.battery
+        let b = effectiveBattery
         return b.chargingLeft || b.chargingRight || b.chargingCase || b.chargingSingle
     }
 
@@ -142,16 +165,16 @@ struct PopupCardView: View {
                     // 连接状态胶囊
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(device.connection == .connected ? LidPopPalette.batteryGreen : Color.secondary.opacity(0.6))
+                            .fill(effectiveConnected ? LidPopPalette.batteryGreen : Color.secondary.opacity(0.6))
                             .frame(width: 5.5, height: 5.5)
-                        Text(device.connection == .connected ? L10n.t("popup.status.connected") : L10n.t("popup.status.nearby"))
+                        Text(effectiveConnected ? L10n.t("popup.status.connected") : L10n.t("popup.status.nearby"))
                             .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(device.connection == .connected ? LidPopPalette.batteryGreen : Color.secondary)
+                            .foregroundStyle(effectiveConnected ? LidPopPalette.batteryGreen : Color.secondary)
                     }
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
                     .background(
-                        (device.connection == .connected ? LidPopPalette.batteryGreen : Color.secondary)
+                        (effectiveConnected ? LidPopPalette.batteryGreen : Color.secondary)
                             .opacity(0.14),
                         in: Capsule()
                     )
@@ -165,7 +188,7 @@ struct PopupCardView: View {
                         }
                     }
 
-                    if let wearText = wearLabel(device.wear) {
+                    if let wearText = wearLabel(effectiveWear) {
                         Text("· \(wearText)")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
@@ -240,39 +263,41 @@ struct PopupCardView: View {
 
     @ViewBuilder
     private var batterySection: some View {
+        let bat = effectiveBattery
         if device.capabilities.formFactor == .overEarSingle {
             OverEarBatteryWideCard(
-                percent: device.battery.single,
-                charging: device.battery.chargingSingle,
+                percent: bat.single,
+                charging: bat.chargingSingle,
                 isPresented: model.isPresented,
-                reduceMotion: reduceMotion
+                reduceMotion: reduceMotion,
+                language: state.appLanguage
             )
         } else {
-            let wear = device.wear
+            let wear = effectiveWear
             let leftDimmed = (wear?.leftInEar == false && wear?.rightInEar == true)
             let rightDimmed = (wear?.rightInEar == false && wear?.leftInEar == true)
 
             HStack(spacing: 10) {
                 BatteryRingTile(
                     label: L10n.t("popup.battery.left"),
-                    percent: device.battery.left,
-                    charging: device.battery.chargingLeft,
+                    percent: bat.left,
+                    charging: bat.chargingLeft,
                     dimmed: leftDimmed,
                     isPresented: model.isPresented,
                     reduceMotion: reduceMotion
                 )
                 BatteryRingTile(
                     label: L10n.t("popup.battery.right"),
-                    percent: device.battery.right,
-                    charging: device.battery.chargingRight,
+                    percent: bat.right,
+                    charging: bat.chargingRight,
                     dimmed: rightDimmed,
                     isPresented: model.isPresented,
                     reduceMotion: reduceMotion
                 )
                 BatteryRingTile(
                     label: L10n.t("popup.battery.case"),
-                    percent: device.battery.caseBox,
-                    charging: device.battery.chargingCase,
+                    percent: bat.caseBox,
+                    charging: bat.chargingCase,
                     dimmed: false,
                     isPresented: model.isPresented,
                     reduceMotion: reduceMotion
@@ -325,7 +350,7 @@ struct PopupCardView: View {
         Button {
             if isCurrentDefaultOutput {
                 state.switchToBuiltInSpeaker()
-            } else if device.connection == .connected {
+            } else if effectiveConnected {
                 let hint = pairedMatch?.address ?? device.classicMac ?? device.name
                 state.switchAudioOutput(hint: hint)
             } else {
@@ -346,7 +371,7 @@ struct PopupCardView: View {
                     Text(L10n.t("popup.button.already_default"))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                } else if device.connection == .connected {
+                } else if effectiveConnected {
                     Image(systemName: "speaker.wave.2.fill")
                         .modifier(SymbolReplaceModifier())
                     Text(L10n.t("popup.button.switch_default"))
@@ -488,6 +513,7 @@ private struct OverEarBatteryWideCard: View {
     let charging: Bool
     let isPresented: Bool
     let reduceMotion: Bool
+    let language: AppLanguage
 
     private var targetProgress: CGFloat {
         guard let p = percent else { return 0 }
@@ -504,6 +530,7 @@ private struct OverEarBatteryWideCard: View {
     }
 
     var body: some View {
+        let _ = language
         HStack(spacing: 14) {
             ZStack {
                 Circle()

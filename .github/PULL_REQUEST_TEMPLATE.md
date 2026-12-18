@@ -10,6 +10,6 @@
 
 - [ ] `cargo fmt --all --check` 和 `cargo clippy --workspace --all-targets -- -D warnings` 通过
 - [ ] `cargo test --workspace` 通过
-- [ ] 改了 macOS 壳的话，`./scripts/build-macos.sh --debug` 能构建
+- [ ] 改了 macOS 壳的话，`./scripts/build-macos.sh --debug` 能构建，且 `python3 scripts/check-i18n.py` 通过
 - [ ] 没有提交真实蓝牙 MAC、本机地址尾号或个人设备名（见 [脱敏要求](../CONTRIBUTING.md#隐私与脱敏底线)）
 - [ ] 新增或修改了行为的话，补了测试或回放样本

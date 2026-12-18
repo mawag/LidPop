@@ -21,6 +21,8 @@ pub struct AdvertisementInfo {
     pub device_id: String,
     pub brand: String,
     pub name: String,
+    /// 名称是否来自广播/系统明确提供的设备名（true 时防止后续不含名称的包用型号兜底名将其覆写）
+    pub has_explicit_name: bool,
     pub model_id: Option<String>,
     /// 能可靠判断开合盖时才给值；不能就是 None
     pub lid_open: Option<bool>,

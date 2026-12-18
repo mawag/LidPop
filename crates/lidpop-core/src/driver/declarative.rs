@@ -56,6 +56,7 @@ impl AdvertisementParser for DeclarativeDriver {
             device_id: format!("decl:{}:{}", m.plugin_id, adv.peripheral_id),
             brand: m.brand.clone(),
             name: m.name.clone(),
+            has_explicit_name: false,
             model_id: None,
             lid_open: None,
             lid_counter: None,
