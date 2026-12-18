@@ -47,6 +47,27 @@ pub fn normalize_mac(s: &str) -> String {
     s.trim().to_ascii_lowercase().replace('-', ":")
 }
 
+/// Apple 设备两边都拿得到型号、但型号对不上时返回 true。
+///
+/// 已配对列表里的 productId（如 AirPods 2 是 0x200F）和 BLE 广播里的型号（0x0F20）高低字节互换。
+/// 名称互含规则会让配对名「AirPods」同时命中附近所有「AirPods Pro / AirPods 3」，
+/// 靠型号把这类误配挡掉；任一侧拿不到型号时不做判断，保持原有行为。
+pub fn apple_model_mismatch(device: &HeadphoneState, paired: &PairedDeviceInfo) -> bool {
+    if device.brand != "apple" || paired.vendor_id != Some(0x004C) {
+        return false;
+    }
+    let Some(pid) = paired.product_id.filter(|p| p >> 8 == 0x20) else {
+        return false;
+    };
+    let Some(model) = device.model_id.as_deref().and_then(|s| {
+        let hex = s.trim_start_matches("0x").trim_start_matches("0X");
+        u16::from_str_radix(hex, 16).ok()
+    }) else {
+        return false;
+    };
+    model != pid.swap_bytes()
+}
+
 impl BindingStore {
     pub fn load_or_default(path: &Path) -> Result<Self, StoreError> {
         match std::fs::read_to_string(path) {
@@ -112,6 +133,9 @@ impl BindingStore {
             .filter(|p| {
                 let pn = p.name.to_lowercase();
                 if non_headphone.iter().any(|kw| pn.contains(kw)) {
+                    return false;
+                }
+                if apple_model_mismatch(device, p) {
                     return false;
                 }
                 pn.contains(&name) || name.contains(&pn)
@@ -234,6 +258,37 @@ mod tests {
             BindingStore::default().resolve(&d, &paired),
             BindingResolution::Unmatched
         );
+    }
+
+    #[test]
+    fn 配对名_airpods_不会误配到附近的_airpods_pro() {
+        // 实测场景：系统配对名是「AirPods」(AirPods 2, productId 0x200F)，
+        // 附近同事的 AirPods Pro 广播名「AirPods Pro」包含它，以前会被当成同一台
+        let paired = vec![PairedDeviceInfo {
+            vendor_id: Some(0x004C),
+            product_id: Some(0x200F),
+            ..配对("AirPods", "02:00:00:11:22:33")
+        }];
+        let mut pro = 设备("apple:0e20:x", "AirPods Pro", "apple", None);
+        pro.model_id = Some("0x0E20".into());
+        assert_eq!(
+            BindingStore::default().resolve(&pro, &paired),
+            BindingResolution::Unmatched
+        );
+
+        let mut own = 设备("apple:0f20:y", "AirPods 2", "apple", None);
+        own.model_id = Some("0x0F20".into());
+        assert_eq!(
+            BindingStore::default().resolve(&own, &paired),
+            BindingResolution::Matched(paired[0].clone())
+        );
+
+        // 配对列表没有 productId 时不做型号判断，维持名称匹配
+        let no_pid = vec![配对("AirPods", "02:00:00:11:22:33")];
+        assert!(matches!(
+            BindingStore::default().resolve(&pro, &no_pid),
+            BindingResolution::Matched(_)
+        ));
     }
 
     #[test]

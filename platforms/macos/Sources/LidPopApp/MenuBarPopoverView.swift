@@ -256,7 +256,7 @@ struct MenuBarPopoverView: View {
         let pairedName = state.displayPairedName(paired)
         let adv = state.matchedNearby(for: paired)
         let native = state.nativeStates[AppState.normMac(paired.address)]
-        let displayBattery = adv?.battery ?? native?.battery
+        let displayBattery = state.displayBattery(for: paired, adv: adv)
         // 未连接时不展示佩戴状态，避免耳机刚关机、BLE 离场倒计时未到时短暂残留"佩戴中"
         let displayWear = paired.connected ? (adv?.wear ?? native?.wear) : nil
         let activeMode = state.effectiveNoiseMode(

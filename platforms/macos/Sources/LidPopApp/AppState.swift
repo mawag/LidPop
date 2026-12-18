@@ -499,8 +499,7 @@ final class AppState: ObservableObject {
         } ?? connected.first
         guard let target = preferred else { return nil }
         let adv = matchedNearby(for: target)
-        let native = nativeStates[Self.normMac(target.address)]
-        guard let bat = adv?.battery ?? native?.battery else { return nil }
+        guard let bat = displayBattery(for: target, adv: adv) else { return nil }
         let isOverEar = (adv?.capabilities.formFactor == .overEarSingle) || (bat.single != nil && bat.left == nil && bat.right == nil)
         let minVal: UInt8?
         if let s = bat.single {
@@ -1117,9 +1116,48 @@ final class AppState: ObservableObject {
         }
         let pname = paired.name.lowercased()
         return nearbyDevices.contains { dev in
-            let dname = dev.name.lowercased()
-            return dname == pname || pname.contains(dname) || dname.contains(pname)
+            Self.nameLikelyMatches(paired: paired, pairedLowerName: pname, nearby: dev)
         }
+    }
+
+    /// 已配对设备与附近广播按名字兜底匹配：名称相等或互相包含，且 Apple 型号不冲突。
+    /// 只靠名字互含时配对名「AirPods」会命中附近所有「AirPods Pro / Pro 2 / 3」，
+    /// 按 RSSI 挑最强的那台就会在几台之间来回换，电量和降噪模块跟着闪。
+    nonisolated static func nameLikelyMatches(
+        paired: FfiPairedDevice,
+        pairedLowerName pname: String,
+        nearby dev: FfiHeadphoneState
+    ) -> Bool {
+        if appleModelMismatch(paired: paired, nearby: dev) {
+            return false
+        }
+        let dname = dev.name.lowercased()
+        return dname == pname || pname.contains(dname) || dname.contains(pname)
+    }
+
+    /// Apple 经典蓝牙 productId（如 AirPods 2 的 0x200F）与 BLE 广播型号（0x0F20）高低字节互换，
+    /// 两边都有型号且对不上时判为不是同一台；任一侧缺型号时不做判断（与 Rust 侧 apple_model_mismatch 一致）
+    nonisolated static func appleModelMismatch(paired: FfiPairedDevice, nearby dev: FfiHeadphoneState) -> Bool {
+        guard dev.brand == "apple",
+              paired.vendorId == 0x004C,
+              let pid = paired.productId, (pid >> 8) == 0x20,
+              let raw = dev.modelId else {
+            return false
+        }
+        let hex = raw.hasPrefix("0x") || raw.hasPrefix("0X") ? String(raw.dropFirst(2)) : raw
+        guard let model = UInt16(hex, radix: 16) else { return false }
+        return model != pid.byteSwapped
+    }
+
+    /// 设备卡片和菜单栏徽章展示的电量。
+    /// 已连接的 Apple 耳机优先用系统原生电量：Apple 广播里没有 MAC，附近同型号耳机一多，
+    /// 按名字对上的那台未必是自己的；原生电量直接来自这台设备，精度也是 1%（广播只有 10% 一档）
+    func displayBattery(for paired: FfiPairedDevice, adv: FfiHeadphoneState?) -> FfiBatteryInfo? {
+        let native = nativeStates[Self.normMac(paired.address)]?.battery
+        if paired.connected, paired.vendorId == 0x004C, let native {
+            return native
+        }
+        return adv?.battery ?? native
     }
 
     /// 附近广播按 RSSI 从强到弱排序
@@ -1143,8 +1181,7 @@ final class AppState: ObservableObject {
         }
         let pname = paired.name.lowercased()
         return sortedNearbyDevices.first { dev in
-            let dname = dev.name.lowercased()
-            return dname == pname || pname.contains(dname) || dname.contains(pname)
+            Self.nameLikelyMatches(paired: paired, pairedLowerName: pname, nearby: dev)
         }
     }
 
@@ -1165,10 +1202,8 @@ final class AppState: ObservableObject {
                 return byBind
             }
         }
-        let dname = nearby.name.lowercased()
         return sortedPairedDevices.first { paired in
-            let pname = paired.name.lowercased()
-            return dname == pname || pname.contains(dname) || dname.contains(pname)
+            Self.nameLikelyMatches(paired: paired, pairedLowerName: paired.name.lowercased(), nearby: nearby)
         }
     }
 

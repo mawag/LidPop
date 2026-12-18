@@ -104,9 +104,9 @@ fn apply_patch_and_notify(
             if let Some(paired) = paired_hint.or(owned_paired.as_deref()) {
                 let resolved_id = {
                     let st = store.lock().unwrap();
-                    devices
+                    let cands: Vec<String> = devices
                         .into_iter()
-                        .find_map(|dev| match st.resolve(&dev, paired) {
+                        .filter_map(|dev| match st.resolve(&dev, paired) {
                             BindingResolution::Matched(p)
                                 if normalize_mac(&p.address) == norm_mac =>
                             {
@@ -114,6 +114,20 @@ fn apply_patch_and_notify(
                             }
                             _ => None,
                         })
+                        .collect();
+                    // 附近有多台同型号耳机时（办公室常见）分不清哪台是自己的，
+                    // 随便挑一台回写会让那台的电量在原生值和它自己的广播值之间来回跳
+                    if cands.len() > 1 {
+                        debug!(
+                            "附近 {} 台设备都能对上 addr={address}，无法确定目标，不回写 BLE 轨迹: {cands:?}",
+                            cands.len()
+                        );
+                    }
+                    if cands.len() == 1 {
+                        cands.into_iter().next()
+                    } else {
+                        None
+                    }
                 };
                 if let Some(dev_id) = resolved_id {
                     debug!("通过 BindingStore 解析补丁目标 addr={address} -> dev={dev_id}");
