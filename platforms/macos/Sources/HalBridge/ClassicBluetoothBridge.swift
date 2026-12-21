@@ -2,6 +2,16 @@ import Foundation
 import IOBluetooth
 import LidPopFFI
 
+/// macOS IOBluetooth 底层经典蓝牙会话状态（原始值与 CBManagerState 一致）
+public enum ClassicBluetoothSessionState: Int, Equatable, Sendable {
+    case unknown = 0
+    case resetting = 1
+    case unsupported = 2
+    case unauthorized = 3
+    case poweredOff = 4
+    case poweredOn = 5
+}
+
 /// 通道代理：接收 IOBluetooth 异步打开、收包和关闭回调，转发给 Rust 的 FfiChannelCallback
 private final class ChannelDelegate: NSObject, IOBluetoothL2CAPChannelDelegate, IOBluetoothRFCOMMChannelDelegate {
     let callback: FfiChannelCallback
@@ -79,6 +89,42 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
     /// 本机蓝牙地址（如 "02-00-00-aa-bb-cc"），用于匹配广播里的已连接主机尾号
     public func localHostAddress() -> String? {
         IOBluetoothHostController.default()?.addressAsString()
+    }
+
+    /// 只读探测 IOBluetooth 底层经典蓝牙会话状态，用于识别 bluetoothd 重启后卡死在 .unsupported 的分裂状态。
+    /// 全程通过 ObjC IMP 安全调用，不依赖 KVC，避免系统私有字段变更引发异常。
+    public static func classicSessionState() -> ClassicBluetoothSessionState? {
+        guard let coordCls = NSClassFromString("IOBluetoothCoreBluetoothCoordinator") as? NSObject.Type else {
+            return nil
+        }
+        let sharedSel = NSSelectorFromString("sharedInstance")
+        guard coordCls.responds(to: sharedSel),
+              let sharedImp = coordCls.method(for: sharedSel) else {
+            return nil
+        }
+        typealias SharedFn = @convention(c) (AnyClass, Selector) -> Unmanaged<NSObject>?
+        guard let coord = unsafeBitCast(sharedImp, to: SharedFn.self)(coordCls, sharedSel)?.takeUnretainedValue() else {
+            return nil
+        }
+
+        let cmSel = NSSelectorFromString("classicManager")
+        guard coord.responds(to: cmSel),
+              let cmImp = coord.method(for: cmSel) else {
+            return nil
+        }
+        typealias ObjFn = @convention(c) (NSObject, Selector) -> Unmanaged<NSObject>?
+        guard let classicMgr = unsafeBitCast(cmImp, to: ObjFn.self)(coord, cmSel)?.takeUnretainedValue() else {
+            return nil
+        }
+
+        let stateSel = NSSelectorFromString("state")
+        guard classicMgr.responds(to: stateSel),
+              let stateImp = classicMgr.method(for: stateSel) else {
+            return nil
+        }
+        typealias StateFn = @convention(c) (NSObject, Selector) -> Int
+        let raw = unsafeBitCast(stateImp, to: StateFn.self)(classicMgr, stateSel)
+        return ClassicBluetoothSessionState(rawValue: raw)
     }
 
     /// 优先读取 macOS 蓝牙显示别名（`getDisplayName`）：AirPods 在已连接状态下 `device.name` 会回退为固件默认名 "AirPods"，

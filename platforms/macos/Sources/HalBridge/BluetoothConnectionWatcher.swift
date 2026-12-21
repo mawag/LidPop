@@ -38,6 +38,9 @@ public final class BluetoothConnectionWatcher {
         }
     }
 
+    /// 连续多少次采样看到经典蓝牙会话处于 .unsupported 才判定卡死，避免瞬态误判
+    private static let classicUnsupportedConfirmThreshold = 2
+
     private let queue = DispatchQueue(label: "lidpop.bt-connection-watcher", qos: .utility)
     private var timer: DispatchSourceTimer?
     /// 地址 -> 上次采样到的连接状态（只在 queue 上访问）
@@ -46,9 +49,12 @@ public final class BluetoothConnectionWatcher {
     private var lastNames: [String: String] = [:]
     /// 地址 -> 上次采样到的已连接 Apple 设备电量/佩戴快照（只在 queue 上访问）
     private var lastNative: [String: NativeSnapshot] = [:]
+    /// 连续命中经典蓝牙会话 .unsupported 的采样次数（只在 queue 上访问）
+    private var consecutiveClassicUnsupportedCount = 0
     private var isFirstSample = true
     private var onConnectionChanged: (@Sendable () -> Void)?
     private var onNativeStateChanged: (@Sendable () -> Void)?
+    private var onClassicSessionUnsupported: (@Sendable () -> Void)?
     private var connectTarget: ConnectNotificationTarget?
     private var connectNotification: IOBluetoothUserNotification?
 
@@ -57,12 +63,15 @@ public final class BluetoothConnectionWatcher {
     public func start(
         interval: TimeInterval = 3.0,
         onChange: (@Sendable () -> Void)? = nil,
-        onNativeStateChanged: (@Sendable () -> Void)? = nil
+        onNativeStateChanged: (@Sendable () -> Void)? = nil,
+        onClassicSessionUnsupported: (@Sendable () -> Void)? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
             self.onConnectionChanged = onChange
             self.onNativeStateChanged = onNativeStateChanged
+            self.onClassicSessionUnsupported = onClassicSessionUnsupported
+            self.consecutiveClassicUnsupportedCount = 0
             guard self.timer == nil else { return }
             let t = DispatchSource.makeTimerSource(queue: self.queue)
             t.schedule(deadline: .now(), repeating: interval)
@@ -158,6 +167,25 @@ public final class BluetoothConnectionWatcher {
             onConnectionChanged?()
         } else if nativeChanged {
             onNativeStateChanged?()
+        }
+
+        // 检查底层经典蓝牙会话是否被 bluetoothd 锁死在 .unsupported
+        if ClassicBluetoothBridge.classicSessionState() == .unsupported {
+            consecutiveClassicUnsupportedCount += 1
+            if consecutiveClassicUnsupportedCount == Self.classicUnsupportedConfirmThreshold {
+                LidPopLogger.error(
+                    "BT",
+                    "检测到经典蓝牙会话连续 \(consecutiveClassicUnsupportedCount) 次处于 unsupported，已通知上层尝试恢复"
+                )
+            }
+            if consecutiveClassicUnsupportedCount >= Self.classicUnsupportedConfirmThreshold {
+                onClassicSessionUnsupported?()
+            }
+        } else {
+            if consecutiveClassicUnsupportedCount >= Self.classicUnsupportedConfirmThreshold {
+                LidPopLogger.info("BT", "经典蓝牙会话已脱离 unsupported 状态")
+            }
+            consecutiveClassicUnsupportedCount = 0
         }
     }
 }

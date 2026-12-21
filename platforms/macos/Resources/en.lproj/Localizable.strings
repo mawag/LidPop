@@ -228,6 +228,8 @@
 "bluetooth.action.open_settings" = "Open Settings";
 "bluetooth.relaunch.title" = "Bluetooth access granted";
 "bluetooth.relaunch.subtitle" = "Restart LidPop for it to take effect";
+"bluetooth.classic_reset.title" = "Classic Bluetooth stalled";
+"bluetooth.classic_reset.subtitle" = "The Classic Bluetooth session didn't recover after macOS reset Bluetooth. Restart LidPop to restore your devices.";
 "bluetooth.action.relaunch" = "Restart Now";
 "log.relaunch_unavailable" = "Couldn't restart automatically. Please quit and reopen LidPop.";
 "log.runtime_error" = "Error: %@";

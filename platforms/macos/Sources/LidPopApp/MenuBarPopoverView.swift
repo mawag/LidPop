@@ -192,10 +192,14 @@ struct MenuBarPopoverView: View {
 
     private var bluetoothGuideCard: some View {
         let availability = state.bluetoothAvailability
+        let isRelaunchAction = availability == .relaunchRequired || availability == .classicSessionResetRequired
+        let showActionButton = availability == .relaunchRequired
+            || (availability == .classicSessionResetRequired && state.canAutoRelaunchApp)
+            || !availability.settingsURLs.isEmpty
         let symbol: String = {
             switch availability {
             case .unauthorized: return "hand.raised.fill"
-            case .relaunchRequired: return "arrow.clockwise.circle.fill"
+            case .relaunchRequired, .classicSessionResetRequired: return "arrow.clockwise.circle.fill"
             case .unsupported: return "exclamationmark.triangle.fill"
             default: return "antenna.radiowaves.left.and.right.slash"
             }
@@ -220,13 +224,13 @@ struct MenuBarPopoverView: View {
 
             Spacer(minLength: 4)
 
-            if availability == .relaunchRequired || !availability.settingsURLs.isEmpty {
+            if showActionButton {
                 Button(
-                    availability == .relaunchRequired
+                    isRelaunchAction
                         ? L10n.t("bluetooth.action.relaunch")
                         : L10n.t("bluetooth.action.open_settings")
                 ) {
-                    if availability == .relaunchRequired {
+                    if isRelaunchAction {
                         state.relaunchApp()
                     } else {
                         state.openBluetoothSettings()

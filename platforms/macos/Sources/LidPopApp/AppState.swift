@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import HalBridge
 import LidPopFFI
@@ -189,6 +190,19 @@ final class AppState: ObservableObject {
     private static let quietPresentationKey = "lidpop.quietDuringPresentation"
     private static let heroOverridesKey = "lidpop.heroProfileOverrides"
     private static let heroOverrideNamesKey = "lidpop.heroProfileOverrideNames"
+    private static let lastClassicAutoRelaunchAtKey = "lidpop.lastClassicAutoRelaunchAt"
+    /// 经典蓝牙会话异常触发静默自重启的跨进程冷却时间（10 分钟），防止极端环境下无限重启循环
+    private static let classicAutoRelaunchCooldownSecs: TimeInterval = 600
+    /// 重启拉起新实例时透传的旧进程 PID 参数名
+    private static let waitForPidArgument = "--wait-for-pid"
+    /// 单实例交接期间的轮询间隔（50ms）
+    private static let singleInstancePollIntervalNs: UInt64 = 50_000_000
+    /// 重启交接超过该时长（1.5s）旧实例仍未退出时，主动补发一次终止请求
+    private static let relaunchTerminateFallbackSecs: TimeInterval = 1.5
+    /// 单实例交接最长等待超时（5s），超时后仍继续初始化避免启动卡死
+    private static let singleInstanceMaxWaitSecs: TimeInterval = 5.0
+    /// 旧实例全部退出后再额外缓冲 200ms，给 RunningBoard 留出清理进程句柄的余量
+    private static let runningBoardSettleDelayNs: UInt64 = 200_000_000
 
     private let hal = MacPlatformHal()
     private let skinManager = HeroSkinManager()
@@ -197,6 +211,9 @@ final class AppState: ObservableObject {
     private let accessoryPowerMonitor = AccessoryPowerMonitor()
     private let bluetoothMonitor = BluetoothAvailabilityMonitor()
     private var isProbingBluetoothAuthorization = false
+    private var isRelaunching = false
+    private var hasFallbackClassicRecovery = false
+    private var startupWaitTask: Task<Void, Never>?
     private let popupController = PopupWindowController()
     private let settingsController = SettingsWindowController()
     private var errorClearGeneration: UInt64 = 0
@@ -238,7 +255,7 @@ final class AppState: ObservableObject {
         loadUserPreferences()
         refreshAudioNames()
         LidPopLogger.info("APP", "当前默认输出=\(defaultOutputName ?? "-") 默认输入=\(defaultInputName ?? "-") 日志=\(LidPopLogger.logURL.path)")
-        setupRuntime()
+        prepareSingleInstanceThenSetupRuntime()
     }
 
     private func loadUserPreferences() {
@@ -409,6 +426,130 @@ final class AppState: ObservableObject {
         appendLog(L10n.f("log.device_unignored", name))
     }
 
+    private static func parseWaitForPidArgument() -> pid_t? {
+        let args = CommandLine.arguments
+        guard let idx = args.firstIndex(of: waitForPidArgument), idx + 1 < args.count else {
+            return nil
+        }
+        guard let rawPid = Int32(args[idx + 1]), rawPid > 0, rawPid != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        return rawPid
+    }
+
+    private nonisolated static func isProcessAlive(_ pid: pid_t) -> Bool {
+        if kill(pid, 0) == 0 {
+            return true
+        }
+        return errno != ESRCH
+    }
+
+    private static func otherRunningInstances(bundleId: String?, excluding selfPid: pid_t) -> [NSRunningApplication] {
+        guard let bundleId, !bundleId.isEmpty else { return [] }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+            .filter { $0.processIdentifier != selfPid && !$0.isTerminated }
+    }
+
+    /// 在初始化 CoreBluetooth / IOBluetooth 之前，异步确保同 Bundle ID 的旧实例已经彻底退出，
+    /// 避免双实例重叠导致 bluetoothd 调用 RunningBoard 查询报 Code=1，把 BLE 扫描降级成 DMN:0 无广播回调。
+    private func prepareSingleInstanceThenSetupRuntime() {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let bundleId = Bundle.main.bundleIdentifier
+        let waitPid = Self.parseWaitForPidArgument()
+        let initialPeers = Self.otherRunningInstances(bundleId: bundleId, excluding: selfPid)
+
+        var trackedPids = Set(initialPeers.map(\.processIdentifier))
+        if let waitPid, Self.isProcessAlive(waitPid) {
+            trackedPids.insert(waitPid)
+        }
+
+        // 普通冷启动没有旧实例，直接同步进 runtime 初始化，零延迟
+        if trackedPids.isEmpty && waitPid == nil {
+            setupRuntime()
+            return
+        }
+
+        // 重启拉起时旧进程刚在我们进入 init() 前退完，给 RunningBoard 留 200ms 清理句柄
+        if trackedPids.isEmpty, let waitPid {
+            LidPopLogger.info("APP", "重启交接：旧实例 pid=\(waitPid) 已退出，缓冲 200ms 后初始化蓝牙运行时")
+            startupWaitTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: Self.runningBoardSettleDelayNs)
+                guard let self, !Task.isCancelled else { return }
+                self.startupWaitTask = nil
+                self.setupRuntime()
+            }
+            return
+        }
+
+        if let waitPid {
+            LidPopLogger.info("APP", "重启交接：等待旧实例退出后再初始化蓝牙，waitPid=\(waitPid) tracked=\(trackedPids.sorted())")
+        } else {
+            LidPopLogger.info("APP", "检测到同 Bundle ID 的旧实例正在运行，准备平滑结束旧实例后再初始化蓝牙，tracked=\(trackedPids.sorted())")
+        }
+
+        var terminateSentPids = Set<pid_t>()
+        // 非重启交接指定的其他旧实例直接平滑结束；waitPid 先留给它自己完成 openApplication 回调里的 stopAndQuit()
+        for peer in initialPeers where peer.processIdentifier != waitPid {
+            terminateSentPids.insert(peer.processIdentifier)
+            LidPopLogger.info("APP", "向旧实例 pid=\(peer.processIdentifier) 发送终止请求")
+            peer.terminate()
+        }
+
+        startupWaitTask = Task { @MainActor [weak self] in
+            let start = Date()
+            let deadline = start.addingTimeInterval(Self.singleInstanceMaxWaitSecs)
+            let fallbackDeadline = start.addingTimeInterval(Self.relaunchTerminateFallbackSecs)
+
+            while true {
+                guard let self, !Task.isCancelled else { return }
+                let currentPeers = Self.otherRunningInstances(bundleId: bundleId, excluding: selfPid)
+                for peer in currentPeers {
+                    let pid = peer.processIdentifier
+                    trackedPids.insert(pid)
+                    if pid != waitPid && !terminateSentPids.contains(pid) {
+                        terminateSentPids.insert(pid)
+                        LidPopLogger.info("APP", "检测到新重叠实例 pid=\(pid)，发送终止请求")
+                        peer.terminate()
+                    }
+                }
+
+                let alivePids = Set(currentPeers.map(\.processIdentifier))
+                    .union(trackedPids.filter { Self.isProcessAlive($0) })
+
+                if alivePids.isEmpty {
+                    try? await Task.sleep(nanoseconds: Self.runningBoardSettleDelayNs)
+                    guard !Task.isCancelled else { return }
+                    LidPopLogger.info("APP", "旧实例已全部退出，缓冲 200ms 后开始初始化蓝牙运行时")
+                    self.startupWaitTask = nil
+                    self.setupRuntime()
+                    return
+                }
+
+                if Date() >= deadline {
+                    LidPopLogger.error("APP", "等待旧实例退出超时（5s），残留 pids=\(alivePids.sorted())，继续初始化蓝牙运行时")
+                    self.startupWaitTask = nil
+                    self.setupRuntime()
+                    return
+                }
+
+                if let waitPid,
+                   Date() >= fallbackDeadline,
+                   !terminateSentPids.contains(waitPid),
+                   alivePids.contains(waitPid) {
+                    terminateSentPids.insert(waitPid)
+                    LidPopLogger.info("APP", "重启交接超过 1.5s 旧实例 pid=\(waitPid) 仍未退出，主动发送终止请求")
+                    if let peer = currentPeers.first(where: { $0.processIdentifier == waitPid }) {
+                        peer.terminate()
+                    } else {
+                        kill(waitPid, SIGTERM)
+                    }
+                }
+
+                try? await Task.sleep(nanoseconds: Self.singleInstancePollIntervalNs)
+            }
+        }
+    }
+
     private func setupRuntime() {
         bluetoothMonitor.start { [weak self] availability in
             DispatchQueue.main.async {
@@ -448,6 +589,11 @@ final class AppState: ObservableObject {
                 onNativeStateChanged: { [weak self] in
                     DispatchQueue.main.async {
                         self?.refreshPaired(allowDelayedRetry: false)
+                    }
+                },
+                onClassicSessionUnsupported: { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.handleClassicSessionUnsupported()
                     }
                 }
             )
@@ -500,6 +646,8 @@ final class AppState: ObservableObject {
             }
             // 比如启动时没授权导致扫描没起来，授权后在这里补一次；已在扫描时直接跳过
             startScanning()
+            // 蓝牙恢复可用后立即同步一次配对设备列表
+            refreshPaired()
         }
     }
 
@@ -519,27 +667,86 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 重启 LidPop：交给 LaunchServices 另起一个新实例，起来后再退出当前进程。
-    /// 不用「子进程等退出再 open」：App 退出时系统会把它拉起的子进程一并清掉，脚本根本等不到 open（2026-12-17 实测）。
-    func relaunchApp() {
+    /// 当前是否从磁盘上真实存在的 .app 包运行（决定能否自动拉起新实例重启）
+    var canAutoRelaunchApp: Bool {
         let bundleURL = Bundle.main.bundleURL
-        guard bundleURL.pathExtension == "app" else {
-            // swift run 之类的裸二进制没法自动拉起，只能提示手动重开
-            LidPopLogger.error("APP", "当前不是从 .app 启动，无法自动重启：\(bundleURL.path)")
-            appendLog(level: .error, L10n.t("log.relaunch_unavailable"))
+        return bundleURL.pathExtension == "app"
+            && FileManager.default.fileExists(atPath: bundleURL.path)
+    }
+
+    /// 经典蓝牙会话连续卡在 .unsupported 且 BLE 仍正常时，尝试后台静默自重启恢复；
+    /// 处于编辑或连接操作中则延后，无法自重启或仍在冷却期内则降级为菜单栏提示卡。
+    private func handleClassicSessionUnsupported() {
+        guard bluetoothAvailability == .ready, !isRelaunching, !hasFallbackClassicRecovery else { return }
+
+        // 前台正在打开设置或执行连接/降噪操作时暂不重启，等下个采样周期再试
+        if settingsController.isVisible || pendingConnectDevice != nil || pendingNoiseDevice != nil {
+            LidPopLogger.debug("APP", "经典蓝牙会话异常，但前台正在操作中，延后静默重启")
             return
         }
+
+        guard canAutoRelaunchApp else {
+            hasFallbackClassicRecovery = true
+            LidPopLogger.error("APP", "经典蓝牙会话卡在 unsupported，且当前 .app 路径不可重启: \(Bundle.main.bundleURL.path)")
+            handleBluetoothAvailability(.classicSessionResetRequired)
+            return
+        }
+
+        let now = Date().timeIntervalSince1970
+        let lastAt = UserDefaults.standard.double(forKey: Self.lastClassicAutoRelaunchAtKey)
+        if lastAt > 0 && (now - lastAt) < Self.classicAutoRelaunchCooldownSecs {
+            hasFallbackClassicRecovery = true
+            let elapsed = Int(now - lastAt)
+            LidPopLogger.error("APP", "经典蓝牙会话仍卡在 unsupported，距上次自动重启仅 \(elapsed)s，跳过静默重启并降级提示")
+            handleBluetoothAvailability(.classicSessionResetRequired)
+            return
+        }
+
+        UserDefaults.standard.set(now, forKey: Self.lastClassicAutoRelaunchAtKey)
+        LidPopLogger.info("APP", "经典蓝牙会话被锁死在 unsupported，准备执行静默重启恢复")
+        relaunchApp(silent: true)
+    }
+
+    /// 重启 LidPop：交给 LaunchServices 另起一个新实例，起来后再退出当前进程。
+    /// 不用「子进程等退出再 open」：App 退出时系统会把它拉起的子进程一并清掉，脚本根本等不到 open（2026-12-17 实测）。
+    func relaunchApp(silent: Bool = false) {
+        guard !isRelaunching else { return }
+        let bundleURL = Bundle.main.bundleURL
+        guard canAutoRelaunchApp else {
+            // swift run 之类的裸二进制或原目录已删除的 .app 没法自动拉起，只能提示手动重开
+            LidPopLogger.error("APP", "当前 .app 不存在或非 bundle 启动，无法自动重启：\(bundleURL.path)")
+            if silent {
+                hasFallbackClassicRecovery = true
+                handleBluetoothAvailability(.classicSessionResetRequired)
+            } else {
+                appendLog(level: .error, L10n.t("log.relaunch_unavailable"))
+            }
+            return
+        }
+        isRelaunching = true
         let configuration = NSWorkspace.OpenConfiguration()
         // 默认会直接激活正在运行的自己，必须显式要求新实例
         configuration.createsNewApplicationInstance = true
         configuration.activates = false
-        LidPopLogger.info("APP", "准备重启 LidPop：\(bundleURL.path)")
+        // 告知新实例等待当前进程彻底退出后再初始化蓝牙，避免双实例重叠触发 bluetoothd RBSRequestErrorDomain Code=1
+        configuration.arguments = [Self.waitForPidArgument, "\(ProcessInfo.processInfo.processIdentifier)"]
+        if silent {
+            LidPopLogger.info("APP", "准备静默重启 LidPop：\(bundleURL.path)")
+        } else {
+            LidPopLogger.info("APP", "准备重启 LidPop：\(bundleURL.path)")
+        }
         NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration) { [weak self] _, error in
             DispatchQueue.main.async {
                 guard let self else { return }
                 if let error {
+                    self.isRelaunching = false
                     LidPopLogger.error("APP", "拉起新实例失败：\(error.localizedDescription)")
-                    self.appendLog(level: .error, L10n.t("log.relaunch_unavailable"))
+                    if silent {
+                        self.hasFallbackClassicRecovery = true
+                        self.handleBluetoothAvailability(.classicSessionResetRequired)
+                    } else {
+                        self.appendLog(level: .error, L10n.t("log.relaunch_unavailable"))
+                    }
                     return
                 }
                 self.stopAndQuit()
@@ -653,6 +860,10 @@ final class AppState: ObservableObject {
                 defer { self.finishPairedRefreshAndDrainPending() }
                 if self.pairedDevices != list {
                     self.pairedDevices = list
+                }
+                if !list.isEmpty && self.bluetoothAvailability == .classicSessionResetRequired {
+                    self.hasFallbackClassicRecovery = false
+                    self.handleBluetoothAvailability(.ready)
                 }
                 if bindingsChanged {
                     self.refreshBindings()
@@ -1141,6 +1352,8 @@ final class AppState: ObservableObject {
     }
 
     func stopAndQuit() {
+        startupWaitTask?.cancel()
+        startupWaitTask = nil
         hal.appleControl.stopListeningModeMonitor()
         accessoryPowerMonitor.stop()
         connectionWatcher.stop()

@@ -30,6 +30,11 @@ final class SettingsWindowController {
     func updateLocalizedTitle() {
         window?.title = L10n.t("settings.window.title")
     }
+
+    /// 设置窗口当前是否可见，用于避免后台静默重启打断用户编辑
+    var isVisible: Bool {
+        window?.isVisible == true
+    }
 }
 
 /// 底部提示栏语义状态（取代依赖中文关键字“失败”判断红色）
