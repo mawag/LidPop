@@ -12,12 +12,14 @@ enum BluetoothAvailability: Equatable {
     case unauthorized
     /// 系统设置里已经允许了，但本进程拿到的仍是旧的未授权状态，要重启才生效
     case relaunchRequired
+    /// bluetoothd 重启后经典蓝牙会话卡死在 unsupported，无法静默重启或冷却期内仍异常时的兜底提示
+    case classicSessionResetRequired
     case unsupported
 
-    /// 需要用户处理的状态（扫描肯定收不到广播）
+    /// 需要用户处理的状态（扫描肯定收不到广播，或经典蓝牙会话异常需要重启恢复）
     var needsAttention: Bool {
         switch self {
-        case .poweredOff, .unauthorized, .relaunchRequired, .unsupported:
+        case .poweredOff, .unauthorized, .relaunchRequired, .classicSessionResetRequired, .unsupported:
             return true
         case .unknown, .ready:
             return false
@@ -29,6 +31,7 @@ enum BluetoothAvailability: Equatable {
         case .poweredOff: return L10n.t("bluetooth.off.title")
         case .unauthorized: return L10n.t("bluetooth.unauthorized.title")
         case .relaunchRequired: return L10n.t("bluetooth.relaunch.title")
+        case .classicSessionResetRequired: return L10n.t("bluetooth.classic_reset.title")
         case .unsupported: return L10n.t("bluetooth.unsupported.title")
         case .unknown, .ready: return ""
         }
@@ -39,6 +42,7 @@ enum BluetoothAvailability: Equatable {
         case .poweredOff: return L10n.t("bluetooth.off.subtitle")
         case .unauthorized: return L10n.t("bluetooth.unauthorized.subtitle")
         case .relaunchRequired: return L10n.t("bluetooth.relaunch.subtitle")
+        case .classicSessionResetRequired: return L10n.t("bluetooth.classic_reset.subtitle")
         case .unsupported: return L10n.t("bluetooth.unsupported.subtitle")
         case .unknown, .ready: return ""
         }
@@ -55,7 +59,7 @@ enum BluetoothAvailability: Equatable {
             ]
         case .unauthorized:
             raw = ["x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"]
-        case .relaunchRequired, .unsupported, .unknown, .ready:
+        case .relaunchRequired, .classicSessionResetRequired, .unsupported, .unknown, .ready:
             raw = []
         }
         return raw.compactMap(URL.init(string:))

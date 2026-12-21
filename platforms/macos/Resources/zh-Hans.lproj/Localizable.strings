@@ -228,6 +228,8 @@
 "bluetooth.action.open_settings" = "打开系统设置";
 "bluetooth.relaunch.title" = "蓝牙权限已开启";
 "bluetooth.relaunch.subtitle" = "重启一下 LidPop 才会生效";
+"bluetooth.classic_reset.title" = "经典蓝牙连接异常";
+"bluetooth.classic_reset.subtitle" = "系统蓝牙服务重启后会话未恢复，重启 LidPop 即可找回已配对耳机";
 "bluetooth.action.relaunch" = "立即重启";
 "log.relaunch_unavailable" = "没法自动重启，请手动退出后重新打开 LidPop";
 "log.runtime_error" = "错误: %@";
