@@ -299,6 +299,11 @@ final class PopupWindowController {
         adjustPanelHeightIfNeeded(animated: true)
     }
 
+    /// 供降噪档位条展开/收起时平滑调整可见弹窗高度，防止内容裁切
+    func refreshHeightIfVisible() {
+        adjustPanelHeightIfNeeded(animated: true)
+    }
+
     /// 判断当前悬浮窗是否正在展示指定设备（按广播 ID 或归一化 MAC 匹配，用于开盖弹窗与连接弹窗去重）
     func isShowing(deviceId: String?, mac: String?) -> Bool {
         guard let panel, panel.isVisible, !isDismissing, let active = popupModel?.device else {

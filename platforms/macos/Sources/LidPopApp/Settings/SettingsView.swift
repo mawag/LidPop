@@ -214,7 +214,8 @@ struct SettingsView: View {
                 absenceResetSecs: UInt32(absenceSecs)
             ),
             localHostMac: hostMac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : hostMac,
-            emitDiagnosticPackets: false
+            emitDiagnosticPackets: false,
+            batteryCollectionEnabled: state.batteryCollectionEnabled
         )
         guard state.saveConfig(cfg) else {
             saveBanner = .saveFailedInvalidMac

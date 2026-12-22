@@ -695,6 +695,7 @@ fn run_anc(vendor: String, mode: String) -> Result<(), String> {
         connected: true,
         vendor_id: None,
         product_id: None,
+        sdp_uuids: vec![],
     }]);
     let ch = hal
         .open_channel(addr, transport, Box::new(NoopCb))

@@ -168,6 +168,14 @@ struct MenuBarPopoverView: View {
                 .help(state.canPreviewPopup ? L10n.t("menubar.footer.open_popup.help") : L10n.t("menubar.footer.open_popup.disabled_help"))
 
                 Button {
+                    state.openBatteryAnalytics()
+                } label: {
+                    Label(L10n.t("menubar.footer.battery"), systemImage: "chart.xyaxis.line")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.plain)
+
+                Button {
                     state.openSettings()
                 } label: {
                     Label(L10n.t("menubar.footer.settings"), systemImage: "slider.horizontal.3")
@@ -270,7 +278,7 @@ struct MenuBarPopoverView: View {
         )
         let modes = state.ancModes(for: paired, adv: adv, native: native)
         let isExpanded = expandedAddress == paired.address
-        let isOut = state.isDefaultOutput(mac: paired.address, names: [paired.name, adv?.name ?? ""])
+        let isOut = state.isDefaultOutput(mac: paired.address)
         let isOverEar = state.isOverEar(for: paired, adv: adv, battery: displayBattery)
         let isConnecting = state.pendingConnectDevice == paired.address || (adv != nil && state.pendingConnectDevice == adv?.id)
         let isSwitchingNoise = state.pendingNoiseDevice == paired.address || (adv != nil && state.pendingNoiseDevice == adv?.id)
@@ -335,22 +343,92 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
 
-            // 展开内容区：降噪分段滑动条 + 状态化主按钮 + 弹窗预览入口
+            // 展开内容区：降噪分段滑动条 + 降噪档位子选项 + 状态化主按钮 + 弹窗预览入口
             if isExpanded {
                 if !modes.isEmpty {
-                    AncSegmentedControl(
-                        modes: modes,
-                        activeMode: activeMode,
-                        isSwitching: isSwitchingNoise,
-                        compact: true
-                    ) { selected in
-                        state.setNoiseMode(
-                            target: paired.address,
-                            label: pairedName,
-                            mode: selected,
-                            deviceId: adv?.id
-                        )
+                    let activeNoiseState = state.effectiveNoiseControlState(
+                        deviceId: adv?.id,
+                        mac: paired.address,
+                        adv: adv,
+                        native: native
+                    )
+                    let ncCap = state.ancModeCapability(for: paired, adv: adv, mode: .noiseCancellation)
+                    let showNcLevels = activeMode == .noiseCancellation
+                        && (ncCap.level != nil || ncCap.subToggles.contains("auto_noise"))
+                    VStack(spacing: 6) {
+                        AncSegmentedControl(
+                            modes: modes,
+                            activeMode: activeMode,
+                            isSwitching: isSwitchingNoise,
+                            compact: true
+                        ) { selected in
+                            state.setNoiseMode(
+                                target: paired.address,
+                                label: pairedName,
+                                mode: selected,
+                                deviceId: adv?.id
+                            )
+                        }
+
+                        if showNcLevels {
+                            AncLevelControl(
+                                capability: ncCap,
+                                activeLevel: activeNoiseState?.level,
+                                activeToggles: activeNoiseState?.activeToggles ?? [],
+                                isSwitching: isSwitchingNoise,
+                                compact: true
+                            ) { level, levelTitle in
+                                state.setNoiseLevel(
+                                    target: paired.address,
+                                    label: pairedName,
+                                    mode: .noiseCancellation,
+                                    level: level,
+                                    levelTitle: levelTitle,
+                                    deviceId: adv?.id
+                                )
+                            } onSelectAutoNoise: {
+                                state.setAutoNoise(
+                                    target: paired.address,
+                                    label: pairedName,
+                                    enabled: true,
+                                    deviceId: adv?.id
+                                )
+                            }
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
                     }
+                }
+
+                if let summary = state.batterySummaries[AppState.normMac(paired.address)],
+                   let estHours = summary.primaryEstimatedHours {
+                    Button {
+                        state.openBatteryAnalytics(mac: paired.address)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "battery.100")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(LidPopPalette.batteryGreen)
+                            if let sev = summary.balanceSeverity {
+                                Text(L10n.f("menubar.card.battery_summary_tws", estHours, BatteryTextHelper.balanceTitle(sev)))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else {
+                                Text(L10n.f("menubar.card.battery_summary_single", estHours))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 HStack(spacing: 7) {
@@ -413,6 +491,17 @@ struct MenuBarPopoverView: View {
                     }
                     .buttonStyle(.plain)
                     .help(L10n.t("menubar.card.preview_popup.help"))
+
+                    Button {
+                        state.openBatteryAnalytics(mac: paired.address)
+                    } label: {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.system(size: 11))
+                            .padding(6.5)
+                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("menubar.card.battery_analytics.help"))
                 }
             }
         }
@@ -841,8 +930,7 @@ struct MenuBarPopoverView: View {
         let devices = state.sortedPairedDevices
         if let activeOut = devices.first(where: { p in
             guard p.connected else { return false }
-            let adv = state.matchedNearby(for: p)
-            return state.isDefaultOutput(mac: p.address, names: [p.name, adv?.name ?? ""])
+            return state.isDefaultOutput(mac: p.address)
         }) {
             return activeOut.address
         }

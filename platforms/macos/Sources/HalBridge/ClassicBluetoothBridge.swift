@@ -158,13 +158,31 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
                 address: (d.addressString ?? "").lowercased().replacingOccurrences(of: "-", with: ":"),
                 connected: d.isConnected(),
                 vendorId: ids.vendorId,
-                productId: ids.productId
+                productId: ids.productId,
+                sdpUuids: Self.cachedSdpUuids(of: d)
             )
         }
     }
 
-    /// 判定已配对蓝牙设备是否为耳机（过滤手机、手表、键鼠、音箱等非耳机设备）。
-    /// 优先级：蓝牙标准 CoD -> Apple/Beats 耳机 Product ID -> 明确非耳机 CoD 直接排除 -> 名称与 SDP 缓存保守兜底。
+    /// 只读读取系统缓存的经典蓝牙 SDP 服务 UUID（归一化为小写字符串，不触发空口查询）
+    public static func cachedSdpUuids(of device: IOBluetoothDevice) -> [String] {
+        let services = (device.services as? [IOBluetoothSDPServiceRecord]) ?? []
+        var seen: Set<String> = []
+        var result: [String] = []
+        for record in services {
+            let raw = uuidString(of: record).lowercased()
+            for part in raw.split(separator: ",") {
+                let token = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !token.isEmpty && seen.insert(token).inserted {
+                    result.append(token)
+                }
+            }
+        }
+        return result
+    }
+
+    /// 判定已配对蓝牙设备是否为耳机（严禁依赖设备名称关键词）。
+    /// 优先级：蓝牙标准 CoD -> Apple/Beats 耳机 Product ID -> 明确非耳机 CoD 排除 -> 缓存 SDP 服务 UUID。
     public static func isHeadphoneDevice(_ device: IOBluetoothDevice) -> Bool {
         let majorAudio = BluetoothDeviceClassMajor(kBluetoothDeviceClassMajorAudio)
         let headphoneMinors: [BluetoothDeviceClassMinor] = [
@@ -191,34 +209,19 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
             }
         }
 
-        // 4. CoD 为 0 或音频未分类时的保守兜底：先排除常见非耳机名称，再看已缓存的耳机 SDP 与耳机名称关键词
-        let low = displayName(of: device).lowercased()
-        let nonHeadphoneKeywords = [
-            "watch", "iphone", "ipad", "macbook", "imac", "phone",
-            "keyboard", "mouse", "trackpad", "pencil", "controller", "gamepad",
-            "speaker", "soundbar", "homepod", "tv", "printer", "car",
-            "手机", "手表", "键盘", "鼠标", "触控板", "音箱", "音响", "电视", "车载"
-        ]
-        if nonHeadphoneKeywords.contains(where: { low.contains($0) }) {
-            return false
-        }
-        if hasHeadphoneSdpProfile(device) {
-            return true
-        }
-        let headphoneKeywords = [
-            "airpods", "beats", "buds", "pods", "headphone", "headset", "earbud", "earphone",
-            "studio pro", "studio3", "solo", "freebuds", "soundcore", "quietcomfort",
-            "wh-1000", "wf-1000", "xm4", "xm5", "shokz", "耳机"
-        ]
-        return headphoneKeywords.contains(where: { low.contains($0) })
+        // 4. CoD 为 0 或音频未分类时，仅信任已缓存的耳机/协议 SDP 服务 UUID
+        return hasHeadphoneSdpProfile(device)
     }
 
-    /// 仅检查系统已缓存的 SDP 记录是否含 Headset(0x1108) / Hands-Free(0x111E) 服务，不触发蓝牙空口查询
+    /// 仅检查系统已缓存的 SDP 记录是否含 Headset/Hands-Free 或小米 RCSP/小爱 SPP 服务 UUID
     private static func hasHeadphoneSdpProfile(_ device: IOBluetoothDevice) -> Bool {
-        let services = (device.services as? [IOBluetoothSDPServiceRecord]) ?? []
-        return services.contains { record in
-            let uuids = uuidString(of: record).lowercased()
-            return uuids.contains("0x1108") || uuids.contains("0x111e")
+        cachedSdpUuids(of: device).contains { u in
+            u.contains("0x1108")
+                || u.contains("0x111e")
+                || u.contains("0000fd2d-")
+                || u == "0xfd2d"
+                || u.contains("00001101-0000-1000-8000-008584d01810")
+                || u.contains("df21fe2c")
         }
     }
 
@@ -233,6 +236,15 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         LidPopLogger.info("BT", "发起经典蓝牙连接: \(address)")
         let r = device.openConnection()
         if r != kIOReturnSuccess {
+            // 连接超时/报错返回瞬间，系统可能已完成链路建立，复查避免误报失败
+            if device.isConnected() {
+                LidPopLogger.info("BT", "openConnection 返回 0x\(String(UInt32(bitPattern: r), radix: 16))，但设备已连接，按成功处理: \(address)")
+                return
+            }
+            if r == kIOReturnTimeout {
+                LidPopLogger.error("BT", "经典蓝牙连接超时 kIOReturnTimeout (0xe00002d6): \(address)（耳机可能未就绪或正被其他设备占用）")
+                throw FfiError.ConnectTimeout(address: address)
+            }
             throw FfiError.Platform(msg: "IOBluetooth openConnection failed: 0x\(String(UInt32(bitPattern: r), radix: 16))")
         }
     }
@@ -374,21 +386,59 @@ public final class ClassicBluetoothBridge: @unchecked Sendable {
         }
     }
 
+    private static func sdpUuidMatches(_ recordUuids: String, target: String) -> Bool {
+        let want = target.lowercased()
+        let basePrefix = "0000"
+        let baseSuffix = "-0000-1000-8000-00805f9b34fb"
+        let shortHex: String?
+        if want.hasPrefix(basePrefix), want.hasSuffix(baseSuffix), want.count == 36 {
+            let start = want.index(want.startIndex, offsetBy: 4)
+            let end = want.index(want.startIndex, offsetBy: 8)
+            shortHex = "0x" + want[start..<end]
+        } else {
+            shortHex = nil
+        }
+        return recordUuids.split(separator: ",").contains { raw in
+            let token = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if token.isEmpty { return false }
+            if token == want { return true }
+            if let shortHex, token == shortHex { return true }
+            return false
+        }
+    }
+
     private func resolveRfcommChannel(
         device: IOBluetoothDevice,
         serviceUuid: String,
         fallback: UInt8?
     ) -> BluetoothRFCOMMChannelID? {
-        let want = serviceUuid.lowercased()
         let services = (device.services as? [IOBluetoothSDPServiceRecord]) ?? []
-        for s in services {
-            let u = Self.uuidString(of: s).lowercased()
-            if u.contains(want) {
-                var ch: BluetoothRFCOMMChannelID = 0
-                if s.getRFCOMMChannelID(&ch) == kIOReturnSuccess {
-                    return ch
+        let primary = serviceUuid.lowercased()
+        let targets: [String]
+        if primary == "0000fd2d-0000-1000-8000-00805f9b34fb" {
+            // 小米控制通道三级 SDP 回退链：MIUI SPP -> 小爱 SPP -> 标准 SPP
+            targets = [
+                "0000fd2d-0000-1000-8000-00805f9b34fb",
+                "00001101-0000-1000-8000-008584d01810",
+                "00001101-0000-1000-8000-00805f9b34fb",
+            ]
+        } else {
+            targets = [primary]
+        }
+        for target in targets {
+            for s in services {
+                let u = Self.uuidString(of: s)
+                if Self.sdpUuidMatches(u, target: target) {
+                    var ch: BluetoothRFCOMMChannelID = 0
+                    if s.getRFCOMMChannelID(&ch) == kIOReturnSuccess {
+                        LidPopLogger.debug("BT", "SDP 命中 RFCOMM 通道: target=\(target) ch=\(ch)")
+                        return ch
+                    }
                 }
             }
+        }
+        if let fallback {
+            LidPopLogger.debug("BT", "SDP 未命中 \(targets)，回退默认 RFCOMM 通道 ch=\(fallback)")
         }
         return fallback
     }

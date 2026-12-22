@@ -23,6 +23,33 @@ public final class CoreAudioBridge: @unchecked Sendable {
         defaultDeviceID(for: kAudioHardwarePropertyDefaultOutputDevice).flatMap { deviceUID($0) }
     }
 
+    /// 获取当前系统默认输入设备的 CoreAudio DeviceUID
+    public func defaultInputDeviceUID() -> String? {
+        defaultDeviceID(for: kAudioHardwarePropertyDefaultInputDevice).flatMap { deviceUID($0) }
+    }
+
+    /// 判断指定 MAC 蓝牙耳机的输出端点当前是否正在播放音频
+    public func isAudioOutputRunning(mac: String) -> Bool {
+        let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
+        guard !macDash.isEmpty else { return false }
+        return allAudioDeviceIDs().contains { id in
+            hasOutputStreams(id)
+                && (deviceUID(id)?.uppercased().contains(macDash) == true)
+                && isDeviceRunningSomewhere(id)
+        }
+    }
+
+    /// 判断指定 MAC 蓝牙耳机的输入端点（麦克风/HFP）当前是否正在被占用
+    public func isAudioInputRunning(mac: String) -> Bool {
+        let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
+        guard !macDash.isEmpty else { return false }
+        return allAudioDeviceIDs().contains { id in
+            hasInputStreams(id)
+                && (deviceUID(id)?.uppercased().contains(macDash) == true)
+                && isDeviceRunningSomewhere(id)
+        }
+    }
+
     public func listOutputDeviceNames() -> [String] {
         allAudioDeviceIDs()
             .filter { hasOutputStreams($0) }
@@ -47,24 +74,33 @@ public final class CoreAudioBridge: @unchecked Sendable {
             LidPopLogger.debug("AUDIO", "匹配到系统内置扬声器: \(deviceName(builtInId) ?? "\(builtInId)")")
             targetId = builtInId
         } else {
-            // 1. 优先按蓝牙 MAC 匹配 DeviceUID（格式如 "02-00-00-11-22-33:output"），最稳
+            // MAC 地址提示仅按 CoreAudio DeviceUID 精确匹配，严禁回退到设备名模糊匹配
             let macHint = hint.uppercased().replacingOccurrences(of: ":", with: "-")
-            let byUid = macHint.contains("-")
-                ? candidates.first { deviceUID($0)?.uppercased().contains(macHint) == true }
-                : nil
-            // 2. 再按设备名精确匹配，最后子串匹配
-            let exact = candidates.first { deviceName($0)?.caseInsensitiveCompare(hint) == .orderedSame }
-            let fuzzy = candidates.first {
-                guard let name = deviceName($0) else { return false }
-                return name.localizedCaseInsensitiveContains(hint) || hint.localizedCaseInsensitiveContains(name)
+            let isMacAddress = macHint.range(
+                of: "^([0-9A-F]{2}-){5}[0-9A-F]{2}$",
+                options: .regularExpression
+            ) != nil
+            if isMacAddress {
+                guard let matched = candidates.first(where: { deviceUID($0)?.uppercased().contains(macHint) == true }) else {
+                    LidPopLogger.error("AUDIO", "按 MAC UID 未找到输出设备 hint=\(hint) 候选=\(candidates.compactMap { deviceUID($0) })")
+                    throw FfiError.AudioEndpointNotFound(hint: hint)
+                }
+                LidPopLogger.debug("AUDIO", "切换默认输出 hint=\(hint) 匹配方式=MAC UID")
+                targetId = matched
+            } else {
+                let exact = candidates.first { deviceName($0)?.caseInsensitiveCompare(hint) == .orderedSame }
+                let fuzzy = candidates.first {
+                    guard let name = deviceName($0) else { return false }
+                    return name.localizedCaseInsensitiveContains(hint) || hint.localizedCaseInsensitiveContains(name)
+                }
+                let strategy = exact != nil ? "名称精确" : "名称模糊"
+                LidPopLogger.debug("AUDIO", "切换默认输出 hint=\(hint) 候选=\(candidates.count) 匹配方式=\(strategy)")
+                guard let matched = exact ?? fuzzy else {
+                    LidPopLogger.error("AUDIO", "没找到输出设备 hint=\(hint) 候选=\(candidates.compactMap { deviceName($0) })")
+                    throw FfiError.AudioEndpointNotFound(hint: hint)
+                }
+                targetId = matched
             }
-            let strategy = byUid != nil ? "MAC UID" : (exact != nil ? "名称精确" : "名称模糊")
-            LidPopLogger.debug("AUDIO", "切换默认输出 hint=\(hint) 候选=\(candidates.count) 匹配方式=\(strategy)")
-            guard let matched = byUid ?? exact ?? fuzzy else {
-                LidPopLogger.error("AUDIO", "没找到输出设备 hint=\(hint) 候选=\(candidates.compactMap { deviceName($0) })")
-                throw FfiError.AudioEndpointNotFound(hint: hint)
-            }
-            targetId = matched
         }
 
         var addr = AudioObjectPropertyAddress(
@@ -158,6 +194,32 @@ public final class CoreAudioBridge: @unchecked Sendable {
             return false
         }
         return size > 0
+    }
+
+    private func hasInputStreams(_ id: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr else {
+            return false
+        }
+        return size > 0
+    }
+
+    private func isDeviceRunningSomewhere(_ id: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(id, &addr) else { return false }
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &running)
+        return status == noErr && running != 0
     }
 
     private func defaultDeviceID(for selector: AudioObjectPropertySelector) -> AudioDeviceID? {

@@ -1,9 +1,10 @@
 //! 设备指纹绑定与持久化。
 //!
-//! macOS 看不到广播设备的真实 MAC，要把广播里的设备对到系统已配对设备：
-//! 1. 广播里自带经典蓝牙 MAC（Redmi 的 0xFF00）→ 精确匹配；
-//! 2. 用户手动绑定过 → 用绑定表；
-//! 3. 按品牌/型号关键词在已配对列表里找，唯一才算自动匹配，多台就让用户选。
+//! macOS 看不到广播设备的真实 MAC，要把广播里的设备精确对到系统已配对设备：
+//! 1. 广播里自带经典蓝牙 MAC（如 Redmi 的 0xFF00）→ 精确匹配；
+//! 2. 用户手动绑定或系统自动写入的精确绑定表（兼容旧版小米 12 位 hex 指纹前缀）→ 精确匹配；
+//!
+//! 严禁按设备名称猜测匹配，未命中一律返回 `Unmatched`。
 
 use crate::hal::PairedDeviceInfo;
 use crate::model::HeadphoneState;
@@ -47,27 +48,6 @@ pub fn normalize_mac(s: &str) -> String {
     s.trim().to_ascii_lowercase().replace('-', ":")
 }
 
-/// Apple 设备两边都拿得到型号、但型号对不上时返回 true。
-///
-/// 已配对列表里的 productId（如 AirPods 2 是 0x200F）和 BLE 广播里的型号（0x0F20）高低字节互换。
-/// 名称互含规则会让配对名「AirPods」同时命中附近所有「AirPods Pro / AirPods 3」，
-/// 靠型号把这类误配挡掉；任一侧拿不到型号时不做判断，保持原有行为。
-pub fn apple_model_mismatch(device: &HeadphoneState, paired: &PairedDeviceInfo) -> bool {
-    if device.brand != "apple" || paired.vendor_id != Some(0x004C) {
-        return false;
-    }
-    let Some(pid) = paired.product_id.filter(|p| p >> 8 == 0x20) else {
-        return false;
-    };
-    let Some(model) = device.model_id.as_deref().and_then(|s| {
-        let hex = s.trim_start_matches("0x").trim_start_matches("0X");
-        u16::from_str_radix(hex, 16).ok()
-    }) else {
-        return false;
-    };
-    model != pid.swap_bytes()
-}
-
 impl BindingStore {
     pub fn load_or_default(path: &Path) -> Result<Self, StoreError> {
         match std::fs::read_to_string(path) {
@@ -97,6 +77,14 @@ impl BindingStore {
         self.bindings.get(device_id)
     }
 
+    /// 按归一化经典蓝牙 MAC 反查已持久化绑定（供无广播时还原精确品牌与型号）
+    pub fn find_by_address(&self, address: &str) -> Option<&DeviceBinding> {
+        let want = normalize_mac(address);
+        self.bindings
+            .values()
+            .find(|b| normalize_mac(&b.paired_address) == want)
+    }
+
     pub fn list(&self) -> Vec<DeviceBinding> {
         self.bindings.values().cloned().collect()
     }
@@ -113,40 +101,25 @@ impl BindingStore {
                 return BindingResolution::Matched(p.clone());
             }
         }
-        // 2. 手动绑定表
-        if let Some(b) = self.bindings.get(&device.id) {
+        // 2. 精确绑定表（兼容小米从旧 12 位 hex 指纹收敛到 10 位指纹的迁移）
+        let binding = self.bindings.get(&device.id).or_else(|| {
+            if device.brand.eq_ignore_ascii_case("xiaomi") {
+                self.bindings
+                    .iter()
+                    .find(|(k, _)| k.len() == device.id.len() + 2 && k.starts_with(&device.id))
+                    .map(|(_, v)| v)
+            } else {
+                None
+            }
+        });
+        if let Some(b) = binding {
             let want = normalize_mac(&b.paired_address);
             if let Some(p) = paired.iter().find(|p| normalize_mac(&p.address) == want) {
                 return BindingResolution::Matched(p.clone());
             }
         }
-        // 3. 按设备名称找候选（不再用泛品牌名去搜，并排除手表/手机/键鼠等非耳机设备）
-        let name = device.name.to_lowercase();
-        if name.is_empty() {
-            return BindingResolution::Unmatched;
-        }
-        let non_headphone = [
-            "watch", "手机", "iphone", "ipad", "keyboard", "mouse", "trackpad", "macbook",
-        ];
-        let cands: Vec<PairedDeviceInfo> = paired
-            .iter()
-            .filter(|p| {
-                let pn = p.name.to_lowercase();
-                if non_headphone.iter().any(|kw| pn.contains(kw)) {
-                    return false;
-                }
-                if apple_model_mismatch(device, p) {
-                    return false;
-                }
-                pn.contains(&name) || name.contains(&pn)
-            })
-            .cloned()
-            .collect();
-        match cands.len() {
-            0 => BindingResolution::Unmatched,
-            1 => BindingResolution::Matched(cands.into_iter().next().unwrap()),
-            _ => BindingResolution::Ambiguous(cands),
-        }
+        // 严禁按设备名称猜测匹配
+        BindingResolution::Unmatched
     }
 }
 
@@ -190,6 +163,7 @@ mod tests {
             connected: true,
             vendor_id: None,
             product_id: None,
+            sdp_uuids: vec![],
         }
     }
 
@@ -199,25 +173,18 @@ mod tests {
             配对("随便什么名字", "02-00-00-44-55-66"),
             配对("别的", "11:22:33:44:55:66"),
         ];
-        let d = 设备("x", "Redmi Buds 5 Pro", "Xiaomi", Some("02:00:00:44:55:66"));
+        let d = 设备("x", "Redmi Buds 5 Pro", "xiaomi", Some("02:00:00:44:55:66"));
         let r = BindingStore::default().resolve(&d, &paired);
         assert_eq!(r, BindingResolution::Matched(paired[0].clone()));
     }
 
     #[test]
-    fn 名称唯一自动匹配_多台要手选() {
-        let d = 设备("a", "AirPods 2", "Apple", None);
+    fn 同名但无_mac_且未绑定一律返回未匹配() {
+        let d = 设备("a", "AirPods 2", "apple", None);
         let one = vec![配对("AirPods 2", "aa:aa:aa:aa:aa:01")];
-        assert!(matches!(
+        assert_eq!(
             BindingStore::default().resolve(&d, &one),
-            BindingResolution::Matched(_)
-        ));
-        let two = vec![
-            配对("AirPods 2", "aa:aa:aa:aa:aa:01"),
-            配对("AirPods 2", "aa:aa:aa:aa:aa:02"),
-        ];
-        assert!(
-            matches!(BindingStore::default().resolve(&d, &two), BindingResolution::Ambiguous(v) if v.len() == 2)
+            BindingResolution::Unmatched
         );
         assert_eq!(
             BindingStore::default().resolve(&d, &[]),
@@ -226,8 +193,8 @@ mod tests {
     }
 
     #[test]
-    fn 手动绑定优先于关键词() {
-        let d = 设备("a", "AirPods 2", "Apple", None);
+    fn 手动绑定精确匹配_且兼容小米旧12位指纹() {
+        let d = 设备("a", "AirPods 2", "apple", None);
         let two = vec![
             配对("AirPods 2", "aa:aa:aa:aa:aa:01"),
             配对("AirPods 2", "aa:aa:aa:aa:aa:02"),
@@ -244,51 +211,47 @@ mod tests {
             s.resolve(&d, &two),
             BindingResolution::Matched(two[1].clone())
         );
+
+        let xm_old = "xiaomi:2717:506c:a1b2c3d4e5f6";
+        s.bind(DeviceBinding {
+            device_id: xm_old.into(),
+            paired_address: "00:bb:43:7c:ba:2b".into(),
+            paired_name: "自定义耳机".into(),
+            custom_name: None,
+            last_bound_ms: 0,
+        });
+        let xm_new = 设备(
+            "xiaomi:2717:506c:a1b2c3d4e5",
+            "Redmi Buds 5 Pro",
+            "xiaomi",
+            None,
+        );
+        let xm_paired = vec![配对("自定义耳机", "00:bb:43:7c:ba:2b")];
+        assert_eq!(
+            s.resolve(&xm_new, &xm_paired),
+            BindingResolution::Matched(xm_paired[0].clone())
+        );
+        assert_eq!(
+            s.find_by_address("00-BB-43-7C-BA-2B").unwrap().device_id,
+            xm_old
+        );
     }
 
     #[test]
-    fn 不会把_beats_误匹配到_apple_watch() {
+    fn 不会把任意设备按名字误匹配() {
         let d = 设备("b", "Beats Studio Pro", "apple", None);
         let paired = vec![
+            PairedDeviceInfo {
+                vendor_id: Some(0x004C),
+                product_id: Some(0x200F),
+                ..配对("Beats Studio Pro", "02:00:00:11:22:33")
+            },
             配对("My Apple Watch", "02:00:00:77:88:99"),
-            配对("My Headphones", "02:00:00:11:22:33"),
         ];
-        // 自定义名字叫 My Headphones 时应返回 Unmatched（让用户手动绑定一次），绝不能匹配到 Apple Watch
         assert_eq!(
             BindingStore::default().resolve(&d, &paired),
             BindingResolution::Unmatched
         );
-    }
-
-    #[test]
-    fn 配对名_airpods_不会误配到附近的_airpods_pro() {
-        // 实测场景：系统配对名是「AirPods」(AirPods 2, productId 0x200F)，
-        // 附近同事的 AirPods Pro 广播名「AirPods Pro」包含它，以前会被当成同一台
-        let paired = vec![PairedDeviceInfo {
-            vendor_id: Some(0x004C),
-            product_id: Some(0x200F),
-            ..配对("AirPods", "02:00:00:11:22:33")
-        }];
-        let mut pro = 设备("apple:0e20:x", "AirPods Pro", "apple", None);
-        pro.model_id = Some("0x0E20".into());
-        assert_eq!(
-            BindingStore::default().resolve(&pro, &paired),
-            BindingResolution::Unmatched
-        );
-
-        let mut own = 设备("apple:0f20:y", "AirPods 2", "apple", None);
-        own.model_id = Some("0x0F20".into());
-        assert_eq!(
-            BindingStore::default().resolve(&own, &paired),
-            BindingResolution::Matched(paired[0].clone())
-        );
-
-        // 配对列表没有 productId 时不做型号判断，维持名称匹配
-        let no_pid = vec![配对("AirPods", "02:00:00:11:22:33")];
-        assert!(matches!(
-            BindingStore::default().resolve(&pro, &no_pid),
-            BindingResolution::Matched(_)
-        ));
     }
 
     #[test]

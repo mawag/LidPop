@@ -10,6 +10,20 @@ public struct AppleAccessoryIdentity: Sendable, Equatable {
     public let name: String
 }
 
+/// 系统外设电源（powerd / IOPS）报告的 Apple 耳机实时电量与充电位快照
+public struct AppleIopsBatterySnapshot: Sendable, Equatable {
+    public let productId: UInt16
+    public let accessoryUuid: String
+    public var left: UInt8?
+    public var right: UInt8?
+    public var caseBox: UInt8?
+    public var single: UInt8?
+    public var chargingLeft: Bool
+    public var chargingRight: Bool
+    public var chargingCase: Bool
+    public var chargingSingle: Bool
+}
+
 /// 监听系统外设电源 Darwin 通知，在蓝牙配件电量或充电状态变更时主动触发刷新。
 public final class AccessoryPowerMonitor: @unchecked Sendable {
     private typealias CopyPowerSourcesByTypeFn = @convention(c) (Int32) -> Unmanaged<CFTypeRef>?
@@ -62,6 +76,76 @@ public final class AccessoryPowerMonitor: @unchecked Sendable {
             byKey[dedupKey] = (ident, isCasePart)
         }
         return orderedKeys.compactMap { byKey[$0]?.ident }
+    }
+
+    /// 读取系统外设电源（powerd / kIOPSSourceForAccessories）中 Apple/Beats 耳机的原生电量与充电状态
+    public static func readConnectedAppleBatteries() -> [AppleIopsBatterySnapshot] {
+        guard let fn = copyPowerSourcesByType,
+              let snap = fn(4)?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(snap)?.takeRetainedValue() as? [CFTypeRef] else {
+            return []
+        }
+
+        var orderedKeys: [String] = []
+        var byKey: [String: AppleIopsBatterySnapshot] = [:]
+
+        for ps in list {
+            guard let desc = IOPSGetPowerSourceDescription(snap, ps)?.takeUnretainedValue() as? [String: Any],
+                  let vid = (desc["Vendor ID"] as? NSNumber)?.uint16Value, vid == 0x004C,
+                  let pid = (desc["Product ID"] as? NSNumber)?.uint16Value, (pid >> 8) == 0x20,
+                  let rawId = (desc["Accessory Identifier"] as? String) ?? (desc["Group Identifier"] as? String),
+                  let uuid = UUID(uuidString: rawId) else {
+                continue
+            }
+
+            let normUuid = uuid.uuidString.lowercased()
+            let dedupKey = "\(pid):\(normUuid)"
+            var entry = byKey[dedupKey] ?? AppleIopsBatterySnapshot(
+                productId: pid,
+                accessoryUuid: normUuid,
+                left: nil,
+                right: nil,
+                caseBox: nil,
+                single: nil,
+                chargingLeft: false,
+                chargingRight: false,
+                chargingCase: false,
+                chargingSingle: false
+            )
+
+            let isCharging = (desc["Is Charging"] as? Bool)
+                ?? ((desc["Is Charging"] as? NSNumber)?.boolValue ?? false)
+            let rawCapacity = (desc["Current Capacity"] as? NSNumber)?.intValue
+            let validPct: UInt8? = rawCapacity.flatMap { cap in
+                if (1...100).contains(cap) || (cap == 0 && isCharging) {
+                    return UInt8(cap)
+                }
+                return nil
+            }
+            let part = (desc["Part Identifier"] as? String)?.lowercased() ?? ""
+
+            switch part {
+            case "left":
+                if let validPct { entry.left = validPct }
+                entry.chargingLeft = isCharging
+            case "right":
+                if let validPct { entry.right = validPct }
+                entry.chargingRight = isCharging
+            case "case":
+                if let validPct { entry.caseBox = validPct }
+                entry.chargingCase = isCharging
+            default:
+                if let validPct { entry.single = validPct }
+                entry.chargingSingle = isCharging
+            }
+
+            if byKey[dedupKey] == nil {
+                orderedKeys.append(dedupKey)
+            }
+            byKey[dedupKey] = entry
+        }
+
+        return orderedKeys.compactMap { byKey[$0] }
     }
 
     private static let notificationKeys = [

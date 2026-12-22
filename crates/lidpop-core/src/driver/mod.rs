@@ -123,15 +123,15 @@ impl DriverRegistry {
             .find_map(|p| p.parse(adv))
     }
 
-    /// 按品牌创建控制会话
+    /// 按品牌和型号创建控制会话
     pub fn create_session(
         &self,
         brand: &str,
-        _model_id: Option<&str>,
+        model_id: Option<&str>,
     ) -> Option<Box<dyn ControlSession>> {
         match brand.to_ascii_lowercase().as_str() {
             "apple" | "beats" => Some(Box::new(AppleAapSession::new())),
-            "xiaomi" | "redmi" => Some(Box::new(XiaomiMmaSession::new_random())),
+            "xiaomi" | "redmi" => Some(Box::new(XiaomiMmaSession::new_random_with_model(model_id))),
             _ => None,
         }
     }

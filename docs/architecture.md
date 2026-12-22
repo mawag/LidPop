@@ -14,8 +14,8 @@ LidPop 采用「跨平台 Rust 核心引擎 + 原生平台壳」的分层架构�
 ┌──────────────────────────────┴─────────────────────────────────────┐
 │                    lidpop-core（纯 Rust，跨平台）                    │
 │  engine：近场防抖与冷却状态机        store：指纹绑定与配置持久化      │
-│  ble：btleplug 广播扫描             hal：平台能力 Trait             │
-│  driver（Sans-I/O）：Apple · XiaomiMma · Declarative                │
+│  battery：采样落盘、会话切分与趋势   ble：btleplug 广播扫描           │
+│  hal：平台能力 Trait                 driver（Sans-I/O）：Apple/Xiaomi │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -38,6 +38,10 @@ LidPop/
 │   │   │   ├── ble.rs                 # btleplug 扫描适配
 │   │   │   ├── hal.rs                 # 平台抽象 Trait（ClassicBluetooth / AudioRouter / NativeControl）
 │   │   │   ├── store.rs               # 设备指纹绑定与本地持久化
+│   │   │   ├── battery/               # 电池采样落盘、会话切分、工况续航与基线趋势（纯 Rust 零 DB 依赖）
+│   │   │   │   ├── mod.rs             # 数据模型、默认阈值常量与纯整数 UTC 日期工具
+│   │   │   │   ├── analyzer.rs        # 充放电会话切分、双耳均衡度与趋势分析
+│   │   │   │   └── store.rs           # 按 MAC 分月 JSONL 存储、180 天归档与 CSV/JSON 导出
 │   │   │   ├── apple.rs               # Apple Continuity Proximity Pairing 广播解码
 │   │   │   └── driver/
 │   │   │       ├── mod.rs             # AdvertisementParser / ControlSession Trait 与注册表
@@ -72,6 +76,7 @@ LidPop/
 │       │   ├── LogBridge.swift        # Rust 核心日志接入文件日志
 │       │   ├── MenuBarPopoverView.swift / PopupPanel.swift / PopupCardView.swift
 │       │   ├── Settings/              # 按分区拆分的设置页（窗口框架 / 近场校准 / 通用偏好 / 设备管理 / 皮肤外观）
+│       │   ├── Battery/               # 独立电池分析窗口（休眠监听协调器 / Swift Charts 图表 / 会话列表）
 │       │   └── HeroVisual/            # 矢量造型、阻尼动效引擎与本地皮肤加载回退
 │       ├── LidPopFFI/                 # 构建脚本生成的 Swift 绑定（Git 忽略）
 │       └── LidPopFFIHeaders/          # C 头文件与 modulemap（构建时生成）
@@ -109,6 +114,12 @@ LidPop/
 - **蓝牙可用性引导与授权探针**：`BluetoothAvailabilityMonitor` 监听蓝牙关闭、未授权与硬件不支持 BLE 三类异常态并在菜单栏顶部给出引导卡片；启动时因未授权没扫起来的，蓝牙一恢复可用就自动重试 `start()`。由于进程内 `CBManager.authorization` 不会热刷新，补开权限后通过 `--probe-bluetooth-authorization` 只读子进程探针感知并提示「立即重启」。此外，系统 `bluetoothd` 在休眠唤醒期间重启若撞上 TCC 瞬断，可能把进程内 `IOBluetooth` 的经典蓝牙会话永久留在 `"Unsupported"` 状态（BLE 扫描仍正常但已配对耳机全部消失）；`BluetoothConnectionWatcher` 会复用 3 秒连接采样调用 `ClassicBluetoothBridge.classicSessionState()` 做只读探测，连续 2 次确认卡死且 BLE 可用时触发带 10 分钟跨进程冷却的静默自重启，无法自重启时降级为菜单栏提示卡。无论是应用内重启（透传 `--wait-for-pid`）还是手动重复启动，新实例都会在 `AppState.setupRuntime()` 前异步完成单实例交接并短暂缓冲，避开双实例重叠触发 `bluetoothd` 查询 `RunningBoard` 报 `Code=1` 把 BLE 扫描永久降级为 `DMN:0` 无回调（详见 [classic-bluetooth-session-stuck.md](classic-bluetooth-session-stuck.md)）。
 - **统一日志与中英双语**：Rust 引擎与 BLE 扫描日志通过 `lidpop-ffi/src/logging.rs` 汇入 Swift `FileLogger`，由日志抽屉统一按 error / info / debug 分级；界面文案与单文件采集工具共享 `en.lproj` / `zh-Hans.lproj` 双语资源，切语言时依赖 `appLanguage` 触发局部视图刷新，并由 `scripts/check-i18n.py` 在 CI 里拦截漏翻。
 - **Apple 原生优先、事件驱动刷新与名称对齐**：`AppleProductSpec` 按蓝牙 `productId` 判定形态和降噪能力，已连接时电量、佩戴和模式以系统原生状态为准，不再按名字盲猜附近 BLE 广播；首次连上时从系统外设电源 `IOPSCopyPowerSourcesByType` 读取精确 CoreBluetooth UUID 完成零猜测自动绑定，并通过 `IOBluetoothDevice` 实时连接通知支持连上即弹窗（与开盖弹窗去重）；`AccessoryPowerMonitor` 监听外设电源 Darwin 通知（`com.apple.system.accpowersources.*`，0.5 秒防抖）配合 3 秒连接采样快照脏检查驱动电量刷新；`ClassicBluetoothBridge.displayName(of:)` 优先读取系统显示别名 `getDisplayName`，确保连接前后名称与系统一致。
+
+### 3.5 电池数据采集与分析（V1）
+蓝牙耳机协议拿不到 BMS 的设计容量、电压、温度和循环次数，所以电池模块不去硬编绝对“健康度百分比”，而是老老实实回答续航、双耳偏耗和相对个人基线的变化：
+- **零外部依赖存储**：数据落在 `~/Library/Application Support/LidPop/battery/<mac_slug>/` 下（`meta.json` / `summary.json` / `samples-YYYY-MM.jsonl`），按月切分便于到期整月归档清理，不引 `rusqlite` / `chrono` 拖慢通用二进制编译。
+- **低耗事件采集与防污染切段**：只采系统已配对设备，以归一化经典蓝牙 MAC 为主键；从 `IOPSCopyPowerSourcesByType` 补全 Apple 充电位（同 `productId` 唯一命中才采信），用 CoreAudio `kAudioDevicePropertyDeviceIsRunningSomewhere` 区分听音、通话麦克风和连接待机。状态变更实时落盘，已连接无变化时 5 分钟补一条心跳；遇到休眠/唤醒、断连、进入充电、电量回升 `> 2%` 或间隔 `> 12 分钟` 立即切段，并跳过 10% 粗粒度广播点。
+- **克制统计与本地可控**：仅把持续 `≥ 20 分钟` 且掉电 `≥ 5%` 的 `1%` 精度放电段纳入有效统计（主导工况占比 `≥ 80%`，否则归为混合）；同一主力工况攒够 `≥ 5 次` 且跨度 `≥ 7 天` 建立个人基线，`≥ 21 天` 且近期独立样本 `≥ 3 次` 才进入留存率对比。原始月度 JSONL 保留 180 天，过期先结算并入 `summary.json` 再删旧文件，会话汇总永久保留；独立窗口提供采集开关、异常会话排除、重置基线、CSV / JSON 导出与清空记录。
 
 ## 4. 后续演进方向
 - **声明式插件体系**：把广播特征、电量偏移、RCSP/RFCOMM 指令模板逐步下沉到 JSON Manifest，让社区给常见新机型做适配时不需要改 Rust 核心代码；
