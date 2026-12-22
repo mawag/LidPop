@@ -3,35 +3,63 @@ name: CI
 on:
   push:
     branches: ["main"]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+
+# 同一分支连续提交时自动取消旧 run，避免重复占用 macOS runner 队列
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  rust:
-    name: Rust 测试与检查
-    runs-on: macos-latest
+  # 跨平台快速检查合并到 Linux runner（秒起，不占 macOS 容量）
+  check:
+    name: 快速检查（Rust 与多语言 · Linux）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
-        run: rustup toolchain install
+      - name: 安装 btleplug 编译所需的 D-Bus 开发库
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev
+      - name: 安装 Rust 工具链（版本对齐 rust-toolchain.toml，跳过 macOS 目标）
+        run: |
+          channel="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - name: 检查代码格式
         run: cargo fmt --all --check
+      - name: 检查多语言资源与代码引用
+        run: python3 scripts/check-i18n.py
       - name: 运行单元测试
         run: cargo test --workspace
       - name: 运行 Clippy 检查（告警视为错误）
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-  macos-app:
-    name: macOS App 打包构建
+  # 仅保留 1 个 macOS job，通过快速检查后再排队做通用二进制与 plist 验证
+  macos-build:
+    name: macOS 通用构建与验证
+    needs: check
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - name: 校验 .strings 语法（plutil）
+        run: plutil -lint platforms/macos/Resources/*.lproj/*.strings
       - name: 安装 Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: 检查多语言资源与代码引用
-        run: python3 scripts/check-i18n.py
       - name: 构建 LidPop.app（debug，arm64 + x86_64 通用二进制）
         run: ./scripts/build-macos.sh --debug --universal
       - name: 构建单文件采集 CLI（arm64 + x86_64 通用二进制）
