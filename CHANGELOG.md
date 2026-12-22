@@ -5,6 +5,7 @@
 ## [未发布]
 
 ### 新增
+- 耳机电池数据采集与分析 V1（纯本地）：新增 `lidpop-core::battery` 模块，按经典蓝牙 MAC 分月落盘 `samples-YYYY-MM.jsonl`、`meta.json` 和 `summary.json`（零额外数据库依赖，不上传云端）。只记录已配对设备，状态变化实时写盘、已连接无变化时 5 分钟补心跳、原始明细保留 180 天并自动归档结算会话；补齐 Apple IOPS 原生充电位（同 `productId` 唯一命中）和 CoreAudio 输出/输入流活跃检测，剔除 10% 粗粒度广播并在休眠/断连/超 12 分钟/回升 `> 2%` 时切段。新增独立可缩放的电池分析窗口（原生 `Swift Charts`），展示电量曲线、分工况实测满电续航、TWS 双耳均衡度、相对自己早期基线的留存趋势（不编造绝对健康度百分比），支持排除异常会话、重置基线、导出 CSV / JSON 与清空记录，并在菜单栏提供轻摘要与快捷入口。
 - AirPods 弹窗与零猜测绑定：校准 AirPods 2 真机开合盖字节与在盒判定（戴耳听歌不再误判开盖）；首次连上 Mac 时通过系统外设电源（`IOPSCopyPowerSourcesByType`）拿到精确 CoreBluetooth UUID 自动写入绑定表，绑定后开盖即弹、合盖即收，不卡近场信号阈值，办公室里未绑定的别人同型号 AirPods 不会误弹；同时通过 `IOBluetoothDevice` 实时连接通知支持连上本机时即时触发弹窗并与开盖弹窗去重。
 - 事件驱动电量与佩戴刷新：新增 `AccessoryPowerMonitor` 监听 macOS 外设电源 Darwin 通知（`com.apple.system.accpowersources.*`，0.5 秒防抖），并复用现有 3 秒连接采样对已连接 Apple 设备的电量和佩戴做内存快照脏检查，变化时自动更新菜单栏与弹窗。
 - 补全 AirPods 4 与 AirPods 4 (ANC) 型号和降噪能力定义。
