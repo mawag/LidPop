@@ -2,6 +2,24 @@
 
 [English](README.md) | **简体中文**
 
+[![CI][ci-badge]][ci-url]
+[![Release][release-badge]][release-url]
+![macOS][macos-badge]
+![Rust][rust-badge]
+![Swift][swift-badge]
+[![License][license-badge]][license-url]
+
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/mawag/LidPop/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white
+[ci-url]: https://github.com/mawag/LidPop/actions/workflows/ci.yml
+[release-badge]: https://img.shields.io/github/v/release/mawag/LidPop?include_prereleases&label=Release&logo=github
+[release-url]: https://github.com/mawag/LidPop/releases
+[macos-badge]: https://img.shields.io/badge/macOS-13%2B%20%28Universal%29-000000?logo=apple&logoColor=white
+[rust-badge]: https://img.shields.io/badge/Rust-Core-DEA584?logo=rust&logoColor=white
+[swift-badge]: https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white
+[license-badge]: https://img.shields.io/github/license/mawag/LidPop?label=License
+[license-url]: LICENSE
+
+
 一个跑在 macOS 菜单栏上的开源蓝牙耳机助手：开盖近场弹窗、电量展示、一键连接并切换音频输出，还能在一个界面里直接控制降噪模式——不管是 Apple / Beats 还是小米 / Redmi 耳机都能用。
 
 > 项目处于早期预览阶段（`v0.1.0`），底层采用 **Rust 核心引擎 + UniFFI + 原生 SwiftUI / AppKit** 架构，目前优先打磨 macOS 体验，后续计划逐步支持更多耳机品牌与桌面平台。

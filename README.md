@@ -2,6 +2,23 @@
 
 **English** | [简体中文](README_zh.md)
 
+[![CI][ci-badge]][ci-url]
+[![Release][release-badge]][release-url]
+![macOS][macos-badge]
+![Rust][rust-badge]
+![Swift][swift-badge]
+[![License][license-badge]][license-url]
+
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/mawag/LidPop/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white
+[ci-url]: https://github.com/mawag/LidPop/actions/workflows/ci.yml
+[release-badge]: https://img.shields.io/github/v/release/mawag/LidPop?include_prereleases&label=Release&logo=github
+[release-url]: https://github.com/mawag/LidPop/releases
+[macos-badge]: https://img.shields.io/badge/macOS-13%2B%20%28Universal%29-000000?logo=apple&logoColor=white
+[rust-badge]: https://img.shields.io/badge/Rust-Core-DEA584?logo=rust&logoColor=white
+[swift-badge]: https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white
+[license-badge]: https://img.shields.io/github/license/mawag/LidPop?label=License
+[license-url]: LICENSE
+
 An open-source Bluetooth headphone companion that lives in the macOS menu bar. Open the case near your Mac and a popup appears with battery levels, one click connects and switches the audio output, and you can change the noise-control mode right from the same panel. It works with Apple / Beats and Xiaomi / Redmi headphones.
 
 > LidPop is in early preview (`v0.1.0`). It is built as a **Rust core engine + UniFFI + native SwiftUI / AppKit** app. The macOS experience comes first; more headphone brands and desktop platforms are planned.
