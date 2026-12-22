@@ -812,7 +812,7 @@ impl XiaomiMmaSession {
         patch
     }
 
-    /// 解析 0x09（设备运行态信息）1 字节 type 的 TLV 列表（含 type=5 嵌套子 TLV）
+    /// 解析 0x09（设备运行态信息）1 字节 type 的 TLV 列表
     fn parse_run_info_patch(&mut self, data: &[u8]) -> Option<StatePatch> {
         let mut i = 0;
         let mut patch: Option<StatePatch> = None;
@@ -824,22 +824,6 @@ impl XiaomiMmaSession {
             let attr_type = data[i + 1];
             let val = &data[i + 2..i + 1 + len];
             match attr_type {
-                0x05 => {
-                    let mut j = 0;
-                    while j + 2 <= val.len() {
-                        let sub_len = val[j] as usize;
-                        if sub_len == 0 || j + 1 + sub_len > val.len() {
-                            break;
-                        }
-                        let sub_type = val[j + 1];
-                        let sub_val = &val[j + 2..j + 1 + sub_len];
-                        if sub_type == 0x06 && !sub_val.is_empty() {
-                            // 兼容 0x09 type=5 嵌套子项 type=6（字节语义：0x00=开启，0x01=关闭）
-                            self.apply_ear_detection_byte(sub_val[0], &mut patch);
-                        }
-                        j += 1 + sub_len;
-                    }
-                }
                 0x09 if !val.is_empty() && self.current_anc_state.is_none() => {
                     self.current_anc_state = Some(val[0]);
                     if let Some(nc) = self.build_noise_state(val[0], self.current_anc_level) {
@@ -1709,7 +1693,7 @@ mod tests {
             )]
         );
 
-        // 0x09 外层 type=5 嵌套子项 type=6，val=0x00 表示佩戴检测开启
+        // APK 不读 0x09 type=5 内嵌的 VendorData type=6（仅用于 0x08 写入），驱动也不应据此改状态
         let run_info = encode_mma_frame(&MmaFrame {
             frame_type: TYPE_RESP,
             opcode: OPCODE_GET_RUN_INFO,
@@ -1717,15 +1701,7 @@ mod tests {
             seq: 22,
             payload: vec![0x04, 0x05, 0x02, 0x06, 0x00],
         });
-        let outs_run = s.on_bytes(&run_info);
-        match &outs_run[0] {
-            DriverOutput::StateChanged(p) => {
-                let t = &p.toggles.as_ref().unwrap()[0];
-                assert_eq!(t.key, "ear_detection");
-                assert!(t.enabled);
-            }
-            o => panic!("意外输出: {o:?}"),
-        }
+        assert!(s.on_bytes(&run_info).is_empty());
 
         // 0x09 外层 type=0x0A 佩戴检测开关主读源：0x00=开, 0x01=关, 0xFF=无效忽略
         let run_wear_on = encode_mma_frame(&MmaFrame {
