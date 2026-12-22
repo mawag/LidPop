@@ -7,6 +7,9 @@ use crate::types::{
 };
 use lidpop_core::ble::BleScanner;
 use lidpop_core::config::{default_data_dir, AppConfig};
+use lidpop_core::driver::xiaomi_mma::{
+    is_non_generic_dialect, is_standard_rcsp_device, parse_xiaomi_device_id, XIAOAI_SERVICE_UUID,
+};
 use lidpop_core::driver::{
     ControlSession, DeviceCommand, DriverOutput, DriverRegistry, StatePatch,
 };
@@ -457,10 +460,11 @@ impl LidPopRuntime {
         let (target, matched_dev) = self
             .resolve_target_with_state(&device_id_or_address, &paired)
             .inspect_err(|e| error!("切换降噪失败，解析目标 {device_id_or_address}: {e}"))?;
-        let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
+        let (brand, transport, model_id) =
+            self.infer_brand_transport_and_model(&target, matched_dev.as_ref());
         let core_mode = mode.into();
         debug!(
-            "降噪目标 name={} addr={} brand={} transport={:?}",
+            "降噪目标 name={} addr={} brand={} model={model_id:?} transport={:?}",
             target.name, target.address, brand, transport
         );
 
@@ -487,8 +491,37 @@ impl LidPopRuntime {
             mode: core_mode,
             level: None,
         };
-        self.send_channel_command(&target, &brand, transport, cmd)
+        self.send_channel_command(&target, &brand, model_id.as_deref(), transport, cmd)
             .inspect_err(|e| error!("通道切换降噪失败 {}: {e}", target.name))
+    }
+
+    pub fn set_noise_level(
+        &self,
+        device_id_or_address: String,
+        mode: FfiAncMode,
+        level: u8,
+    ) -> Result<(), FfiError> {
+        info!("切换降噪档位请求: {device_id_or_address} -> {mode:?} level={level}");
+        let paired = self
+            .hal
+            .list_paired_devices()
+            .inspect_err(|e| error!("切换降噪档位失败，读取已配对列表出错: {e}"))?;
+        let (target, matched_dev) = self
+            .resolve_target_with_state(&device_id_or_address, &paired)
+            .inspect_err(|e| error!("切换降噪档位失败，解析目标 {device_id_or_address}: {e}"))?;
+        let (brand, transport, model_id) =
+            self.infer_brand_transport_and_model(&target, matched_dev.as_ref());
+        if self.hal.supports_native_control(&transport) {
+            return Err(FfiError::Unsupported {
+                msg: "Native control does not support noise level selection".into(),
+            });
+        }
+        let cmd = DeviceCommand::SetNoiseMode {
+            mode: mode.into(),
+            level: Some(level),
+        };
+        self.send_channel_command(&target, &brand, model_id.as_deref(), transport, cmd)
+            .inspect_err(|e| error!("通道切换降噪档位失败 {}: {e}", target.name))
     }
 
     pub fn set_toggle(
@@ -505,7 +538,8 @@ impl LidPopRuntime {
         let (target, matched_dev) = self
             .resolve_target_with_state(&device_id_or_address, &paired)
             .inspect_err(|e| error!("切换开关失败，解析目标 {device_id_or_address}: {e}"))?;
-        let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
+        let (brand, transport, model_id) =
+            self.infer_brand_transport_and_model(&target, matched_dev.as_ref());
 
         if self.hal.supports_native_control(&transport) {
             if let Some(patch) = self
@@ -526,6 +560,7 @@ impl LidPopRuntime {
         self.send_channel_command(
             &target,
             &brand,
+            model_id.as_deref(),
             transport,
             DeviceCommand::SetToggle { key, enabled },
         )
@@ -539,7 +574,8 @@ impl LidPopRuntime {
             .resolve_target_with_state(&device_id_or_address, &paired)
             .inspect_err(|e| debug!("刷新原生状态跳过，解析目标失败: {e}"))
             .ok()?;
-        let (brand, transport) = infer_brand_and_transport(&target, matched_dev.as_ref());
+        let (brand, transport, model_id) =
+            self.infer_brand_transport_and_model(&target, matched_dev.as_ref());
 
         // Apple/Beats 原生控制路径：直接查询 CoreAudio 'lstm' / IOBluetooth 状态
         if self.hal.supports_native_control(&transport) {
@@ -560,7 +596,7 @@ impl LidPopRuntime {
 
         // 经典蓝牙控制通道（如小米 RFCOMM）：已连接时静默建立会话握手，触发耳机主动上报当前降噪与电量
         if target.connected {
-            self.ensure_control_session_quietly(&target, &brand, transport);
+            self.ensure_control_session_quietly(&target, &brand, model_id.as_deref(), transport);
         }
         None
     }
@@ -675,10 +711,25 @@ impl LidPopRuntime {
 }
 
 impl LidPopRuntime {
+    fn infer_brand_transport_and_model(
+        &self,
+        paired: &PairedDeviceInfo,
+        state: Option<&HeadphoneState>,
+    ) -> (String, TransportKind, Option<String>) {
+        let binding = self
+            .store
+            .lock()
+            .unwrap()
+            .find_by_address(&paired.address)
+            .cloned();
+        infer_brand_transport_and_model(paired, state, binding.as_ref())
+    }
+
     fn send_channel_command(
         &self,
         target: &PairedDeviceInfo,
         brand: &str,
+        model_id: Option<&str>,
         transport: TransportKind,
         cmd: DeviceCommand,
     ) -> Result<(), FfiError> {
@@ -698,8 +749,10 @@ impl LidPopRuntime {
         }
 
         // 未建链：创建会话并打开经典通道
-        debug!("新建控制会话 mac={mac_key} brand={brand} transport={transport:?}");
-        let Some(session) = DriverRegistry::with_builtins().create_session(brand, None) else {
+        debug!(
+            "新建控制会话 mac={mac_key} brand={brand} model={model_id:?} transport={transport:?}"
+        );
+        let Some(session) = DriverRegistry::with_builtins().create_session(brand, model_id) else {
             error!("不支持的品牌，无法创建控制会话: {brand}");
             return Err(FfiError::Unsupported {
                 msg: format!("Unsupported control session for brand: {brand}"),
@@ -749,6 +802,7 @@ impl LidPopRuntime {
         &self,
         target: &PairedDeviceInfo,
         brand: &str,
+        model_id: Option<&str>,
         transport: TransportKind,
     ) {
         if matches!(
@@ -761,7 +815,7 @@ impl LidPopRuntime {
         if self.sessions.lock().unwrap().contains_key(&mac_key) {
             return;
         }
-        let Some(session) = DriverRegistry::with_builtins().create_session(brand, None) else {
+        let Some(session) = DriverRegistry::with_builtins().create_session(brand, model_id) else {
             return;
         };
         let entry = Arc::new(Mutex::new(ActiveControlSession {
@@ -846,16 +900,9 @@ impl LidPopRuntime {
             };
         }
 
-        // 2. 直接按归一化 MAC 或名称子串在已配对列表里找
+        // 2. 仅按精确归一化 MAC 地址在已配对列表里找（严禁按名称模糊匹配）
         let norm = normalize_mac(key);
         if let Some(p) = paired.iter().find(|p| normalize_mac(&p.address) == norm) {
-            return Ok((p.clone(), None));
-        }
-        let low = key.to_ascii_lowercase();
-        if let Some(p) = paired
-            .iter()
-            .find(|p| p.name.to_ascii_lowercase().contains(&low))
-        {
             return Ok((p.clone(), None));
         }
 
@@ -865,31 +912,85 @@ impl LidPopRuntime {
     }
 }
 
-fn infer_brand_and_transport(
+/// 严格按硬件与协议标识判定品牌、传输层和型号（严禁依赖设备 name）
+fn infer_brand_transport_and_model(
     paired: &PairedDeviceInfo,
     state: Option<&HeadphoneState>,
-) -> (String, TransportKind) {
+    binding: Option<&DeviceBinding>,
+) -> (String, TransportKind, Option<String>) {
+    // 1. 活跃 BLE 广播状态优先（携带精确协议解析结果与型号）
     if let Some(st) = state {
-        return (st.brand.clone(), st.capabilities.control_transport.clone());
+        return (
+            st.brand.clone(),
+            st.capabilities.control_transport.clone(),
+            st.model_id.clone(),
+        );
     }
+    // 2. 精确 MAC 命中的持久化绑定记录
+    if let Some(b) = binding {
+        let mut parts = b.device_id.split(':');
+        if let Some(prefix) = parts.next() {
+            if prefix.eq_ignore_ascii_case("apple") {
+                let model = parts
+                    .next()
+                    .and_then(|s| u16::from_str_radix(s, 16).ok())
+                    .map(|m| format!("0x{m:04X}"));
+                return ("apple".into(), TransportKind::L2cap { psm: 0x1001 }, model);
+            }
+        }
+        if let Some((vid, pid)) = parse_xiaomi_device_id(&b.device_id) {
+            let model = Some(format!("0x{pid:04X}"));
+            let transport = if is_standard_rcsp_device(vid, pid) {
+                TransportKind::Rfcomm {
+                    service_uuid: XIAOAI_SERVICE_UUID.to_string(),
+                    fallback_channel: Some(24),
+                }
+            } else {
+                TransportKind::None
+            };
+            return ("xiaomi".into(), transport, model);
+        }
+    }
+    // 3. 系统上报的 Apple Vendor ID (0x004C)
     if paired.vendor_id == Some(0x004C) {
-        return ("apple".into(), TransportKind::L2cap { psm: 0x1001 });
+        let model = paired
+            .product_id
+            .filter(|&pid| (pid >> 8) == 0x20)
+            .map(|pid| format!("0x{:04X}", pid.swap_bytes()));
+        return ("apple".into(), TransportKind::L2cap { psm: 0x1001 }, model);
     }
-    let name = paired.name.to_ascii_lowercase();
-    if name.contains("airpods") || name.contains("beats") {
-        ("apple".into(), TransportKind::L2cap { psm: 0x1001 })
-    } else if name.contains("redmi") || name.contains("xiaomi") || name.contains("buds") {
-        (
+    // 4. 小米标准 RCSP PnP VID/PID 或缓存的 SDP 服务 UUID
+    if let Some((vid, pid)) = paired.vendor_id.zip(paired.product_id) {
+        if is_non_generic_dialect(vid, pid) {
+            return (
+                "xiaomi".into(),
+                TransportKind::None,
+                Some(format!("0x{pid:04X}")),
+            );
+        }
+        if is_standard_rcsp_device(vid, pid) {
+            return (
+                "xiaomi".into(),
+                TransportKind::Rfcomm {
+                    service_uuid: XIAOAI_SERVICE_UUID.to_string(),
+                    fallback_channel: Some(24),
+                },
+                Some(format!("0x{pid:04X}")),
+            );
+        }
+    }
+    if paired.has_xiaomi_rcsp_sdp() {
+        return (
             "xiaomi".into(),
             TransportKind::Rfcomm {
-                service_uuid: "0000fd2d-0000-1000-8000-00805f9b34fb".into(),
+                service_uuid: XIAOAI_SERVICE_UUID.to_string(),
                 fallback_channel: Some(24),
             },
-        )
-    } else {
-        // 未知设备不强行兜底成特定品牌，避免对非耳机或未适配品牌误发协议指令
-        ("unknown".into(), TransportKind::None)
+            None,
+        );
     }
+    // 未知设备不强行兜底成特定品牌，避免对非耳机或未适配品牌误发协议指令
+    ("unknown".into(), TransportKind::None, None)
 }
 
 fn send_outputs(
@@ -1063,12 +1164,14 @@ mod tests {
     #[test]
     fn 连接与切音频输出() {
         let dir = temp_dir("conn");
+        let _ = std::fs::remove_dir_all(&dir);
         let hal = MockFfiHal::new(vec![FfiPairedDevice {
             name: "Redmi Buds 5 Pro".into(),
             address: "02:00:00:44:55:66".into(),
             connected: false,
             vendor_id: None,
             product_id: None,
+            sdp_uuids: vec![XIAOAI_SERVICE_UUID.into()],
         }]);
         let rt = LidPopRuntime::new(
             Some(dir.to_string_lossy().into()),
@@ -1088,12 +1191,14 @@ mod tests {
     #[test]
     fn 降噪会话握手就绪后自动发出排队指令() {
         let dir = temp_dir("anc");
+        let _ = std::fs::remove_dir_all(&dir);
         let hal = MockFfiHal::new(vec![FfiPairedDevice {
-            name: "Beats Studio Pro".into(),
+            name: "tori's headphones".into(),
             address: "02:00:00:11:22:33".into(),
             connected: true,
-            vendor_id: None,
-            product_id: None,
+            vendor_id: Some(0x004C),
+            product_id: Some(0x2017),
+            sdp_uuids: vec![],
         }]);
         let rt = LidPopRuntime::new(
             Some(dir.to_string_lossy().into()),
@@ -1122,12 +1227,14 @@ mod tests {
     #[test]
     fn 原生_pal_接管_l2cap_不打开底层通道() {
         let dir = temp_dir("native-pal");
+        let _ = std::fs::remove_dir_all(&dir);
         let hal = MockFfiHal::new(vec![FfiPairedDevice {
             name: "Beats Studio Pro".into(),
             address: "02:00:00:11:22:33".into(),
             connected: true,
             vendor_id: Some(0x004C),
             product_id: Some(0x2017),
+            sdp_uuids: vec![],
         }]);
         *hal.native_l2cap.lock().unwrap() = true;
         *hal.native_state.lock().unwrap() = Some(FfiStatePatch {
@@ -1162,12 +1269,14 @@ mod tests {
     #[test]
     fn 通道打开失败返回错误不缓存() {
         let dir = temp_dir("fail");
+        let _ = std::fs::remove_dir_all(&dir);
         let hal = MockFfiHal::new(vec![FfiPairedDevice {
             name: "Beats Studio Pro".into(),
             address: "02:00:00:11:22:33".into(),
             connected: true,
-            vendor_id: None,
-            product_id: None,
+            vendor_id: Some(0x004C),
+            product_id: Some(0x2017),
+            sdp_uuids: vec![],
         }]);
         *hal.fail_open.lock().unwrap() = true;
         let rt = LidPopRuntime::new(Some(dir.to_string_lossy().into()), hal, MockListener::new())
@@ -1202,12 +1311,14 @@ mod tests {
     #[test]
     fn 等待系统注册音频输出_前两次未找到第三次成功() {
         let dir = temp_dir("wait-audio");
+        let _ = std::fs::remove_dir_all(&dir);
         let hal = MockFfiHal::new(vec![FfiPairedDevice {
             name: "My Headphones".into(),
             address: "02:00:00:11:22:33".into(),
             connected: false,
             vendor_id: None,
             product_id: None,
+            sdp_uuids: vec![],
         }]);
         *hal.audio_miss_times.lock().unwrap() = 2;
         let rt = LidPopRuntime::new(
@@ -1230,11 +1341,12 @@ mod tests {
         let dir = temp_dir("quiet-sync");
         let _ = std::fs::remove_dir_all(&dir);
         let hal = MockFfiHal::new(vec![FfiPairedDevice {
-            name: "Redmi Buds 5 Pro".into(),
+            name: "自定义耳机".into(),
             address: "02:00:00:44:55:66".into(),
             connected: true,
-            vendor_id: None,
-            product_id: None,
+            vendor_id: Some(0x0094),
+            product_id: Some(0x0004),
+            sdp_uuids: vec![XIAOAI_SERVICE_UUID.into()],
         }]);
         let rt = LidPopRuntime::new(
             Some(dir.to_string_lossy().into()),
@@ -1249,11 +1361,12 @@ mod tests {
 
         // 通道打开失败时静默返回，不 panic 不污染状态
         let hal_fail = MockFfiHal::new(vec![FfiPairedDevice {
-            name: "Redmi Buds 5 Pro".into(),
+            name: "自定义耳机".into(),
             address: "02:00:00:44:55:66".into(),
             connected: true,
-            vendor_id: None,
-            product_id: None,
+            vendor_id: Some(0x0094),
+            product_id: Some(0x0004),
+            sdp_uuids: vec![XIAOAI_SERVICE_UUID.into()],
         }]);
         *hal_fail.fail_open.lock().unwrap() = true;
         let rt_fail = LidPopRuntime::new(
@@ -1270,6 +1383,86 @@ mod tests {
     }
 
     #[test]
+    fn 不按名字误判_samsung_buds_为小米_且改名后靠_sdp_或绑定精确识别() {
+        let dir = temp_dir("no-name-detect");
+        let _ = std::fs::remove_dir_all(&dir);
+        let hal = MockFfiHal::new(vec![
+            FfiPairedDevice {
+                name: "Samsung Galaxy Buds 3".into(),
+                address: "02:00:00:99:88:77".into(),
+                connected: true,
+                vendor_id: Some(0x0075),
+                product_id: Some(0xA013),
+                sdp_uuids: vec!["0x111e".into()],
+            },
+            FfiPairedDevice {
+                name: "主力通勤".into(),
+                address: "02:00:00:44:55:66".into(),
+                connected: true,
+                vendor_id: Some(0x0094),
+                product_id: Some(0x0004),
+                sdp_uuids: vec![],
+            },
+            FfiPairedDevice {
+                name: "tori's 🎧".into(),
+                address: "02:00:00:11:22:33".into(),
+                connected: true,
+                vendor_id: Some(0x004C),
+                product_id: Some(0x2017),
+                sdp_uuids: vec![],
+            },
+        ]);
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            MockListener::new(),
+        )
+        .unwrap();
+
+        // Samsung Galaxy Buds 3 绝不能被当成小米发 RFCOMM 24
+        let err = rt.set_noise_mode("02:00:00:99:88:77".into(), FfiAncMode::Off);
+        assert!(matches!(err, Err(FfiError::Unsupported { .. })));
+        assert!(hal.sent.lock().unwrap().is_empty());
+
+        // 绑定 xiaomi:2717:506c:... 后，即使改名且无 SDP 也能精确识别并透传 model_id
+        rt.bind_device(
+            "xiaomi:2717:506c:a1b2c3d4e5".into(),
+            "02:00:00:44:55:66".into(),
+            "主力通勤".into(),
+        )
+        .unwrap();
+        let (brand, transport, model_id) =
+            rt.infer_brand_transport_and_model(&hal.paired.lock().unwrap()[1].clone().into(), None);
+        assert_eq!(brand, "xiaomi");
+        assert!(matches!(transport, TransportKind::Rfcomm { .. }));
+        assert_eq!(model_id.as_deref(), Some("0x506C"));
+
+        // 改名的 Apple 设备靠 vendor_id 0x004C 精确识别
+        let (apple_brand, apple_tr, apple_model) =
+            rt.infer_brand_transport_and_model(&hal.paired.lock().unwrap()[2].clone().into(), None);
+        assert_eq!(apple_brand, "apple");
+        assert_eq!(apple_tr, TransportKind::L2cap { psm: 0x1001 });
+        assert_eq!(apple_model.as_deref(), Some("0x1720"));
+
+        // 非通用方言设备（如 JLS18 / 安贝）即使缓存 SDP 含 0xFD2D 也绝不能穿透建标准 RCSP 会话
+        for pid in [0x34BCu16, 0x34BFu16] {
+            let dialect = PairedDeviceInfo {
+                name: "Dialect Earbuds".into(),
+                address: "02:00:00:aa:bb:cc".into(),
+                connected: true,
+                vendor_id: Some(0x2717),
+                product_id: Some(pid),
+                sdp_uuids: vec![XIAOAI_SERVICE_UUID.to_string()],
+            };
+            let (d_brand, d_tr, d_model) = rt.infer_brand_transport_and_model(&dialect, None);
+            assert_eq!(d_brand, "xiaomi");
+            assert_eq!(d_tr, TransportKind::None);
+            assert_eq!(d_model.as_deref(), Some(format!("0x{pid:04X}")).as_deref());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn 原生刷新不按名字回写未绑定的_apple_轨迹() {
         let dir = temp_dir("apple-no-guess");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1279,6 +1472,7 @@ mod tests {
             connected: true,
             vendor_id: Some(0x004C),
             product_id: Some(0x2017),
+            sdp_uuids: vec![],
         }]);
         *hal.native_l2cap.lock().unwrap() = true;
         *hal.native_state.lock().unwrap() = Some(FfiStatePatch {
@@ -1338,6 +1532,7 @@ mod tests {
             connected: true,
             vendor_id: Some(0x004C),
             product_id: Some(0x2017),
+            sdp_uuids: vec![],
         }]);
         *hal.native_l2cap.lock().unwrap() = true;
         *hal.native_state.lock().unwrap() = Some(FfiStatePatch {
@@ -1406,8 +1601,9 @@ mod tests {
             name: "Redmi Buds 5 Pro".into(),
             address: "02:00:00:44:55:66".into(),
             connected: true,
-            vendor_id: None,
-            product_id: None,
+            vendor_id: Some(0x0094),
+            product_id: Some(0x0004),
+            sdp_uuids: vec![XIAOAI_SERVICE_UUID.into()],
         }]);
         let listener = MockListener::new();
         let rt = LidPopRuntime::new(
@@ -1437,15 +1633,16 @@ mod tests {
     }
 
     #[test]
-    fn 控制通道推送模式变化_有_ble_轨迹无_mac_也能同步更新轨迹与控制事件() {
+    fn 控制通道推送模式变化_已绑定无_mac_广播也能同步更新轨迹与控制事件() {
         let dir = temp_dir("ctrl-ble-no-mac");
         let _ = std::fs::remove_dir_all(&dir);
         let hal = MockFfiHal::new(vec![FfiPairedDevice {
             name: "Redmi Buds 5 Pro".into(),
             address: "02:00:00:44:55:66".into(),
             connected: true,
-            vendor_id: None,
-            product_id: None,
+            vendor_id: Some(0x0094),
+            product_id: Some(0x0004),
+            sdp_uuids: vec![XIAOAI_SERVICE_UUID.into()],
         }]);
         let listener = MockListener::new();
         let rt = LidPopRuntime::new(
@@ -1455,7 +1652,7 @@ mod tests {
         )
         .unwrap();
 
-        // 喂入一包仅含 0xFD2D 的广播（无 0xFF00，classic_mac 为 None）
+        // 喂入一包仅含 0xFD2D 的广播（无 0xFF00，classic_mac 为 None），通过精确绑定关联
         let pkt = lidpop_core::model::RawBlePacket {
             timestamp_ms: 1000,
             event_kind: "service_data".into(),
@@ -1473,6 +1670,13 @@ mod tests {
             services: vec![],
         };
         rt.engine.lock().unwrap().handle_packet(&pkt);
+        let dev_id = rt.list_devices()[0].id.clone();
+        rt.bind_device(
+            dev_id,
+            "02:00:00:44:55:66".into(),
+            "Redmi Buds 5 Pro".into(),
+        )
+        .unwrap();
 
         assert!(rt
             .refresh_native_state("02:00:00:44:55:66".into())
@@ -1497,28 +1701,20 @@ mod tests {
     }
 
     #[test]
-    fn 解析多台同名或未配对设备返回结构化语义错误() {
-        let dir_amb = temp_dir("ambiguous-dev");
-        let _ = std::fs::remove_dir_all(&dir_amb);
-        let hal_amb = MockFfiHal::new(vec![
-            FfiPairedDevice {
-                name: "Beats Studio Pro".into(),
-                address: "02:00:00:11:22:01".into(),
-                connected: false,
-                vendor_id: Some(0x004C),
-                product_id: Some(0x2017),
-            },
-            FfiPairedDevice {
-                name: "Beats Studio Pro".into(),
-                address: "02:00:00:11:22:02".into(),
-                connected: false,
-                vendor_id: Some(0x004C),
-                product_id: Some(0x2017),
-            },
-        ]);
-        let rt_amb = LidPopRuntime::new(
-            Some(dir_amb.to_string_lossy().into()),
-            hal_amb,
+    fn 未绑定无_mac_设备不会按名称匹配返回_device_not_paired() {
+        let dir_unp = temp_dir("unpaired-dev");
+        let _ = std::fs::remove_dir_all(&dir_unp);
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Beats Studio Pro".into(),
+            address: "02:00:00:11:22:01".into(),
+            connected: false,
+            vendor_id: Some(0x004C),
+            product_id: Some(0x2017),
+            sdp_uuids: vec![],
+        }]);
+        let rt_unp = LidPopRuntime::new(
+            Some(dir_unp.to_string_lossy().into()),
+            hal,
             MockListener::new(),
         )
         .unwrap();
@@ -1539,22 +1735,9 @@ mod tests {
             service_data: Default::default(),
             services: vec![],
         };
-        rt_amb.engine.lock().unwrap().handle_packet(&pkt);
-        let dev_id = rt_amb.list_devices()[0].id.clone();
-        let err_amb = rt_amb.connect(dev_id.clone());
-        assert!(matches!(err_amb, Err(FfiError::AmbiguousDevice { .. })));
-        let _ = std::fs::remove_dir_all(&dir_amb);
-
-        // 未配对场景应返回 DeviceNotPaired
-        let dir_unp = temp_dir("unpaired-dev");
-        let _ = std::fs::remove_dir_all(&dir_unp);
-        let rt_unp = LidPopRuntime::new(
-            Some(dir_unp.to_string_lossy().into()),
-            MockFfiHal::new(vec![]),
-            MockListener::new(),
-        )
-        .unwrap();
         rt_unp.engine.lock().unwrap().handle_packet(&pkt);
+        let dev_id = rt_unp.list_devices()[0].id.clone();
+        // 即使系统里有同名同型号设备，未绑定且无 classic_mac 时也绝不靠名称猜测匹配
         let err_unp = rt_unp.connect(dev_id);
         assert!(matches!(err_unp, Err(FfiError::DeviceNotPaired { .. })));
         let _ = std::fs::remove_dir_all(&dir_unp);
@@ -1620,6 +1803,147 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             lidpop_core::model::EngineEvent::PopupTriggered { device } if device.id == "apple:0f20:own"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn platform_错误往返转换不重复叠加前缀() {
+        let orig = FfiError::Platform { msg: "abc".into() };
+        let hal_err: HalError = orig.into();
+        assert_eq!(hal_err, HalError::Platform("abc".into()));
+        let back: FfiError = hal_err.into();
+        assert!(matches!(back, FfiError::Platform { msg } if msg == "abc"));
+
+        let timeout = HalError::ConnectTimeout("00:bb:43:7c:ba:2b".into());
+        let ffi_timeout: FfiError = timeout.clone().into();
+        assert!(matches!(
+            &ffi_timeout,
+            FfiError::ConnectTimeout { address } if address == "00:bb:43:7c:ba:2b"
+        ));
+        let back_timeout: HalError = ffi_timeout.into();
+        assert_eq!(back_timeout, timeout);
+    }
+
+    #[test]
+    fn 小米控制通道切换降噪档位与自适应开关() {
+        use lidpop_core::driver::xiaomi_mma::{
+            encode_mma_frame, xiaomi_auth_encrypt, MmaFrame, OPCODE_AUTH_INIT, OPCODE_AUTH_VERIFY,
+            OPCODE_NOTIFY_DEVICE_CONFIG, OPCODE_SET_DEVICE_CONFIG, TYPE_DEV_REQ, TYPE_NOTIFY,
+            TYPE_RESP,
+        };
+
+        let dir = temp_dir("xiaomi-level-auto");
+        let _ = std::fs::remove_dir_all(&dir);
+        let hal = MockFfiHal::new(vec![FfiPairedDevice {
+            name: "Redmi Buds 5 Pro".into(),
+            address: "02:00:00:44:55:66".into(),
+            connected: true,
+            vendor_id: Some(0x0094),
+            product_id: Some(0x0004),
+            sdp_uuids: vec![XIAOAI_SERVICE_UUID.into()],
+        }]);
+        let listener = MockListener::new();
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            hal.clone(),
+            listener.clone(),
+        )
+        .unwrap();
+
+        // 静默建立会话并完成双向四步鉴权
+        assert!(rt
+            .refresh_native_state("02:00:00:44:55:66".into())
+            .is_none());
+        let init_req = hal.sent.lock().unwrap()[0].clone();
+        let mut seed = [0u8; 16];
+        seed.copy_from_slice(&init_req[9..25]);
+        let cb = hal.cb.lock().unwrap().clone().unwrap();
+
+        let mut p50 = vec![0x01];
+        p50.extend_from_slice(&xiaomi_auth_encrypt(&seed));
+        cb.on_data(encode_mma_frame(&MmaFrame {
+            frame_type: TYPE_RESP,
+            opcode: OPCODE_AUTH_INIT,
+            status: Some(0x00),
+            seq: 1,
+            payload: p50,
+        }));
+        let mut c50 = vec![0x01];
+        c50.extend_from_slice(&[0x55u8; 16]);
+        cb.on_data(encode_mma_frame(&MmaFrame {
+            frame_type: TYPE_DEV_REQ,
+            opcode: OPCODE_AUTH_INIT,
+            status: None,
+            seq: 10,
+            payload: c50,
+        }));
+        cb.on_data(encode_mma_frame(&MmaFrame {
+            frame_type: TYPE_DEV_REQ,
+            opcode: OPCODE_AUTH_VERIFY,
+            status: None,
+            seq: 11,
+            payload: vec![0x01, 0x00],
+        }));
+
+        // 先模拟收到 ID 11 (1, 0)（降噪均衡档）
+        cb.on_data(encode_mma_frame(&MmaFrame {
+            frame_type: TYPE_NOTIFY,
+            opcode: OPCODE_NOTIFY_DEVICE_CONFIG,
+            status: None,
+            seq: 12,
+            payload: vec![0x04, 0x00, 0x0B, 0x01, 0x00],
+        }));
+
+        // 通过 FFI 切换降噪档位（轻度 = 1）
+        hal.sent.lock().unwrap().clear();
+        rt.set_noise_level("02:00:00:44:55:66".into(), FfiAncMode::NoiseCancellation, 1)
+            .unwrap();
+        {
+            let sent = hal.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0][4], OPCODE_SET_DEVICE_CONFIG);
+            assert_eq!(&sent[0][8..13], &[0x04, 0x00, 0x0B, 0x01, 0x01]);
+        }
+
+        // 模拟耳机回传 ID 11 (1, 1)
+        cb.on_data(encode_mma_frame(&MmaFrame {
+            frame_type: TYPE_NOTIFY,
+            opcode: OPCODE_NOTIFY_DEVICE_CONFIG,
+            status: None,
+            seq: 13,
+            payload: vec![0x04, 0x00, 0x0B, 0x01, 0x01],
+        }));
+
+        // 通过 FFI 开启 auto_noise，然后模拟耳机回 0xF2 成功 ACK
+        hal.sent.lock().unwrap().clear();
+        rt.set_toggle("02:00:00:44:55:66".into(), "auto_noise".into(), true)
+            .unwrap();
+        let auto_seq = {
+            let sent = hal.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0][4], OPCODE_SET_DEVICE_CONFIG);
+            assert_eq!(&sent[0][8..12], &[0x03, 0x00, 0x25, 0x01]);
+            sent[0][7]
+        };
+        cb.on_data(encode_mma_frame(&MmaFrame {
+            frame_type: TYPE_RESP,
+            opcode: OPCODE_SET_DEVICE_CONFIG,
+            status: Some(0x00),
+            seq: auto_seq,
+            payload: vec![],
+        }));
+
+        let events = listener.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FfiEngineEvent::ControlStateChanged { address, patch }
+                if address == "02:00:00:44:55:66"
+                    && patch.noise_control.as_ref().is_some_and(|nc| {
+                        nc.mode == FfiAncMode::NoiseCancellation
+                            && nc.level == Some(1)
+                            && nc.active_toggles == vec!["auto_noise".to_string()]
+                    })
         )));
         let _ = std::fs::remove_dir_all(&dir);
     }

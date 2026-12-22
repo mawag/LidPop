@@ -16,6 +16,8 @@ pub enum HalError {
     DeviceDisconnected(String),
     #[error("Audio output endpoint not found: {0}")]
     AudioEndpointNotFound(String),
+    #[error("Classic Bluetooth connection timed out: {0}")]
+    ConnectTimeout(String),
     #[error("Channel open timed out (l2cap={is_l2cap})")]
     ChannelTimeoutBusy { is_l2cap: bool },
     #[error("Channel open failed: {0}")]
@@ -37,6 +39,21 @@ pub struct PairedDeviceInfo {
     pub connected: bool,
     pub vendor_id: Option<u16>,
     pub product_id: Option<u16>,
+    /// 系统缓存的经典蓝牙 SDP 服务 UUID（归一化为小写字符串，不触发空口查询）
+    pub sdp_uuids: Vec<String>,
+}
+
+impl PairedDeviceInfo {
+    /// 判断缓存的经典蓝牙 SDP 记录是否包含小米 RCSP / 小爱 SPP 服务 UUID
+    pub fn has_xiaomi_rcsp_sdp(&self) -> bool {
+        self.sdp_uuids.iter().any(|u| {
+            let low = u.to_ascii_lowercase();
+            low.contains("0000fd2d-")
+                || low == "0xfd2d"
+                || low.contains("00001101-0000-1000-8000-008584d01810")
+                || low.contains("df21fe2c")
+        })
+    }
 }
 
 /// 平台提供的经典蓝牙全双工通道（L2CAP 或 RFCOMM）
@@ -225,6 +242,7 @@ mod tests {
             connected: true,
             vendor_id: None,
             product_id: None,
+            sdp_uuids: vec![],
         }
     }
 

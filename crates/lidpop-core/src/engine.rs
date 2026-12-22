@@ -33,6 +33,8 @@ const DEBUG_PACKET_MIN_RSSI: i16 = -80;
 const DEBUG_GAP_LOG_MS: u64 = 3000;
 /// 单路电量从有值跳为 None 时，连续几次才真正清空（防蓝牙广播瞬态毛刺）
 const BATTERY_NONE_CONFIRM_COUNT: u8 = 3;
+/// 主广播源在此时间窗内活跃时，忽略副广播源的电量与开合盖状态（防止副耳滞后缓存回滚）
+const SECONDARY_SOURCE_FALLBACK_MS: u64 = 3000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DebouncePhase {
@@ -158,26 +160,28 @@ impl DeviceTrack {
         );
     }
 
+    fn allows_secondary_update(&self, ts: u64) -> bool {
+        self.last_primary_battery_ms
+            .map(|last| ts.saturating_sub(last) >= SECONDARY_SOURCE_FALLBACK_MS)
+            .unwrap_or(true)
+    }
+
     fn merge_adv(&mut self, info: AdvertisementInfo, ts: u64, config: &AppConfig) {
         if info.has_explicit_name || !self.has_explicit_name {
             self.state.name = info.name;
             self.has_explicit_name = info.has_explicit_name;
         }
         self.state.rssi = info.rssi;
-        if info.lid_open.is_some() {
+        let accept_primary_fields =
+            info.is_primary_battery_source || self.allows_secondary_update(ts);
+        if info.lid_open.is_some() && accept_primary_fields {
             self.state.lid_open = info.lid_open;
         }
         if info.is_primary_battery_source {
             self.merge_battery_smoothed(info.battery);
             self.last_primary_battery_ms = Some(ts);
-        } else {
-            let allow_fallback = self
-                .last_primary_battery_ms
-                .map(|last| ts.saturating_sub(last) >= 3000)
-                .unwrap_or(true);
-            if allow_fallback {
-                self.merge_battery_smoothed(info.battery);
-            }
+        } else if self.allows_secondary_update(ts) {
+            self.merge_battery_smoothed(info.battery);
         }
         if info.wear.is_some() {
             self.state.wear = info.wear;
@@ -285,8 +289,21 @@ impl ProximityEngine {
         let prev_lid = self.tracks.get(&dev_id).and_then(|t| t.last_lid_open);
         let prev_lid_counter = self.tracks.get(&dev_id).and_then(|t| t.last_lid_counter);
         let prev_seen_ms = self.tracks.get(&dev_id).map(|t| t.state.last_seen_ms);
-        let new_lid = info.lid_open;
-        let new_lid_counter = info.lid_counter;
+        let suppress_secondary_lid = self
+            .tracks
+            .get(&dev_id)
+            .map(|t| !info.is_primary_battery_source && !t.allows_secondary_update(ts))
+            .unwrap_or(false);
+        let new_lid = if suppress_secondary_lid {
+            None
+        } else {
+            info.lid_open
+        };
+        let new_lid_counter = if suppress_secondary_lid {
+            None
+        } else {
+            info.lid_counter
+        };
         let is_new_track = !self.tracks.contains_key(&dev_id);
         let absence_ms_for_log = self.effective_absence_ms();
 
@@ -752,23 +769,29 @@ mod tests {
     #[test]
     fn 小米副源不覆盖主源充电状态_防止闪烁() {
         let mut eng = ProximityEngine::with_builtins(AppConfig::default());
-        // 主源（带 0x038F）：左 90% 充电中 (da)
+        // 主源（带 0x038F）：左 90% 充电中 (da)，在盒开盖 (b[4]=0xbb)
         let mut primary = redmi_pkt(1000, "bbb8", -60);
         primary.manufacturer_data.insert(
             0x038F,
             "1601164d4edad064ccbbaa00000264817cfa000002665544".into(),
         );
+        primary.service_data.insert(
+            "0000fd2d-0000-1000-8000-00805f9b34fb".into(),
+            "01010600bb07a1b2c3d4e5f6d0da64066c5017277f800100".into(),
+        );
         eng.handle_packet(&primary);
         assert!(eng.devices()[0].battery.charging_left);
+        assert_eq!(eng.devices()[0].lid_open, Some(true));
 
-        // 500ms 后副源（不带 0x038F，只带旧缓存 5a = 未充电）到达，不能把充电状态翻回去
+        // 500ms 后副源（不带 0x038F，带旧缓存 5a=未充电、b[4]=0x90=合盖）到达，不能把充电与开盖翻回去
         let mut secondary = redmi_pkt(1500, "fe31", -60);
         secondary.service_data.insert(
             "0000fd2d-0000-1000-8000-00805f9b34fb".into(),
-            "01010600b105d4adf2057400d05a64066c5017277f800100".into(),
+            "010106009005a1b2c3d4e5f6d05a64066c5017277f800100".into(),
         );
         eng.handle_packet(&secondary);
         assert!(eng.devices()[0].battery.charging_left);
+        assert_eq!(eng.devices()[0].lid_open, Some(true));
     }
 
     #[test]

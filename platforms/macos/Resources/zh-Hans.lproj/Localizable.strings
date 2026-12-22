@@ -31,6 +31,12 @@
 "anc.off.subtitle" = "标准均衡 · 关闭降噪控制";
 "anc.nc.title" = "降噪";
 "anc.nc.subtitle" = "主动降噪 · 隔绝环境噪音";
+"anc.nc.adaptive_subtitle" = "主动降噪 · 自适应调节降噪深度";
+"anc.nc.level_subtitle" = "主动降噪 · %@降噪";
+"anc.level.mild" = "轻度";
+"anc.level.balanced" = "均衡";
+"anc.level.deep" = "深度";
+"anc.level.adaptive" = "自适应";
 "anc.transparency.title" = "通透";
 "anc.transparency.subtitle" = "通透模式 · 清晰聆听周围";
 "anc.adaptive.title" = "自适应";
@@ -198,6 +204,7 @@
 "error.need_binding" = "%@失败：未找到唯一配对设备，请点右上角「绑定」关联一次";
 "error.device_disconnected" = "%@失败：设备未连接，请先连接后再试";
 "error.audio_endpoint_not_found" = "%@失败：未找到匹配的音频输出端点，请确认设备已作为音频设备连接";
+"error.connect_timeout" = "连接超时：耳机未响应或正被其他设备占用，请确认耳机已开盖/出盒后重试";
 "error.channel_timeout_l2cap" = "等待 L2CAP 通道超时（5s），可能被系统音频服务占用";
 "error.channel_timeout_rfcomm_busy" = "通道打开超时（5s）：耳机可能正连着手机（双连会占用控制通道），请断开手机蓝牙或单连本机后重试";
 "error.native_lstm_missing" = "当前 macOS 音频端点未暴露 'lstm' 降噪控制属性，可在系统控制中心切换";
@@ -239,6 +246,8 @@
 "log.switch_output_failed" = "切输出失败(%@): %@";
 "log.noise_requested" = "已请求切换降噪(%@): %@";
 "log.noise_failed" = "降噪失败(%@): %@";
+"log.noise_level_requested" = "已请求切换降噪档位(%@): %@";
+"log.noise_level_failed" = "降噪档位切换失败(%@): %@";
 "log.preview_skipped" = "打开弹窗已跳过：当前没有已配对或附近广播的耳机设备";
 "log.config_updated" = "配置已热更新: fast=%d normal=%d";
 "log.config_save_failed" = "保存配置失败: %@";

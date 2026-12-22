@@ -67,10 +67,10 @@ struct PopupCardView: View {
         return b.chargingLeft || b.chargingRight || b.chargingCase || b.chargingSingle
     }
 
-    private var effectiveNoiseMode: FfiAncMode? {
+    private var effectiveNoiseState: FfiNoiseControlState? {
         let targetMac = pairedMatch?.address ?? device.classicMac
         let native = targetMac.flatMap { state.nativeStates[AppState.normMac($0)] }
-        return state.effectiveNoiseMode(
+        return state.effectiveNoiseControlState(
             deviceId: device.id,
             mac: targetMac,
             adv: device,
@@ -78,11 +78,12 @@ struct PopupCardView: View {
         )
     }
 
+    private var effectiveNoiseMode: FfiAncMode? {
+        effectiveNoiseState?.mode
+    }
+
     private var isCurrentDefaultOutput: Bool {
-        state.isDefaultOutput(
-            mac: pairedMatch?.address ?? device.classicMac,
-            names: [displayTitle, device.name]
-        )
+        state.isDefaultOutput(mac: pairedMatch?.address ?? device.classicMac)
     }
 
     var body: some View {
@@ -316,14 +317,17 @@ struct PopupCardView: View {
                 EmptyView()
             case .l2cap, .rfcomm, .bleGatt:
                 let modes = nc.modes.map(\.mode)
-                VStack(spacing: 5) {
+                let ncCap = nc.modes.first { $0.mode == .noiseCancellation }
+                let showNcLevels = effectiveNoiseMode == .noiseCancellation
+                    && ncCap.map { $0.level != nil || $0.subToggles.contains("auto_noise") } == true
+                let target = pairedMatch?.address ?? device.classicMac ?? device.id
+                VStack(spacing: 6) {
                     AncSegmentedControl(
                         modes: modes,
                         activeMode: effectiveNoiseMode,
                         isSwitching: isSwitchingNoise,
                         compact: false
                     ) { selected in
-                        let target = pairedMatch?.address ?? device.classicMac ?? device.id
                         state.setNoiseMode(
                             target: target,
                             label: displayTitle,
@@ -332,16 +336,55 @@ struct PopupCardView: View {
                         )
                     }
 
-                    if let mode = effectiveNoiseMode {
-                        Text(mode.subtitle)
+                    if showNcLevels, let ncCap {
+                        AncLevelControl(
+                            capability: ncCap,
+                            activeLevel: effectiveNoiseState?.level,
+                            activeToggles: effectiveNoiseState?.activeToggles ?? [],
+                            isSwitching: isSwitchingNoise,
+                            compact: false
+                        ) { level, levelTitle in
+                            state.setNoiseLevel(
+                                target: target,
+                                label: displayTitle,
+                                mode: .noiseCancellation,
+                                level: level,
+                                levelTitle: levelTitle,
+                                deviceId: device.id
+                            )
+                        } onSelectAutoNoise: {
+                            state.setAutoNoise(
+                                target: target,
+                                label: displayTitle,
+                                enabled: true,
+                                deviceId: device.id
+                            )
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
+                    if let noiseState = effectiveNoiseState {
+                        Text(noiseSubtitle(for: noiseState, capability: ncCap))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .transition(.opacity)
-                            .animation(.easeInOut(duration: 0.2), value: mode)
+                            .animation(.easeInOut(duration: 0.2), value: noiseState)
                     }
                 }
             }
         }
+    }
+
+    private func noiseSubtitle(for noiseState: FfiNoiseControlState, capability: FfiModeCapability?) -> String {
+        if noiseState.mode == .noiseCancellation {
+            if noiseState.activeToggles.contains("auto_noise") {
+                return L10n.t("anc.nc.adaptive_subtitle")
+            }
+            if let levelTitle = AncLevelHelper.titleForLevel(noiseState.level, in: capability) {
+                return L10n.f("anc.nc.level_subtitle", levelTitle)
+            }
+        }
+        return noiseState.mode.subtitle
     }
 
     // MARK: - 状态化主操作按钮
@@ -351,8 +394,11 @@ struct PopupCardView: View {
             if isCurrentDefaultOutput {
                 state.switchToBuiltInSpeaker()
             } else if effectiveConnected {
-                let hint = pairedMatch?.address ?? device.classicMac ?? device.name
-                state.switchAudioOutput(hint: hint)
+                if let mac = pairedMatch?.address ?? device.classicMac {
+                    state.switchAudioOutput(hint: mac)
+                } else {
+                    state.connectAndSwitchOutput(target: device.id, label: displayTitle)
+                }
             } else {
                 let target = pairedMatch?.address ?? device.id
                 state.connectAndSwitchOutput(target: target, label: displayTitle)

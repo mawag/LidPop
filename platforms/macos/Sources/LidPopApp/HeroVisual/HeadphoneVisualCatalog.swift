@@ -54,17 +54,25 @@ enum HeadphoneVisualCatalog {
 
     /// 精确型号表，key 为 "brand|modelId"（品牌小写，型号按核心层格式如 0x506C）
     private static let modelTable: [String: String] = [
-        "xiaomi|0x506C": xiaomiWhite.id,   // Redmi Buds 5 Pro
-        "apple|0x0E20": airPodsPro.id,     // AirPods Pro
-        "apple|0x1420": airPodsPro.id,     // AirPods Pro 2
-        "apple|0x2420": airPodsPro.id,     // AirPods Pro 2 (USB-C)
+        "xiaomi|0x506C": xiaomiWhite.id,       // Redmi Buds 5 Pro
+        "apple|0x0220": airPodsPro.id,         // AirPods 1
+        "apple|0x0F20": airPodsPro.id,         // AirPods 2
+        "apple|0x1320": airPodsPro.id,         // AirPods 3
+        "apple|0x1920": airPodsPro.id,         // AirPods 4
+        "apple|0x1B20": airPodsPro.id,         // AirPods 4 (ANC)
+        "apple|0x0E20": airPodsPro.id,         // AirPods Pro
+        "apple|0x1420": airPodsPro.id,         // AirPods Pro 2
+        "apple|0x2420": airPodsPro.id,         // AirPods Pro 2 (USB-C)
+        "apple|0x1120": airPodsPro.id,         // Beats Studio Buds
+        "apple|0x1220": airPodsPro.id,         // Beats Fit Pro
+        "apple|0x1620": airPodsPro.id,         // Beats Studio Buds+
         // 头戴式的广播里没有颜色，先按官方首发色给默认值，其他颜色在设置里手动选
         "apple|0x0A20": airPodsMaxSilver.id,   // AirPods Max
+        "apple|0x1F20": airPodsMaxMidnight.id, // AirPods Max (USB-C)
         "apple|0x1720": beatsSandstone.id,     // Beats Studio Pro
+        "apple|0x0920": beatsBlack.id,         // Beats Studio3
+        "apple|0x0C20": beatsBlack.id,         // Beats Solo Pro
     ]
-
-    /// 设备名里带这些词，说明是深色款
-    private static let darkKeywords = ["black", "midnight", "space gray", "space grey", "graphite", "黑", "午夜", "深空灰"] // i18n-ignore
 
     static func profile(id: String) -> HeadphoneVisualProfile? {
         all.first { $0.id == id }
@@ -91,23 +99,13 @@ enum HeadphoneVisualCatalog {
             return p
         }
 
-        let name = device.name.lowercased()
-
+        // 严禁按设备名称判断品牌或颜色，仅按 (brand, formFactor) 兜底
         if form == .overEarSingle {
-            let dark = Self.darkKeywords.contains { name.contains($0) }
-            if name.contains("airpods max") { return dark ? airPodsMaxMidnight : airPodsMaxSilver }
-            if brand == "apple" || name.contains("beats") || name.contains("studio pro") {
-                return dark ? beatsBlack : beatsSandstone
-            }
-            // 其他品牌的头戴式：先用没有品牌标识的曜石黑弧梁造型，换色或换款在设置里手动选
-            return beatsBlack
+            return brand == "apple" ? beatsSandstone : beatsBlack
         }
-
-        // 关键词兜底：AirPods 系列和 Beats 入耳款先用 AirPods Pro 造型，最接近
-        if brand == "apple" || name.contains("airpods") {
+        if brand == "apple" {
             return airPodsPro
         }
-        // 小米 / Redmi 和其他品牌都先用陶瓷白；黑色款由用户在设置里手动选
         return xiaomiWhite
     }
 }

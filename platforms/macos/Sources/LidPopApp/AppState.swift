@@ -767,21 +767,11 @@ final class AppState: ObservableObject {
         defaultInputName = hal.coreAudio.defaultInputDeviceName()
     }
 
-    /// 精确判断指定设备当前是否为系统默认音频输出（优先匹配蓝牙 MAC UID，其次匹配名称）
-    func isDefaultOutput(mac: String?, names: [String]) -> Bool {
-        if let mac, !mac.isEmpty {
-            let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
-            if !defaultOutputUID.isEmpty && defaultOutputUID.uppercased().contains(macDash) {
-                return true
-            }
-        }
-        guard let rawOut = defaultOutputName else { return false }
-        let currentOut = rawOut.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !currentOut.isEmpty else { return false }
-        return names.contains { name in
-            let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !n.isEmpty && currentOut.caseInsensitiveCompare(n) == .orderedSame
-        }
+    /// 精确判断指定设备当前是否为系统默认音频输出（仅匹配蓝牙 MAC UID，严禁回退名称）
+    func isDefaultOutput(mac: String?) -> Bool {
+        guard let mac, !mac.isEmpty else { return false }
+        let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
+        return !defaultOutputUID.isEmpty && defaultOutputUID.uppercased().contains(macDash)
     }
 
     /// 菜单栏外露最低电量徽章（优先当前默认输出/已连接耳机）
@@ -789,8 +779,7 @@ final class AppState: ObservableObject {
         let connected = sortedPairedDevices.filter(\.connected)
         guard !connected.isEmpty else { return nil }
         let preferred = connected.first { p in
-            let adv = matchedNearby(for: p)
-            return isDefaultOutput(mac: p.address, names: [p.name, adv?.name ?? ""])
+            isDefaultOutput(mac: p.address)
         } ?? connected.first
         guard let target = preferred else { return nil }
         let adv = matchedNearby(for: target)
@@ -852,8 +841,14 @@ final class AppState: ObservableObject {
             }
 
             let iopsChanged = Self.syncAppleBindingsFromIops(pairedList: list, runtime: rt)
+            let nearbySnapshot = rt.listDevices()
+            let xiaomiChanged = Self.syncXiaomiBindingsFromClassicMac(
+                pairedList: list,
+                nearbyList: nearbySnapshot,
+                runtime: rt
+            )
             let namesChanged = Self.syncBindingNames(pairedList: list, runtime: rt)
-            let bindingsChanged = iopsChanged || namesChanged
+            let bindingsChanged = iopsChanged || xiaomiChanged || namesChanged
 
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1061,21 +1056,9 @@ final class AppState: ObservableObject {
             let modelHex = String(format: "%04x", pid.byteSwapped)
             let deviceId = "apple:\(modelHex):\(ident.accessoryUuid)"
 
-            // 优先按 (vendorId, productId) 精确匹配；同时连多副同型号时再用名称唯一消歧
+            // 仅按 (vendorId, productId) 精确匹配；多副同型号同时在线时不按名称猜配
             let pidMatches = connectedApple.filter { $0.productId == pid }
-            let targetPaired: FfiPairedDevice?
-            if pidMatches.count == 1 {
-                targetPaired = pidMatches[0]
-            } else if pidMatches.count > 1 && !ident.name.isEmpty {
-                let wantName = ident.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let nameMatches = pidMatches.filter {
-                    $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantName
-                }
-                targetPaired = nameMatches.count == 1 ? nameMatches[0] : nil
-            } else {
-                targetPaired = nil
-            }
-            guard let paired = targetPaired else { continue }
+            guard pidMatches.count == 1, let paired = pidMatches.first else { continue }
 
             let normPairedMac = normMac(paired.address)
             let alreadyBound = currentBindings.contains {
@@ -1103,6 +1086,51 @@ final class AppState: ObservableObject {
                 LidPopLogger.info("APP", "IOPS 自动精确绑定 Apple 耳机: \(paired.name) (\(paired.address)) <-> \(deviceId)")
             } catch {
                 LidPopLogger.error("APP", "IOPS 自动绑定失败 \(paired.name): \(error.localizedDescription)")
+            }
+        }
+        return changed
+    }
+
+    /// 把携带精确经典蓝牙 MAC（如 0xFF00）的小米广播自动绑定到对应系统已配对设备，
+    /// 同步解锁「已绑定开盖直弹」与离线品牌/型号还原（并顺手清理同 MAC 下的旧 12 位指纹）
+    private nonisolated static func syncXiaomiBindingsFromClassicMac(
+        pairedList: [FfiPairedDevice],
+        nearbyList: [FfiHeadphoneState],
+        runtime: LidPopRuntime
+    ) -> Bool {
+        guard !pairedList.isEmpty, !nearbyList.isEmpty else { return false }
+        var pairedByMac: [String: FfiPairedDevice] = [:]
+        for p in pairedList {
+            pairedByMac[normMac(p.address)] = p
+        }
+        let currentBindings = runtime.listBindings()
+        var changed = false
+        for adv in nearbyList {
+            guard adv.brand.lowercased() == "xiaomi",
+                  let mac = adv.classicMac.map(normMac),
+                  let paired = pairedByMac[mac] else {
+                continue
+            }
+            let alreadyBound = currentBindings.contains {
+                $0.deviceId == adv.id && normMac($0.pairedAddress) == mac
+            }
+            if alreadyBound {
+                continue
+            }
+            let staleBindings = currentBindings.filter {
+                normMac($0.pairedAddress) == mac
+                    && $0.deviceId != adv.id
+                    && $0.deviceId.hasPrefix("xiaomi:")
+            }
+            for stale in staleBindings {
+                try? runtime.unbindDevice(deviceId: stale.deviceId)
+            }
+            do {
+                try runtime.bindDevice(deviceId: adv.id, pairedAddress: paired.address, pairedName: paired.name)
+                changed = true
+                LidPopLogger.info("APP", "classic_mac 自动精确绑定小米耳机: \(paired.name) (\(paired.address)) <-> \(adv.id)")
+            } catch {
+                LidPopLogger.error("APP", "小米自动绑定失败 \(paired.name): \(error.localizedDescription)")
             }
         }
         return changed
@@ -1210,6 +1238,7 @@ final class AppState: ObservableObject {
                     }
                     self.statusState = .noiseSwitchRequested(label, mode)
                     self.appendLog(L10n.f("log.noise_requested", label, mode.displayTitle))
+                    self.popupController.refreshHeightIfVisible()
 
                     // 对不主动推送降噪状态的设备，700ms 后补查一次原生状态
                     let rtRef = rt
@@ -1298,6 +1327,104 @@ final class AppState: ObservableObject {
         return nil
     }
 
+    /// 读取设备当前完整的降噪控制状态（包含模式、档位与激活子开关）
+    func effectiveNoiseControlState(deviceId: String?, mac: String?, adv: FfiHeadphoneState?, native: FfiStatePatch?) -> FfiNoiseControlState? {
+        guard let mode = effectiveNoiseMode(deviceId: deviceId, mac: mac, adv: adv, native: native) else {
+            return nil
+        }
+        let nativeState = native?.noiseControl.flatMap { $0.mode == mode ? $0 : nil }
+        let advState = adv?.noiseControl.flatMap { $0.mode == mode ? $0 : nil }
+        return FfiNoiseControlState(
+            mode: mode,
+            level: nativeState?.level ?? advState?.level,
+            activeToggles: nativeState?.activeToggles ?? advState?.activeToggles ?? []
+        )
+    }
+
+    /// 在后台切换具体降噪档位（例如小米 ID 11 的轻度/均衡/深度）
+    func setNoiseLevel(target: String, label: String, mode: FfiAncMode, level: UInt8, levelTitle: String, deviceId: String? = nil) {
+        guard let rt = self.runtime else { return }
+        clearPopupError()
+        let norm = Self.normMac(target)
+        pendingNoiseDevice = target
+        statusState = .switchingNoise(label)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                try rt.setNoiseLevel(deviceIdOrAddress: target, mode: mode, level: level)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.pendingNoiseDevice = nil
+                    self.clearPopupError()
+                    let existing = self.nativeStates[norm]
+                    // 先本地反映目标档位与关闭自适应子开关，避免耳机推回前视觉停留旧档位
+                    self.nativeStates[norm] = FfiStatePatch(
+                        battery: existing?.battery,
+                        noiseControl: FfiNoiseControlState(mode: mode, level: level, activeToggles: []),
+                        wear: existing?.wear,
+                        toggles: existing?.toggles
+                    )
+                    self.statusState = .noiseSwitchRequested(label, mode)
+                    self.appendLog(L10n.f("log.noise_level_requested", label, levelTitle))
+                    self.popupController.refreshHeightIfVisible()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.pendingNoiseDevice = nil
+                    let friendly = self.friendlyErrorMessage(error, action: .switchNoise)
+                    self.statusState = .error(friendly)
+                    self.showPopupError(friendly)
+                    self.appendLog(level: .error, L10n.f("log.noise_level_failed", label, error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    /// 在降噪模式下开关自适应降噪（小米走 auto_noise 子开关，不改动顶层模式）
+    func setAutoNoise(target: String, label: String, enabled: Bool, deviceId: String? = nil) {
+        guard let rt = self.runtime else { return }
+        clearPopupError()
+        let norm = Self.normMac(target)
+        let adaptiveTitle = L10n.t("anc.level.adaptive")
+        pendingNoiseDevice = target
+        statusState = .switchingNoise(label)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                try rt.setToggle(deviceIdOrAddress: target, key: "auto_noise", enabled: enabled)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.pendingNoiseDevice = nil
+                    self.clearPopupError()
+                    let existing = self.nativeStates[norm]
+                    let prev = existing?.noiseControl
+                    let activeToggles = enabled ? ["auto_noise"] : []
+                    self.nativeStates[norm] = FfiStatePatch(
+                        battery: existing?.battery,
+                        noiseControl: FfiNoiseControlState(
+                            mode: .noiseCancellation,
+                            level: prev?.level,
+                            activeToggles: activeToggles
+                        ),
+                        wear: existing?.wear,
+                        toggles: existing?.toggles
+                    )
+                    self.statusState = .noiseSwitchRequested(label, .noiseCancellation)
+                    self.appendLog(L10n.f("log.noise_level_requested", label, adaptiveTitle))
+                    self.popupController.refreshHeightIfVisible()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.pendingNoiseDevice = nil
+                    let friendly = self.friendlyErrorMessage(error, action: .switchNoise)
+                    self.statusState = .error(friendly)
+                    self.showPopupError(friendly)
+                    self.appendLog(level: .error, L10n.f("log.noise_level_failed", label, error.localizedDescription))
+                }
+            }
+        }
+    }
+
     func openSettingsForBinding(nearbyDeviceId: String) {
         preferredSettingsTab = 1
         preselectedNearbyIdForBinding = nearbyDeviceId
@@ -1330,6 +1457,8 @@ final class AppState: ObservableObject {
                 return L10n.f("error.device_disconnected", actionTitle)
             case .AudioEndpointNotFound:
                 return L10n.f("error.audio_endpoint_not_found", actionTitle)
+            case .ConnectTimeout:
+                return L10n.t("error.connect_timeout")
             case .ChannelTimeoutBusy(let isL2cap):
                 return isL2cap
                     ? L10n.t("error.channel_timeout_l2cap")
@@ -1376,21 +1505,21 @@ final class AppState: ObservableObject {
         let norm = Self.normMac(paired.address)
         let native = nativeStates[norm]
         let appleSpec = AppleProductSpec.resolve(paired: paired)
-        let boundId = adv?.id ?? bindings.first(where: { Self.normMac($0.pairedAddress) == norm })?.deviceId
-        let low = paired.name.lowercased()
+        let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
+        let boundId = adv?.id ?? binding?.deviceId
 
         let brand: String
         if let advBrand = adv?.brand {
             brand = advBrand
-        } else if Self.isApplePaired(paired) || low.contains("airpods") || low.contains("beats") {
+        } else if Self.isApplePaired(paired, binding: binding) {
             brand = "apple"
-        } else if low.contains("xiaomi") || low.contains("redmi") {
+        } else if Self.isXiaomiPaired(paired, binding: binding) {
             brand = "xiaomi"
         } else {
             brand = "unknown"
         }
 
-        let modelId = appleSpec?.modelId ?? adv?.modelId
+        let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
         let battery = displayBattery(for: paired, adv: adv) ?? FfiBatteryInfo(
             left: nil,
             right: nil,
@@ -1403,7 +1532,7 @@ final class AppState: ObservableObject {
         )
         let wear = displayWear(for: paired, adv: adv)
         let overEar = isOverEar(for: paired, adv: adv, battery: battery)
-        let currentMode = effectiveNoiseMode(
+        let currentNoise = effectiveNoiseControlState(
             deviceId: boundId,
             mac: paired.address,
             adv: adv,
@@ -1413,16 +1542,16 @@ final class AppState: ObservableObject {
         let supportedModes = ancModes(for: paired, adv: adv, native: native)
         let noiseCap: FfiNoiseControlCapability? = supportedModes.isEmpty
             ? nil
-            : FfiNoiseControlCapability(modes: supportedModes.map {
-                FfiModeCapability(mode: $0, level: nil, subToggles: [])
+            : FfiNoiseControlCapability(modes: supportedModes.map { mode in
+                ancModeCapability(for: paired, adv: adv, mode: mode)
             })
 
         let controlTransport: FfiTransportKind
-        if let advTransport = adv?.capabilities.controlTransport, advTransport != .none {
-            controlTransport = advTransport
+        if let adv {
+            controlTransport = adv.capabilities.controlTransport
         } else if brand == "apple" {
             controlTransport = .l2cap(psm: 0x1001)
-        } else if brand == "xiaomi" {
+        } else if Self.isXiaomiPaired(paired, binding: binding) {
             controlTransport = .rfcomm(serviceUuid: "0000fd2d-0000-1000-8000-00805f9b34fb", fallbackChannel: 24)
         } else {
             controlTransport = .none
@@ -1447,7 +1576,7 @@ final class AppState: ObservableObject {
             lidOpen: adv?.lidOpen ?? true,
             battery: battery,
             wear: wear,
-            noiseControl: currentMode.map { FfiNoiseControlState(mode: $0, level: nil, activeToggles: []) },
+            noiseControl: currentNoise,
             toggles: adv?.toggles ?? [],
             capabilities: FfiDeviceCapabilities(
                 formFactor: overEar ? .overEarSingle : .twsWithCase,
@@ -1535,8 +1664,8 @@ final class AppState: ObservableObject {
     /// 注意：此处不可调用 `matchedPaired` 避免循环递归
     var sortedPairedDevices: [FfiPairedDevice] {
         pairedDevices.sorted { a, b in
-            let aOut = a.connected && isDefaultOutput(mac: a.address, names: [a.name])
-            let bOut = b.connected && isDefaultOutput(mac: b.address, names: [b.name])
+            let aOut = a.connected && isDefaultOutput(mac: a.address)
+            let bOut = b.connected && isDefaultOutput(mac: b.address)
             if aOut != bOut {
                 return aOut && !bOut
             }
@@ -1552,8 +1681,69 @@ final class AppState: ObservableObject {
         }
     }
 
-    nonisolated static func isApplePaired(_ paired: FfiPairedDevice) -> Bool {
-        paired.vendorId == 0x004C
+    nonisolated static func isApplePaired(_ paired: FfiPairedDevice, binding: FfiDeviceBinding? = nil) -> Bool {
+        if paired.vendorId == 0x004C {
+            return true
+        }
+        return binding?.deviceId.lowercased().hasPrefix("apple:") == true
+    }
+
+    /// 隔离 4 套非通用子方言机型（JLS18 / JieLi Anbei / OneMore Air2s / ZiMi 老款 / JieLi AI2000）
+    nonisolated static func isXiaomiNonGenericDialect(vid: UInt16, pid: UInt16) -> Bool {
+        switch (vid, pid) {
+        case (0x2717, 0x34BC), (0x2717, 0x34BF),
+             (0x2717, 0x501A), (0x2717, 0x501C), (0x2717, 0x5020),
+             (0x5A4D, 0xAC01), (0x5A4D, 0xBA02...0xBA04), (0x5A4D, 0xEA01...0xEA03),
+             (0x05D6, 0x2104):
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated static func isXiaomiStandardRcsp(vid: UInt16, pid: UInt16) -> Bool {
+        (vid == 0x2717 && !isXiaomiNonGenericDialect(vid: vid, pid: pid))
+            || (vid == 0x5A4D && (0xEA0E...0xEA10).contains(pid))
+    }
+
+    /// 严格按绑定指纹、标准 RCSP VID/PID 与缓存 SDP UUID 判定小米设备（严禁依赖设备 name）
+    nonisolated static func isXiaomiPaired(_ paired: FfiPairedDevice, binding: FfiDeviceBinding? = nil) -> Bool {
+        if let devId = binding?.deviceId.lowercased(), devId.hasPrefix("xiaomi:") {
+            let parts = devId.split(separator: ":")
+            if parts.count >= 3,
+               let vid = UInt16(parts[1], radix: 16),
+               let pid = UInt16(parts[2], radix: 16) {
+                return isXiaomiStandardRcsp(vid: vid, pid: pid)
+            }
+            return true
+        }
+        if let vid = paired.vendorId, let pid = paired.productId {
+            if isXiaomiNonGenericDialect(vid: vid, pid: pid) {
+                return false
+            }
+            if isXiaomiStandardRcsp(vid: vid, pid: pid) {
+                return true
+            }
+        }
+        return paired.sdpUuids.contains { u in
+            let low = u.lowercased()
+            return low.contains("0000fd2d-")
+                || low == "0xfd2d"
+                || low.contains("00001101-0000-1000-8000-008584d01810")
+                || low.contains("df21fe2c")
+        }
+    }
+
+    nonisolated static func parseModelId(fromDeviceId deviceId: String?) -> String? {
+        guard let devId = deviceId?.lowercased() else { return nil }
+        let parts = devId.split(separator: ":")
+        if parts.first == "apple", parts.count >= 2, let m = UInt16(parts[1], radix: 16) {
+            return String(format: "0x%04X", m)
+        }
+        if parts.first == "xiaomi", parts.count >= 3, let pid = UInt16(parts[2], radix: 16) {
+            return String(format: "0x%04X", pid)
+        }
+        return nil
     }
 
     private func hasNearbyMatch(for paired: FfiPairedDevice) -> Bool {
@@ -1565,59 +1755,30 @@ final class AppState: ObservableObject {
            nearbyDevices.contains(where: { $0.id == binding.deviceId }) {
             return true
         }
-        // Apple 广播不含 MAC，不再靠名字盲猜附近同型号耳机
-        if Self.isApplePaired(paired) {
-            return false
-        }
-        let pname = paired.name.lowercased()
-        return nearbyDevices.contains { dev in
-            Self.nameLikelyMatches(paired: paired, pairedLowerName: pname, nearby: dev)
-        }
-    }
-
-    /// 已配对设备与附近广播按名字兜底匹配（仅用于非 Apple 设备的未绑定广播兜底）
-    nonisolated static func nameLikelyMatches(
-        paired: FfiPairedDevice,
-        pairedLowerName pname: String,
-        nearby dev: FfiHeadphoneState
-    ) -> Bool {
-        if appleModelMismatch(paired: paired, nearby: dev) {
-            return false
-        }
-        let dname = dev.name.lowercased()
-        return dname == pname || pname.contains(dname) || dname.contains(pname)
-    }
-
-    /// Apple 经典蓝牙 productId（如 AirPods 2 的 0x200F）与 BLE 广播型号（0x0F20）高低字节互换，
-    /// 两边都有型号且对不上时判为不是同一台；任一侧缺型号时不做判断（与 Rust 侧 apple_model_mismatch 一致）
-    nonisolated static func appleModelMismatch(paired: FfiPairedDevice, nearby dev: FfiHeadphoneState) -> Bool {
-        guard dev.brand == "apple",
-              paired.vendorId == 0x004C,
-              let pid = paired.productId, (pid >> 8) == 0x20,
-              let raw = dev.modelId else {
-            return false
-        }
-        let hex = raw.hasPrefix("0x") || raw.hasPrefix("0X") ? String(raw.dropFirst(2)) : raw
-        guard let model = UInt16(hex, radix: 16) else { return false }
-        return model != pid.byteSwapped
+        // 严禁按名称匹配附近广播
+        return false
     }
 
     /// 设备卡片、菜单栏徽章与已连接弹窗展示的电量。
-    /// 系统原生数据永远优先于 BLE 广播；仅当原生缺失某分项（如双耳在耳时的盒电量）时，才从精确匹配的广播补齐。
+    /// 系统原生/控制通道数据永远优先于 BLE 广播；仅对无原生充电位的 Apple 借用精确匹配广播的充电位，
+    /// 小米等自带 0x0E 实时充电位的设备直接保留控制通道值，避免滞后广播把闪电图标刷掉。
     func displayBattery(for paired: FfiPairedDevice, adv: FfiHeadphoneState?) -> FfiBatteryInfo? {
-        let native = nativeStates[Self.normMac(paired.address)]?.battery
+        let norm = Self.normMac(paired.address)
+        let native = nativeStates[norm]?.battery
         let advBat = adv?.battery
         if paired.connected, let native {
             guard let advBat else { return native }
+            let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
+            let useAdvChargingForNative = Self.isApplePaired(paired, binding: binding)
             return FfiBatteryInfo(
                 left: native.left ?? advBat.left,
                 right: native.right ?? advBat.right,
                 caseBox: native.caseBox ?? advBat.caseBox,
                 single: native.single ?? advBat.single,
-                chargingLeft: advBat.chargingLeft,
-                chargingRight: advBat.chargingRight,
-                chargingCase: advBat.chargingCase,
-                chargingSingle: advBat.chargingSingle
+                chargingLeft: (native.left == nil || useAdvChargingForNative) ? advBat.chargingLeft : native.chargingLeft,
+                chargingRight: (native.right == nil || useAdvChargingForNative) ? advBat.chargingRight : native.chargingRight,
+                chargingCase: (native.caseBox == nil || useAdvChargingForNative) ? advBat.chargingCase : native.chargingCase,
+                chargingSingle: (native.single == nil || useAdvChargingForNative) ? advBat.chargingSingle : native.chargingSingle
             )
         }
         return native ?? advBat
@@ -1629,7 +1790,9 @@ final class AppState: ObservableObject {
         return nativeStates[Self.normMac(paired.address)]?.wear ?? adv?.wear
     }
 
-    /// 解析已配对设备支持的降噪模式：Apple 已知 productId 为最高真源，其次广播能力、原生实测，最后非 Apple 关键词兜底
+    /// 解析已配对设备支持的降噪模式（严禁依赖设备 name）：
+    /// Apple 已知 productId -> 广播能力 -> Apple 原生 'lstm' -> 小米绑定/SDP/VID-PID
+    /// 注意：只有 Apple 将自适应作为第 4 个顶层模式；小米的自适应属于「降噪」模式内的档位/子开关。
     func ancModes(for paired: FfiPairedDevice, adv: FfiHeadphoneState?, native: FfiStatePatch?) -> [FfiAncMode] {
         if let specModes = AppleProductSpec.resolve(paired: paired)?.ancModes {
             if specModes.isEmpty {
@@ -1641,25 +1804,47 @@ final class AppState: ObservableObject {
             }
             return modes
         }
+        let norm = Self.normMac(paired.address)
+        let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
         if let caps = adv?.capabilities.noiseControl {
-            return caps.modes.map(\.mode)
+            var modes = caps.modes.map(\.mode)
+            if Self.isApplePaired(paired, binding: binding),
+               native?.noiseControl?.mode == .adaptive,
+               !modes.contains(.adaptive) {
+                modes.append(.adaptive)
+            }
+            return modes
         }
-        if paired.connected, paired.vendorId == 0x004C, native?.noiseControl != nil {
+        if paired.connected, Self.isApplePaired(paired, binding: binding), native?.noiseControl != nil {
             if native?.noiseControl?.mode == .adaptive {
                 return [.off, .noiseCancellation, .transparency, .adaptive]
             }
             return [.off, .noiseCancellation, .transparency]
         }
-        if !Self.isApplePaired(paired) {
-            let low = paired.name.lowercased()
-            if low.contains("redmi") || low.contains("xiaomi") || low.contains("buds") {
-                return [.off, .noiseCancellation, .transparency]
-            }
+        if Self.isXiaomiPaired(paired, binding: binding) {
+            return [.off, .noiseCancellation, .transparency]
         }
         return []
     }
 
-    /// 判断已配对设备是否为头戴式（优先依据 Apple productId，其次广播形态、单电量特征与名字关键词）
+    /// 获取指定模式的能力定义（保留档位列表与子开关；小米离线或暂无广播时兜底与 Rust 驱动一致）
+    func ancModeCapability(for paired: FfiPairedDevice, adv: FfiHeadphoneState?, mode: FfiAncMode) -> FfiModeCapability {
+        if let matched = adv?.capabilities.noiseControl?.modes.first(where: { $0.mode == mode }) {
+            return matched
+        }
+        let norm = Self.normMac(paired.address)
+        let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
+        if mode == .noiseCancellation, Self.isXiaomiPaired(paired, binding: binding) {
+            return FfiModeCapability(
+                mode: .noiseCancellation,
+                level: .discrete(labels: ["balanced", "mild", "deep"]),
+                subToggles: ["auto_noise"]
+            )
+        }
+        return FfiModeCapability(mode: mode, level: nil, subToggles: [])
+    }
+
+    /// 判断已配对设备是否为头戴式（仅依据 Apple productId、广播形态与单电量特征，严禁依赖设备 name）
     func isOverEar(for paired: FfiPairedDevice, adv: FfiHeadphoneState?, battery: FfiBatteryInfo?) -> Bool {
         if let spec = AppleProductSpec.resolve(paired: paired) {
             return spec.formFactor == .overEarSingle
@@ -1670,12 +1855,7 @@ final class AppState: ObservableObject {
         if let battery, battery.single != nil, battery.left == nil, battery.right == nil {
             return true
         }
-        let low = paired.name.lowercased()
-        return low.contains("airpods max")
-            || low.contains("beats studio")
-            || low.contains("beats solo")
-            || low.contains("studio pro")
-            || low.contains("headphone")
+        return false
     }
 
     /// 附近广播按 RSSI 从强到弱排序
@@ -1683,8 +1863,7 @@ final class AppState: ObservableObject {
         nearbyDevices.sorted { ($0.rssi ?? -127) > ($1.rssi ?? -127) }
     }
 
-    /// 把已配对设备和附近广播里的同一台设备对上：
-    /// 优先级：classicMac 精确匹配 -> bindings 手动绑定 ->（仅非 Apple 设备）设备名称互含
+    /// 把已配对设备和附近广播里的同一台设备精确对上：仅认 classicMac 与 bindings
     func matchedNearby(for paired: FfiPairedDevice) -> FfiHeadphoneState? {
         let wantMac = Self.normMac(paired.address)
         if let byMac = nearbyDevices.first(where: {
@@ -1697,17 +1876,10 @@ final class AppState: ObservableObject {
         }), let byBind = nearbyDevices.first(where: { $0.id == binding.deviceId }) {
             return byBind
         }
-        // Apple 广播不含 MAC，取消按名字在附近同型号里盲猜
-        if Self.isApplePaired(paired) {
-            return nil
-        }
-        let pname = paired.name.lowercased()
-        return sortedNearbyDevices.first { dev in
-            Self.nameLikelyMatches(paired: paired, pairedLowerName: pname, nearby: dev)
-        }
+        return nil
     }
 
-    /// 反向把附近广播设备关联到系统已配对设备（支持改名耳机绑定后展示真实名字）
+    /// 反向把附近广播设备精确关联到系统已配对设备：仅认 classicMac 与 bindings
     func matchedPaired(for nearby: FfiHeadphoneState) -> FfiPairedDevice? {
         if let mac = nearby.classicMac.map(Self.normMac) {
             if let byMac = pairedDevices.first(where: {
@@ -1724,25 +1896,20 @@ final class AppState: ObservableObject {
                 return byBind
             }
         }
-        // Apple 广播不含 MAC，未绑定时不靠名字猜成已配对设备
-        if nearby.brand.lowercased() == "apple" {
-            return nil
-        }
-        return sortedPairedDevices.first { paired in
-            Self.nameLikelyMatches(paired: paired, pairedLowerName: paired.name.lowercased(), nearby: nearby)
-        }
+        return nil
     }
 
     private func handleEngineEvent(_ event: FfiEngineEvent) {
         switch event {
         case .popupTriggered(let device):
             upsertDevice(device)
-            // 办公室防误弹：Apple 广播只对已绑定到本机配对设备的耳机自动弹窗，陌生同型号直接拦截
+            // 办公室防误弹：Apple 与 Xiaomi 广播均只对精确匹配到本机已配对设备的耳机自动弹窗
             let matched = matchedPaired(for: device)
             let label = matched.map { displayPairedName($0) } ?? displayName(for: device)
-            if device.brand.lowercased() == "apple" && matched == nil {
+            let brandLow = device.brand.lowercased()
+            if (brandLow == "apple" || brandLow == "xiaomi") && matched == nil {
                 runtime?.dismissPopup(deviceId: device.id, reason: .userClosed)
-                LidPopLogger.debug("APP", "拦截未绑定 Apple 广播自动弹窗: \(label) (\(device.id))")
+                LidPopLogger.debug("APP", "拦截未绑定 \(device.brand) 广播自动弹窗: \(label) (\(device.id))")
                 return
             }
             if ignoredDeviceIds.contains(device.id) {
@@ -1799,6 +1966,9 @@ final class AppState: ObservableObject {
                 }
             }
             popupController.update(device: device, state: self)
+            if device.noiseControl != nil {
+                popupController.refreshHeightIfVisible()
+            }
         case .popupDismissed(let deviceId, let reason):
             // 鼠标正在悬停或悬停后剩余倒计时未走完时，忽略 Rust 引擎侧的自动超时关闭
             if reason == .timeout && popupController.shouldDeferTimeoutDismiss(for: deviceId) {
@@ -1912,6 +2082,7 @@ final class AppState: ObservableObject {
             let label = paired.map { displayPairedName($0) } ?? adv.map { displayName(for: $0) } ?? address
             appendLog(L10n.f("log.noise_synced", label, actualMode.displayTitle))
         }
+        popupController.refreshHeightIfVisible()
     }
 
     private func upsertDevice(_ device: FfiHeadphoneState) {
@@ -1922,6 +2093,9 @@ final class AppState: ObservableObject {
             if old.connection != .connected && device.connection == .connected {
                 refreshPaired()
             }
+            if old.classicMac != device.classicMac {
+                autoBindXiaomiIfMatched(device)
+            }
             if old.battery != device.battery {
                 LidPopLogger.debug("BLE", "电量更新: \(label) left=\(device.battery.left.map(String.init) ?? "-") right=\(device.battery.right.map(String.init) ?? "-") case=\(device.battery.caseBox.map(String.init) ?? "-") single=\(device.battery.single.map(String.init) ?? "-")")
             }
@@ -1930,11 +2104,30 @@ final class AppState: ObservableObject {
             }
         } else {
             nearbyDevices.append(device)
+            autoBindXiaomiIfMatched(device)
             if device.connection == .connected {
                 refreshPaired()
             }
             LidPopLogger.debug("BLE", "发现设备: \(label) id=\(device.id) rssi=\(device.rssi.map(String.init) ?? "-") mac=\(device.classicMac ?? "-")")
         }
+    }
+
+    /// 收到带 classicMac 的小米广播时立即同步持久化绑定，解锁开盖直弹与离线品牌/型号还原
+    private func autoBindXiaomiIfMatched(_ device: FfiHeadphoneState) {
+        guard device.brand.lowercased() == "xiaomi",
+              let mac = device.classicMac.map(Self.normMac),
+              let paired = pairedDevices.first(where: { Self.normMac($0.address) == mac }),
+              let rt = self.runtime else {
+            return
+        }
+        let alreadyBound = bindings.contains {
+            $0.deviceId == device.id && Self.normMac($0.pairedAddress) == mac
+        }
+        guard !alreadyBound else { return }
+        for stale in bindings where Self.normMac(stale.pairedAddress) == mac && stale.deviceId != device.id && stale.deviceId.hasPrefix("xiaomi:") {
+            try? rt.unbindDevice(deviceId: stale.deviceId)
+        }
+        bindDevice(deviceId: device.id, pairedAddress: paired.address, pairedName: paired.name)
     }
 
     private func appendLog(level: LidPopLogLevel = .info, kind: AppLogKind? = nil, _ text: String) {

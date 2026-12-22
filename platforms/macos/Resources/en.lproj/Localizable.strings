@@ -31,6 +31,12 @@
 "anc.off.subtitle" = "Balanced · Noise control off";
 "anc.nc.title" = "ANC";
 "anc.nc.subtitle" = "Active Noise Cancellation · Blocks ambient noise";
+"anc.nc.adaptive_subtitle" = "Active Noise Cancellation · Adaptive depth";
+"anc.nc.level_subtitle" = "Active Noise Cancellation · %@";
+"anc.level.mild" = "Light";
+"anc.level.balanced" = "Balanced";
+"anc.level.deep" = "Deep";
+"anc.level.adaptive" = "Adaptive";
 "anc.transparency.title" = "Transparent";
 "anc.transparency.subtitle" = "Transparency · Hear surroundings clearly";
 "anc.adaptive.title" = "Adaptive";
@@ -198,6 +204,7 @@
 "error.need_binding" = "%@ failed: no unique paired device matched. Click Bind in the top-right to link it once.";
 "error.device_disconnected" = "%@ failed: the headphone is not connected. Connect it first.";
 "error.audio_endpoint_not_found" = "%@ failed: audio output endpoint not found. Make sure the headphone is connected for audio.";
+"error.connect_timeout" = "Connection timed out: the headphone didn't respond or is busy with another device. Make sure it's awake and try again.";
 "error.channel_timeout_l2cap" = "L2CAP channel timed out (5s); it may be held by macOS audio services.";
 "error.channel_timeout_rfcomm_busy" = "Control channel timed out (5s): the headphone may be connected to a phone (multipoint locks the control channel). Disconnect from the phone or retry on Mac only.";
 "error.native_lstm_missing" = "macOS audio endpoint did not expose 'lstm' control; switch from Control Center instead.";
@@ -239,6 +246,8 @@
 "log.switch_output_failed" = "Switch output failed (%@): %@";
 "log.noise_requested" = "Requested noise control (%@): %@";
 "log.noise_failed" = "Noise control failed (%@): %@";
+"log.noise_level_requested" = "Requested noise level (%@): %@";
+"log.noise_level_failed" = "Noise level switch failed (%@): %@";
 "log.preview_skipped" = "Popup skipped: no paired or nearby headphones found";
 "log.config_updated" = "Config hot-reloaded: fast=%d normal=%d";
 "log.config_save_failed" = "Failed to save config: %@";

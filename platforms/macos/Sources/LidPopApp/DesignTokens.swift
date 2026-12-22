@@ -191,6 +191,138 @@ struct AncSegmentedControl: View {
     }
 }
 
+/// 将协议档位标签（balanced / mild / deep）转换为本地化文案
+enum AncLevelHelper {
+    static func localizedTitle(for label: String) -> String {
+        switch label {
+        case "mild": return L10n.t("anc.level.mild")
+        case "balanced": return L10n.t("anc.level.balanced")
+        case "deep": return L10n.t("anc.level.deep")
+        default: return label
+        }
+    }
+
+    /// 按「轻度 / 均衡 / 深度」的直观强弱顺序排列档位，同时保留协议索引（level 值）
+    static func orderedDiscreteLevels(from labels: [String]) -> [(level: UInt8, label: String, title: String)] {
+        let sortWeight: [String: Int] = ["mild": 0, "balanced": 1, "deep": 2]
+        return labels.enumerated()
+            .map { (level: UInt8($0.offset), label: $0.element, title: localizedTitle(for: $0.element)) }
+            .sorted { a, b in
+                let wa = sortWeight[a.label] ?? (10 + Int(a.level))
+                let wb = sortWeight[b.label] ?? (10 + Int(b.level))
+                return wa < wb
+            }
+    }
+
+    static func titleForLevel(_ level: UInt8?, in capability: FfiModeCapability?) -> String? {
+        guard let level,
+              case .discrete(let labels) = capability?.level,
+              Int(level) < labels.count else {
+            return nil
+        }
+        return localizedTitle(for: labels[Int(level)])
+    }
+}
+
+/// 降噪模式下的档位与自适应子选项切换条（仅依据 ModeCapability 渲染，不包含品牌分支）
+struct AncLevelControl: View {
+    let capability: FfiModeCapability
+    let activeLevel: UInt8?
+    let activeToggles: [String]
+    let isSwitching: Bool
+    var compact: Bool = false
+    let onSelectLevel: (UInt8, String) -> Void
+    let onSelectAutoNoise: () -> Void
+
+    private var discreteLevels: [(level: UInt8, label: String, title: String)] {
+        guard case .discrete(let labels) = capability.level else { return [] }
+        return AncLevelHelper.orderedDiscreteLevels(from: labels)
+    }
+
+    private var hasAutoNoise: Bool {
+        capability.subToggles.contains("auto_noise")
+    }
+
+    private var isAutoSelected: Bool {
+        activeToggles.contains("auto_noise")
+    }
+
+    var body: some View {
+        if !discreteLevels.isEmpty || hasAutoNoise {
+            HStack(spacing: compact ? 4 : 5) {
+                ForEach(discreteLevels, id: \.level) { item in
+                    let isSelected = !isAutoSelected && activeLevel == item.level
+                    Button {
+                        onSelectLevel(item.level, item.title)
+                    } label: {
+                        Text(item.title)
+                            .font(.system(size: compact ? 10.5 : 11, weight: isSelected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, compact ? 4 : 5)
+                            .foregroundStyle(isSelected ? LidPopPalette.ancIndigo : Color.secondary)
+                            .background {
+                                if isSelected {
+                                    Capsule(style: .continuous)
+                                        .fill(LidPopPalette.ancIndigo.opacity(0.14))
+                                        .overlay(
+                                            Capsule(style: .continuous)
+                                                .strokeBorder(LidPopPalette.ancIndigo.opacity(0.32), lineWidth: 0.6)
+                                        )
+                                } else {
+                                    Capsule(style: .continuous)
+                                        .fill(Color.primary.opacity(0.045))
+                                }
+                            }
+                            .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSwitching)
+                }
+
+                if hasAutoNoise {
+                    let adaptiveTitle = L10n.t("anc.level.adaptive")
+                    Button {
+                        onSelectAutoNoise()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: compact ? 9 : 9.5, weight: .medium))
+                            Text(adaptiveTitle)
+                                .font(.system(size: compact ? 10.5 : 11, weight: isAutoSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, compact ? 4 : 5)
+                        .foregroundStyle(isAutoSelected ? LidPopPalette.adaptiveBlue : Color.secondary)
+                        .background {
+                            if isAutoSelected {
+                                Capsule(style: .continuous)
+                                    .fill(LidPopPalette.adaptiveBlue.opacity(0.15))
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(LidPopPalette.adaptiveBlue.opacity(0.35), lineWidth: 0.6)
+                                    )
+                            } else {
+                                Capsule(style: .continuous)
+                                    .fill(Color.primary.opacity(0.045))
+                            }
+                        }
+                        .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSwitching)
+                }
+            }
+            .animation(LidPopMotion.springSnappy, value: isAutoSelected)
+            .animation(LidPopMotion.springSnappy, value: activeLevel)
+            .modifier(FocusRingHiddenModifier())
+        }
+    }
+}
+
 /// 隐藏 macOS 按钮自动获得的系统蓝色焦点框（macOS 14+ 原生禁用）
 struct FocusRingHiddenModifier: ViewModifier {
     func body(content: Content) -> some View {

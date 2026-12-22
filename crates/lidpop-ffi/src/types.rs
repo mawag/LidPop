@@ -22,6 +22,8 @@ pub enum FfiError {
     DeviceDisconnected { address: String },
     #[error("Audio output endpoint not found: {hint}")]
     AudioEndpointNotFound { hint: String },
+    #[error("Classic Bluetooth connection timed out: {address}")]
+    ConnectTimeout { address: String },
     #[error("Channel open timed out (l2cap={is_l2cap})")]
     ChannelTimeoutBusy { is_l2cap: bool },
     #[error("Channel open failed: {msg}")]
@@ -43,12 +45,12 @@ impl From<HalError> for FfiError {
             HalError::DeviceNotFound(m) => Self::DeviceNotFound { msg: m },
             HalError::DeviceDisconnected(address) => Self::DeviceDisconnected { address },
             HalError::AudioEndpointNotFound(hint) => Self::AudioEndpointNotFound { hint },
+            HalError::ConnectTimeout(address) => Self::ConnectTimeout { address },
             HalError::ChannelTimeoutBusy { is_l2cap } => Self::ChannelTimeoutBusy { is_l2cap },
             HalError::ChannelOpenFailed(m) => Self::ChannelOpenFailed { msg: m },
             HalError::NativeControlUnavailable(reason) => Self::NativeControlUnavailable { reason },
-            HalError::ChannelClosed | HalError::Platform(_) => {
-                Self::Platform { msg: e.to_string() }
-            }
+            HalError::ChannelClosed => Self::Platform { msg: e.to_string() },
+            HalError::Platform(msg) => Self::Platform { msg },
         }
     }
 }
@@ -61,11 +63,13 @@ impl From<FfiError> for HalError {
             FfiError::DeviceNotPaired { name } => HalError::DeviceNotFound(name),
             FfiError::DeviceDisconnected { address } => HalError::DeviceDisconnected(address),
             FfiError::AudioEndpointNotFound { hint } => HalError::AudioEndpointNotFound(hint),
+            FfiError::ConnectTimeout { address } => HalError::ConnectTimeout(address),
             FfiError::ChannelTimeoutBusy { is_l2cap } => HalError::ChannelTimeoutBusy { is_l2cap },
             FfiError::ChannelOpenFailed { msg } => HalError::ChannelOpenFailed(msg),
             FfiError::NativeControlUnavailable { reason } => {
                 HalError::NativeControlUnavailable(reason)
             }
+            FfiError::Platform { msg } => HalError::Platform(msg),
             other => HalError::Platform(other.to_string()),
         }
     }
@@ -616,6 +620,7 @@ pub struct FfiPairedDevice {
     pub connected: bool,
     pub vendor_id: Option<u16>,
     pub product_id: Option<u16>,
+    pub sdp_uuids: Vec<String>,
 }
 
 impl From<PairedDeviceInfo> for FfiPairedDevice {
@@ -626,6 +631,7 @@ impl From<PairedDeviceInfo> for FfiPairedDevice {
             connected: v.connected,
             vendor_id: v.vendor_id,
             product_id: v.product_id,
+            sdp_uuids: v.sdp_uuids,
         }
     }
 }
@@ -638,6 +644,7 @@ impl From<FfiPairedDevice> for PairedDeviceInfo {
             connected: v.connected,
             vendor_id: v.vendor_id,
             product_id: v.product_id,
+            sdp_uuids: v.sdp_uuids,
         }
     }
 }
