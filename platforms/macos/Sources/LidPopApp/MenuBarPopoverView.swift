@@ -168,6 +168,14 @@ struct MenuBarPopoverView: View {
                 .help(state.canPreviewPopup ? L10n.t("menubar.footer.open_popup.help") : L10n.t("menubar.footer.open_popup.disabled_help"))
 
                 Button {
+                    state.openBatteryAnalytics()
+                } label: {
+                    Label(L10n.t("menubar.footer.battery"), systemImage: "chart.xyaxis.line")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.plain)
+
+                Button {
                     state.openSettings()
                 } label: {
                     Label(L10n.t("menubar.footer.settings"), systemImage: "slider.horizontal.3")
@@ -391,6 +399,38 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
+                if let summary = state.batterySummaries[AppState.normMac(paired.address)],
+                   let estHours = summary.primaryEstimatedHours {
+                    Button {
+                        state.openBatteryAnalytics(mac: paired.address)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "battery.100")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(LidPopPalette.batteryGreen)
+                            if let sev = summary.balanceSeverity {
+                                Text(L10n.f("menubar.card.battery_summary_tws", estHours, BatteryTextHelper.balanceTitle(sev)))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else {
+                                Text(L10n.f("menubar.card.battery_summary_single", estHours))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 HStack(spacing: 7) {
                     Button {
                         if isOut {
@@ -451,6 +491,17 @@ struct MenuBarPopoverView: View {
                     }
                     .buttonStyle(.plain)
                     .help(L10n.t("menubar.card.preview_popup.help"))
+
+                    Button {
+                        state.openBatteryAnalytics(mac: paired.address)
+                    } label: {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.system(size: 11))
+                            .padding(6.5)
+                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("menubar.card.battery_analytics.help"))
                 }
             }
         }

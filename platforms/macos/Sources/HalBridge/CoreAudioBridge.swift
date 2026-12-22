@@ -23,6 +23,33 @@ public final class CoreAudioBridge: @unchecked Sendable {
         defaultDeviceID(for: kAudioHardwarePropertyDefaultOutputDevice).flatMap { deviceUID($0) }
     }
 
+    /// 获取当前系统默认输入设备的 CoreAudio DeviceUID
+    public func defaultInputDeviceUID() -> String? {
+        defaultDeviceID(for: kAudioHardwarePropertyDefaultInputDevice).flatMap { deviceUID($0) }
+    }
+
+    /// 判断指定 MAC 蓝牙耳机的输出端点当前是否正在播放音频
+    public func isAudioOutputRunning(mac: String) -> Bool {
+        let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
+        guard !macDash.isEmpty else { return false }
+        return allAudioDeviceIDs().contains { id in
+            hasOutputStreams(id)
+                && (deviceUID(id)?.uppercased().contains(macDash) == true)
+                && isDeviceRunningSomewhere(id)
+        }
+    }
+
+    /// 判断指定 MAC 蓝牙耳机的输入端点（麦克风/HFP）当前是否正在被占用
+    public func isAudioInputRunning(mac: String) -> Bool {
+        let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
+        guard !macDash.isEmpty else { return false }
+        return allAudioDeviceIDs().contains { id in
+            hasInputStreams(id)
+                && (deviceUID(id)?.uppercased().contains(macDash) == true)
+                && isDeviceRunningSomewhere(id)
+        }
+    }
+
     public func listOutputDeviceNames() -> [String] {
         allAudioDeviceIDs()
             .filter { hasOutputStreams($0) }
@@ -167,6 +194,32 @@ public final class CoreAudioBridge: @unchecked Sendable {
             return false
         }
         return size > 0
+    }
+
+    private func hasInputStreams(_ id: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr else {
+            return false
+        }
+        return size > 0
+    }
+
+    private func isDeviceRunningSomewhere(_ id: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(id, &addr) else { return false }
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &running)
+        return status == noErr && running != 0
     }
 
     private func defaultDeviceID(for selector: AudioObjectPropertySelector) -> AudioDeviceID? {

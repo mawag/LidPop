@@ -37,7 +37,11 @@ impl Default for ProximityConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_battery_collection_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub proximity: ProximityConfig,
@@ -45,6 +49,20 @@ pub struct AppConfig {
     pub local_host_mac_tail: Option<[u8; 3]>,
     /// 是否向事件流里推送原始广播（校准界面用）
     pub emit_diagnostic_packets: bool,
+    /// 是否采集已配对耳机的电池与工况历史数据
+    #[serde(default = "default_battery_collection_enabled")]
+    pub battery_collection_enabled: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            proximity: ProximityConfig::default(),
+            local_host_mac_tail: None,
+            emit_diagnostic_packets: false,
+            battery_collection_enabled: default_battery_collection_enabled(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

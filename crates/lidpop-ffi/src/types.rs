@@ -1,5 +1,11 @@
 //! UniFFI 导出的数据类型与 `lidpop-core` 模型之间的转换。
 
+use lidpop_core::battery::{
+    BatteryDeviceMeta, BatteryDeviceSummary, BatteryExportFormat, BatteryPrecision, BatteryReport,
+    BatterySampleInput, BatterySession, BatterySource, BatteryTimeRange, BatteryTimelinePoint,
+    BatteryTrendReport, EarBalanceReport, EarBalanceSeverity, FasterDrainSide, ProfileBatteryStat,
+    SampleEventKind, SessionKind, TrendConfidence, TrendStatus, UsageProfile, WeeklyTrendPoint,
+};
 use lidpop_core::config::{parse_mac_tail, AppConfig, ProximityConfig};
 use lidpop_core::driver::StatePatch;
 use lidpop_core::hal::{HalError, PairedDeviceInfo};
@@ -86,6 +92,15 @@ impl From<FormFactor> for FfiFormFactor {
         match v {
             FormFactor::TwsWithCase => Self::TwsWithCase,
             FormFactor::OverEarSingle => Self::OverEarSingle,
+        }
+    }
+}
+
+impl From<FfiFormFactor> for FormFactor {
+    fn from(v: FfiFormFactor) -> Self {
+        match v {
+            FfiFormFactor::TwsWithCase => Self::TwsWithCase,
+            FfiFormFactor::OverEarSingle => Self::OverEarSingle,
         }
     }
 }
@@ -581,6 +596,7 @@ pub struct FfiAppConfig {
     /// 本机蓝牙 MAC 或尾 3 字节字符串（如 "02:00:00:aa:bb:cc"）
     pub local_host_mac: Option<String>,
     pub emit_diagnostic_packets: bool,
+    pub battery_collection_enabled: bool,
 }
 
 impl From<AppConfig> for FfiAppConfig {
@@ -591,6 +607,7 @@ impl From<AppConfig> for FfiAppConfig {
                 .local_host_mac_tail
                 .map(|t| format!("{:02x}:{:02x}:{:02x}", t[0], t[1], t[2])),
             emit_diagnostic_packets: v.emit_diagnostic_packets,
+            battery_collection_enabled: v.battery_collection_enabled,
         }
     }
 }
@@ -609,6 +626,7 @@ impl TryFrom<FfiAppConfig> for AppConfig {
             proximity: v.proximity.into(),
             local_host_mac_tail,
             emit_diagnostic_packets: v.emit_diagnostic_packets,
+            battery_collection_enabled: v.battery_collection_enabled,
         })
     }
 }
@@ -666,6 +684,574 @@ impl From<DeviceBinding> for FfiDeviceBinding {
             paired_name: v.paired_name,
             custom_name: v.custom_name,
             last_bound_ms: v.last_bound_ms,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 电池数据采集与分析 FFI 类型
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBatterySource {
+    NativeIops,
+    NativeIobt,
+    ControlChannel,
+    BleAdv,
+    SystemEvent,
+}
+
+impl From<FfiBatterySource> for BatterySource {
+    fn from(v: FfiBatterySource) -> Self {
+        match v {
+            FfiBatterySource::NativeIops => Self::NativeIops,
+            FfiBatterySource::NativeIobt => Self::NativeIobt,
+            FfiBatterySource::ControlChannel => Self::ControlChannel,
+            FfiBatterySource::BleAdv => Self::BleAdv,
+            FfiBatterySource::SystemEvent => Self::SystemEvent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBatteryPrecision {
+    Exact1Pct,
+    Coarse10Pct,
+    None,
+}
+
+impl From<BatteryPrecision> for FfiBatteryPrecision {
+    fn from(v: BatteryPrecision) -> Self {
+        match v {
+            BatteryPrecision::Exact1Pct => Self::Exact1Pct,
+            BatteryPrecision::Coarse10Pct => Self::Coarse10Pct,
+            BatteryPrecision::None => Self::None,
+        }
+    }
+}
+
+impl From<FfiBatteryPrecision> for BatteryPrecision {
+    fn from(v: FfiBatteryPrecision) -> Self {
+        match v {
+            FfiBatteryPrecision::Exact1Pct => Self::Exact1Pct,
+            FfiBatteryPrecision::Coarse10Pct => Self::Coarse10Pct,
+            FfiBatteryPrecision::None => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSampleEventKind {
+    StateChange,
+    Heartbeat,
+    SystemSleep,
+    SystemWake,
+}
+
+impl From<FfiSampleEventKind> for SampleEventKind {
+    fn from(v: FfiSampleEventKind) -> Self {
+        match v {
+            FfiSampleEventKind::StateChange => Self::StateChange,
+            FfiSampleEventKind::Heartbeat => Self::Heartbeat,
+            FfiSampleEventKind::SystemSleep => Self::SystemSleep,
+            FfiSampleEventKind::SystemWake => Self::SystemWake,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiUsageProfile {
+    CallMic,
+    AudioAnc,
+    AudioTransparency,
+    AudioAdaptive,
+    AudioOff,
+    ConnectedIdle,
+    Mixed,
+}
+
+impl From<UsageProfile> for FfiUsageProfile {
+    fn from(v: UsageProfile) -> Self {
+        match v {
+            UsageProfile::CallMic => Self::CallMic,
+            UsageProfile::AudioAnc => Self::AudioAnc,
+            UsageProfile::AudioTransparency => Self::AudioTransparency,
+            UsageProfile::AudioAdaptive => Self::AudioAdaptive,
+            UsageProfile::AudioOff => Self::AudioOff,
+            UsageProfile::ConnectedIdle => Self::ConnectedIdle,
+            UsageProfile::Mixed => Self::Mixed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBatteryTimeRange {
+    Days7,
+    Days30,
+    Days90,
+    All,
+}
+
+impl From<BatteryTimeRange> for FfiBatteryTimeRange {
+    fn from(v: BatteryTimeRange) -> Self {
+        match v {
+            BatteryTimeRange::Days7 => Self::Days7,
+            BatteryTimeRange::Days30 => Self::Days30,
+            BatteryTimeRange::Days90 => Self::Days90,
+            BatteryTimeRange::All => Self::All,
+        }
+    }
+}
+
+impl From<FfiBatteryTimeRange> for BatteryTimeRange {
+    fn from(v: FfiBatteryTimeRange) -> Self {
+        match v {
+            FfiBatteryTimeRange::Days7 => Self::Days7,
+            FfiBatteryTimeRange::Days30 => Self::Days30,
+            FfiBatteryTimeRange::Days90 => Self::Days90,
+            FfiBatteryTimeRange::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBatteryExportFormat {
+    Csv,
+    Json,
+}
+
+impl From<FfiBatteryExportFormat> for BatteryExportFormat {
+    fn from(v: FfiBatteryExportFormat) -> Self {
+        match v {
+            FfiBatteryExportFormat::Csv => Self::Csv,
+            FfiBatteryExportFormat::Json => Self::Json,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSessionKind {
+    Discharge,
+    Charge,
+}
+
+impl From<SessionKind> for FfiSessionKind {
+    fn from(v: SessionKind) -> Self {
+        match v {
+            SessionKind::Discharge => Self::Discharge,
+            SessionKind::Charge => Self::Charge,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEarBalanceSeverity {
+    Balanced,
+    Mild,
+    Noticeable,
+}
+
+impl From<EarBalanceSeverity> for FfiEarBalanceSeverity {
+    fn from(v: EarBalanceSeverity) -> Self {
+        match v {
+            EarBalanceSeverity::Balanced => Self::Balanced,
+            EarBalanceSeverity::Mild => Self::Mild,
+            EarBalanceSeverity::Noticeable => Self::Noticeable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiFasterDrainSide {
+    Balanced,
+    Left,
+    Right,
+}
+
+impl From<FasterDrainSide> for FfiFasterDrainSide {
+    fn from(v: FasterDrainSide) -> Self {
+        match v {
+            FasterDrainSide::Balanced => Self::Balanced,
+            FasterDrainSide::Left => Self::Left,
+            FasterDrainSide::Right => Self::Right,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTrendStatus {
+    CollectingBaseline,
+    BaselineReady,
+    Comparing,
+}
+
+impl From<TrendStatus> for FfiTrendStatus {
+    fn from(v: TrendStatus) -> Self {
+        match v {
+            TrendStatus::CollectingBaseline => Self::CollectingBaseline,
+            TrendStatus::BaselineReady => Self::BaselineReady,
+            TrendStatus::Comparing => Self::Comparing,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTrendConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+impl From<TrendConfidence> for FfiTrendConfidence {
+    fn from(v: TrendConfidence) -> Self {
+        match v {
+            TrendConfidence::Low => Self::Low,
+            TrendConfidence::Medium => Self::Medium,
+            TrendConfidence::High => Self::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBatterySampleInput {
+    pub mac: String,
+    pub name: String,
+    pub brand: String,
+    pub model_id: Option<String>,
+    pub form_factor: FfiFormFactor,
+    pub ts_ms: u64,
+    pub source: FfiBatterySource,
+    pub precision: FfiBatteryPrecision,
+    pub connected: bool,
+    pub battery: FfiBatteryInfo,
+    pub audio_active: bool,
+    pub mic_active: bool,
+    pub anc_mode: Option<FfiAncMode>,
+    pub wear: Option<FfiWearState>,
+}
+
+impl From<FfiBatterySampleInput> for BatterySampleInput {
+    fn from(v: FfiBatterySampleInput) -> Self {
+        Self {
+            mac: v.mac,
+            name: v.name,
+            brand: v.brand,
+            model_id: v.model_id,
+            form_factor: v.form_factor.into(),
+            ts_ms: v.ts_ms,
+            source: v.source.into(),
+            precision: v.precision.into(),
+            connected: v.connected,
+            battery: v.battery.into(),
+            audio_active: v.audio_active,
+            mic_active: v.mic_active,
+            anc_mode: v.anc_mode.map(Into::into),
+            wear: v.wear.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBatteryDeviceMeta {
+    pub mac: String,
+    pub name: String,
+    pub brand: String,
+    pub model_id: Option<String>,
+    pub form_factor: FfiFormFactor,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    pub baseline_reset_ms: Option<u64>,
+    pub excluded_session_starts: Vec<u64>,
+}
+
+impl From<BatteryDeviceMeta> for FfiBatteryDeviceMeta {
+    fn from(v: BatteryDeviceMeta) -> Self {
+        Self {
+            mac: v.mac,
+            name: v.name,
+            brand: v.brand,
+            model_id: v.model_id,
+            form_factor: v.form_factor.into(),
+            first_seen_ms: v.first_seen_ms,
+            last_seen_ms: v.last_seen_ms,
+            baseline_reset_ms: v.baseline_reset_ms,
+            excluded_session_starts: v.excluded_session_starts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiBatterySession {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    pub kind: FfiSessionKind,
+    pub profile: FfiUsageProfile,
+    pub start_left: Option<u8>,
+    pub start_right: Option<u8>,
+    pub start_case_box: Option<u8>,
+    pub start_single: Option<u8>,
+    pub end_left: Option<u8>,
+    pub end_right: Option<u8>,
+    pub end_case_box: Option<u8>,
+    pub end_single: Option<u8>,
+    pub drop_left: Option<u8>,
+    pub drop_right: Option<u8>,
+    pub drop_single: Option<u8>,
+    pub gain_left: Option<u8>,
+    pub gain_right: Option<u8>,
+    pub gain_single: Option<u8>,
+    pub drain_rate_pct_per_hour: Option<f64>,
+    pub left_drain_rate: Option<f64>,
+    pub right_drain_rate: Option<f64>,
+    pub charge_rate_pct_per_10min: Option<f64>,
+    pub is_valid: bool,
+    pub excluded: bool,
+    pub sample_count: u32,
+}
+
+impl From<BatterySession> for FfiBatterySession {
+    fn from(v: BatterySession) -> Self {
+        Self {
+            start_ms: v.start_ms,
+            end_ms: v.end_ms,
+            duration_ms: v.duration_ms,
+            kind: v.kind.into(),
+            profile: v.profile.into(),
+            start_left: v.start_left,
+            start_right: v.start_right,
+            start_case_box: v.start_case_box,
+            start_single: v.start_single,
+            end_left: v.end_left,
+            end_right: v.end_right,
+            end_case_box: v.end_case_box,
+            end_single: v.end_single,
+            drop_left: v.drop_left,
+            drop_right: v.drop_right,
+            drop_single: v.drop_single,
+            gain_left: v.gain_left,
+            gain_right: v.gain_right,
+            gain_single: v.gain_single,
+            drain_rate_pct_per_hour: v.drain_rate_pct_per_hour,
+            left_drain_rate: v.left_drain_rate,
+            right_drain_rate: v.right_drain_rate,
+            charge_rate_pct_per_10min: v.charge_rate_pct_per_10min,
+            is_valid: v.is_valid,
+            excluded: v.excluded,
+            sample_count: v.sample_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiProfileBatteryStat {
+    pub profile: FfiUsageProfile,
+    pub median_drain_pct_per_hour: f64,
+    pub estimated_full_hours: f64,
+    pub session_count: u32,
+    pub total_duration_mins: u64,
+}
+
+impl From<ProfileBatteryStat> for FfiProfileBatteryStat {
+    fn from(v: ProfileBatteryStat) -> Self {
+        Self {
+            profile: v.profile.into(),
+            median_drain_pct_per_hour: v.median_drain_pct_per_hour,
+            estimated_full_hours: v.estimated_full_hours,
+            session_count: v.session_count,
+            total_duration_mins: v.total_duration_mins,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEarBalanceReport {
+    pub left_drain_pct_per_hour: f64,
+    pub right_drain_pct_per_hour: f64,
+    pub imbalance_pct: f64,
+    pub faster_side: FfiFasterDrainSide,
+    pub severity: FfiEarBalanceSeverity,
+    pub sample_sessions: u32,
+}
+
+impl From<EarBalanceReport> for FfiEarBalanceReport {
+    fn from(v: EarBalanceReport) -> Self {
+        Self {
+            left_drain_pct_per_hour: v.left_drain_pct_per_hour,
+            right_drain_pct_per_hour: v.right_drain_pct_per_hour,
+            imbalance_pct: v.imbalance_pct,
+            faster_side: v.faster_side.into(),
+            severity: v.severity.into(),
+            sample_sessions: v.sample_sessions,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiBatteryTrendReport {
+    pub status: FfiTrendStatus,
+    pub anchor_profile: Option<FfiUsageProfile>,
+    pub current_sessions: u32,
+    pub required_sessions: u32,
+    pub current_span_days: u32,
+    pub required_span_days: u32,
+    pub baseline_started_ms: Option<u64>,
+    pub baseline_drain_pct_per_hour: Option<f64>,
+    pub baseline_estimated_hours: Option<f64>,
+    pub recent_drain_pct_per_hour: Option<f64>,
+    pub recent_estimated_hours: Option<f64>,
+    pub retention_pct: Option<f64>,
+    pub confidence: Option<FfiTrendConfidence>,
+    pub recent_session_count: u32,
+}
+
+impl From<BatteryTrendReport> for FfiBatteryTrendReport {
+    fn from(v: BatteryTrendReport) -> Self {
+        Self {
+            status: v.status.into(),
+            anchor_profile: v.anchor_profile.map(Into::into),
+            current_sessions: v.current_sessions,
+            required_sessions: v.required_sessions,
+            current_span_days: v.current_span_days,
+            required_span_days: v.required_span_days,
+            baseline_started_ms: v.baseline_started_ms,
+            baseline_drain_pct_per_hour: v.baseline_drain_pct_per_hour,
+            baseline_estimated_hours: v.baseline_estimated_hours,
+            recent_drain_pct_per_hour: v.recent_drain_pct_per_hour,
+            recent_estimated_hours: v.recent_estimated_hours,
+            retention_pct: v.retention_pct,
+            confidence: v.confidence.map(Into::into),
+            recent_session_count: v.recent_session_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBatteryTimelinePoint {
+    pub ts_ms: u64,
+    pub segment_id: u32,
+    pub left: Option<u8>,
+    pub right: Option<u8>,
+    pub case_box: Option<u8>,
+    pub single: Option<u8>,
+    pub charging_left: bool,
+    pub charging_right: bool,
+    pub charging_case: bool,
+    pub charging_single: bool,
+    pub anc_mode: Option<FfiAncMode>,
+    pub audio_active: bool,
+    pub precision: FfiBatteryPrecision,
+}
+
+impl From<BatteryTimelinePoint> for FfiBatteryTimelinePoint {
+    fn from(v: BatteryTimelinePoint) -> Self {
+        Self {
+            ts_ms: v.ts_ms,
+            segment_id: v.segment_id,
+            left: v.left,
+            right: v.right,
+            case_box: v.case_box,
+            single: v.single,
+            charging_left: v.charging_left,
+            charging_right: v.charging_right,
+            charging_case: v.charging_case,
+            charging_single: v.charging_single,
+            anc_mode: v.anc_mode.map(Into::into),
+            audio_active: v.audio_active,
+            precision: v.precision.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiWeeklyTrendPoint {
+    pub week_start_ms: u64,
+    pub estimated_full_hours: f64,
+    pub median_drain_pct_per_hour: f64,
+    pub session_count: u32,
+}
+
+impl From<WeeklyTrendPoint> for FfiWeeklyTrendPoint {
+    fn from(v: WeeklyTrendPoint) -> Self {
+        Self {
+            week_start_ms: v.week_start_ms,
+            estimated_full_hours: v.estimated_full_hours,
+            median_drain_pct_per_hour: v.median_drain_pct_per_hour,
+            session_count: v.session_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiBatteryDeviceSummary {
+    pub mac: String,
+    pub name: String,
+    pub brand: String,
+    pub model_id: Option<String>,
+    pub form_factor: FfiFormFactor,
+    pub sample_count: u64,
+    pub valid_session_count: u32,
+    pub storage_bytes: u64,
+    pub primary_profile: Option<FfiUsageProfile>,
+    pub primary_estimated_hours: Option<f64>,
+    pub balance_severity: Option<FfiEarBalanceSeverity>,
+    pub last_seen_ms: u64,
+}
+
+impl From<BatteryDeviceSummary> for FfiBatteryDeviceSummary {
+    fn from(v: BatteryDeviceSummary) -> Self {
+        Self {
+            mac: v.mac,
+            name: v.name,
+            brand: v.brand,
+            model_id: v.model_id,
+            form_factor: v.form_factor.into(),
+            sample_count: v.sample_count,
+            valid_session_count: v.valid_session_count,
+            storage_bytes: v.storage_bytes,
+            primary_profile: v.primary_profile.map(Into::into),
+            primary_estimated_hours: v.primary_estimated_hours,
+            balance_severity: v.balance_severity.map(Into::into),
+            last_seen_ms: v.last_seen_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiBatteryReport {
+    pub meta: Option<FfiBatteryDeviceMeta>,
+    pub range: FfiBatteryTimeRange,
+    pub sample_count: u64,
+    pub storage_bytes: u64,
+    pub total_valid_sessions: u32,
+    pub total_listening_mins: u64,
+    pub primary_stat: Option<FfiProfileBatteryStat>,
+    pub profile_stats: Vec<FfiProfileBatteryStat>,
+    pub balance: Option<FfiEarBalanceReport>,
+    pub median_charge_rate_pct_per_10min: Option<f64>,
+    pub trend: FfiBatteryTrendReport,
+    pub timeline: Vec<FfiBatteryTimelinePoint>,
+    pub weekly_trend: Vec<FfiWeeklyTrendPoint>,
+    pub sessions: Vec<FfiBatterySession>,
+}
+
+impl From<BatteryReport> for FfiBatteryReport {
+    fn from(v: BatteryReport) -> Self {
+        Self {
+            meta: v.meta.map(Into::into),
+            range: v.range.into(),
+            sample_count: v.sample_count,
+            storage_bytes: v.storage_bytes,
+            total_valid_sessions: v.total_valid_sessions,
+            total_listening_mins: v.total_listening_mins,
+            primary_stat: v.primary_stat.map(Into::into),
+            profile_stats: v.profile_stats.into_iter().map(Into::into).collect(),
+            balance: v.balance.map(Into::into),
+            median_charge_rate_pct_per_10min: v.median_charge_rate_pct_per_10min,
+            trend: v.trend.into(),
+            timeline: v.timeline.into_iter().map(Into::into).collect(),
+            weekly_trend: v.weekly_trend.into_iter().map(Into::into).collect(),
+            sessions: v.sessions.into_iter().map(Into::into).collect(),
         }
     }
 }

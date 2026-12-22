@@ -2,9 +2,11 @@
 
 use crate::hal_bridge::{FfiEventListener, FfiHalAdapter, FfiPlatformHal};
 use crate::types::{
-    FfiAncMode, FfiAppConfig, FfiDeviceBinding, FfiDismissReason, FfiEngineEvent, FfiError,
-    FfiHeadphoneState, FfiPairedDevice, FfiStatePatch,
+    FfiAncMode, FfiAppConfig, FfiBatteryDeviceSummary, FfiBatteryExportFormat, FfiBatteryReport,
+    FfiBatterySampleInput, FfiBatteryTimeRange, FfiDeviceBinding, FfiDismissReason, FfiEngineEvent,
+    FfiError, FfiHeadphoneState, FfiPairedDevice, FfiSampleEventKind, FfiStatePatch,
 };
+use lidpop_core::battery::BatteryStore;
 use lidpop_core::ble::BleScanner;
 use lidpop_core::config::{default_data_dir, AppConfig};
 use lidpop_core::driver::xiaomi_mma::{
@@ -267,6 +269,7 @@ pub struct LidPopRuntime {
     bindings_path: PathBuf,
     engine: Arc<Mutex<ProximityEngine>>,
     store: Arc<Mutex<BindingStore>>,
+    battery_store: Arc<Mutex<BatteryStore>>,
     hal: Arc<dyn PlatformHal>,
     listener: Arc<dyn FfiEventListener>,
     scan_task: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -313,6 +316,7 @@ impl LidPopRuntime {
             bindings_path,
             engine: Arc::new(Mutex::new(engine)),
             store: Arc::new(Mutex::new(store)),
+            battery_store: Arc::new(Mutex::new(BatteryStore::new(dir.join("battery")))),
             hal: Arc::new(FfiHalAdapter::new(hal)),
             listener,
             scan_task: Arc::new(Mutex::new(None)),
@@ -692,6 +696,113 @@ impl LidPopRuntime {
         }
         self.sync_bound_device_ids();
         Ok(())
+    }
+
+    pub fn record_battery_sample(&self, input: FfiBatterySampleInput) -> bool {
+        let enabled = self.is_battery_collection_enabled();
+        match self
+            .battery_store
+            .lock()
+            .unwrap()
+            .record_sample(input.into(), enabled)
+        {
+            Ok(written) => written,
+            Err(e) => {
+                error!("记录电池采样失败: {e}");
+                false
+            }
+        }
+    }
+
+    pub fn record_battery_system_event(&self, kind: FfiSampleEventKind) {
+        let enabled = self.is_battery_collection_enabled();
+        if let Err(e) =
+            self.battery_store
+                .lock()
+                .unwrap()
+                .record_system_event(kind.into(), now_ms(), enabled)
+        {
+            error!("记录电池系统事件失败: {e}");
+        }
+    }
+
+    pub fn list_battery_devices(&self) -> Vec<FfiBatteryDeviceSummary> {
+        self.battery_store
+            .lock()
+            .unwrap()
+            .list_devices(now_ms())
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    pub fn get_battery_report(&self, mac: String, range: FfiBatteryTimeRange) -> FfiBatteryReport {
+        self.battery_store
+            .lock()
+            .unwrap()
+            .get_report(&mac, range.into(), now_ms())
+            .into()
+    }
+
+    pub fn is_battery_collection_enabled(&self) -> bool {
+        self.engine
+            .lock()
+            .unwrap()
+            .config()
+            .battery_collection_enabled
+    }
+
+    pub fn set_battery_collection_enabled(&self, enabled: bool) -> Result<(), FfiError> {
+        let mut cfg = self.engine.lock().unwrap().config().clone();
+        cfg.battery_collection_enabled = enabled;
+        cfg.save(&self.config_path).map_err(|e| {
+            error!("保存电池采集开关失败: {e}");
+            FfiError::Config { msg: e.to_string() }
+        })?;
+        self.engine.lock().unwrap().update_config(cfg);
+        info!("电池数据采集开关已更新: {enabled}");
+        Ok(())
+    }
+
+    pub fn reset_battery_baseline(&self, mac: String) -> Result<(), FfiError> {
+        self.battery_store
+            .lock()
+            .unwrap()
+            .reset_baseline(&mac, now_ms())
+            .map_err(|e| FfiError::Config { msg: e.to_string() })
+    }
+
+    pub fn set_battery_session_excluded(
+        &self,
+        mac: String,
+        session_start_ms: u64,
+        excluded: bool,
+    ) -> Result<(), FfiError> {
+        self.battery_store
+            .lock()
+            .unwrap()
+            .set_session_excluded(&mac, session_start_ms, excluded)
+            .map_err(|e| FfiError::Config { msg: e.to_string() })
+    }
+
+    pub fn export_battery_data(
+        &self,
+        mac: String,
+        format: FfiBatteryExportFormat,
+    ) -> Result<String, FfiError> {
+        self.battery_store
+            .lock()
+            .unwrap()
+            .export_device(&mac, format.into(), now_ms())
+            .map_err(|e| FfiError::Runtime { msg: e.to_string() })
+    }
+
+    pub fn clear_battery_data(&self, mac: String) -> Result<(), FfiError> {
+        self.battery_store
+            .lock()
+            .unwrap()
+            .clear_device(&mac)
+            .map_err(|e| FfiError::Runtime { msg: e.to_string() })
     }
 }
 
@@ -1945,6 +2056,74 @@ mod tests {
                             && nc.active_toggles == vec!["auto_noise".to_string()]
                     })
         )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 电池采集_报告_开关_导出与清理_端到端() {
+        use crate::types::{FfiBatteryPrecision, FfiBatterySource, FfiFormFactor};
+
+        let dir = temp_dir("battery-e2e");
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = LidPopRuntime::new(
+            Some(dir.to_string_lossy().into()),
+            MockFfiHal::new(vec![]),
+            MockListener::new(),
+        )
+        .unwrap();
+        assert!(rt.is_battery_collection_enabled());
+
+        let now = now_ms();
+        let start = now - 30 * 60_000;
+        let mk = |ts: u64, pct: u8| FfiBatterySampleInput {
+            mac: "00:bb:43:aa:bb:cc".into(),
+            name: "Redmi Test".into(),
+            brand: "xiaomi".into(),
+            model_id: Some("0x506C".into()),
+            form_factor: FfiFormFactor::TwsWithCase,
+            ts_ms: ts,
+            source: FfiBatterySource::ControlChannel,
+            precision: FfiBatteryPrecision::Exact1Pct,
+            connected: true,
+            battery: FfiBatteryInfo {
+                left: Some(pct),
+                right: Some(pct),
+                case_box: Some(70),
+                single: None,
+                charging_left: false,
+                charging_right: false,
+                charging_case: false,
+                charging_single: false,
+            },
+            audio_active: true,
+            mic_active: false,
+            anc_mode: Some(FfiAncMode::NoiseCancellation),
+            wear: None,
+        };
+
+        assert!(rt.record_battery_sample(mk(start, 90)));
+        assert!(rt.record_battery_sample(mk(start + 10 * 60_000, 87)));
+        assert!(rt.record_battery_sample(mk(start + 20 * 60_000, 83)));
+        assert!(rt.record_battery_sample(mk(now, 80)));
+
+        let devs = rt.list_battery_devices();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].valid_session_count, 1);
+
+        let report = rt.get_battery_report("00:bb:43:aa:bb:cc".into(), FfiBatteryTimeRange::Days7);
+        assert_eq!(report.total_valid_sessions, 1);
+
+        let csv = rt
+            .export_battery_data("00:bb:43:aa:bb:cc".into(), FfiBatteryExportFormat::Csv)
+            .unwrap();
+        assert!(csv.contains("timestamp_utc"));
+
+        rt.set_battery_collection_enabled(false).unwrap();
+        assert!(!rt.is_battery_collection_enabled());
+        assert!(!rt.record_battery_sample(mk(now + 60_000, 79)));
+
+        rt.clear_battery_data("00:bb:43:aa:bb:cc".into()).unwrap();
+        assert!(rt.list_battery_devices().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

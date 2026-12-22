@@ -184,6 +184,12 @@ final class AppState: ObservableObject {
     @Published var skinRevision: Int = 0
     /// 开机自启状态，以系统登录项为准（不写 UserDefaults）
     @Published var launchAtLoginStatus: LoginItem.Status = .disabled
+    /// 耳机电池历史数据采集开关
+    @Published var batteryCollectionEnabled: Bool = true
+    /// 各已配对设备的近 30 天电池轻量摘要（按归一化 MAC 索引）
+    @Published var batterySummaries: [String: FfiBatteryDeviceSummary] = [:]
+    /// 电池分析窗口当前选中的设备 MAC
+    @Published var selectedBatteryMac: String? = nil
 
     private static let ignoredIdsKey = "lidpop.ignoredDeviceIds"
     private static let ignoredNamesKey = "lidpop.ignoredDeviceNames"
@@ -216,6 +222,9 @@ final class AppState: ObservableObject {
     private var startupWaitTask: Task<Void, Never>?
     private let popupController = PopupWindowController()
     private let settingsController = SettingsWindowController()
+    private let batteryWindowController = BatteryWindowController()
+    private let batteryCoordinator = BatteryCollectionCoordinator()
+    private var lastBatterySummaryRefreshAt: Date? = nil
     private var errorClearGeneration: UInt64 = 0
     private var noiseSwitchGeneration: UInt64 = 0
     private var lastQuietSyncAt: [String: Date] = [:]
@@ -289,6 +298,7 @@ final class AppState: ObservableObject {
         L10n.currentLanguage = language
         appLanguage = language
         settingsController.updateLocalizedTitle()
+        batteryWindowController.updateLocalizedTitle()
         reloadSkins()
     }
 
@@ -564,6 +574,9 @@ final class AppState: ObservableObject {
         do {
             let rt = try LidPopRuntime(configDir: nil, hal: hal, listener: listener)
             self.runtime = rt
+            self.batteryCollectionEnabled = rt.isBatteryCollectionEnabled()
+            self.batteryCoordinator.start(runtime: rt)
+            self.refreshBatterySummaries()
 
             // 若尚未配置本机蓝牙尾号，尝试读取本机地址写入配置，方便识别耳机是否已连本机
             var cfg = rt.getConfig()
@@ -594,6 +607,11 @@ final class AppState: ObservableObject {
                 onClassicSessionUnsupported: { [weak self] in
                     DispatchQueue.main.async {
                         self?.handleClassicSessionUnsupported()
+                    }
+                },
+                onBatteryTick: { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.captureBatterySamples()
                     }
                 }
             )
@@ -679,8 +697,8 @@ final class AppState: ObservableObject {
     private func handleClassicSessionUnsupported() {
         guard bluetoothAvailability == .ready, !isRelaunching, !hasFallbackClassicRecovery else { return }
 
-        // 前台正在打开设置或执行连接/降噪操作时暂不重启，等下个采样周期再试
-        if settingsController.isVisible || pendingConnectDevice != nil || pendingNoiseDevice != nil {
+        // 前台正在打开设置、电池窗口或执行连接/降噪操作时暂不重启，等下个采样周期再试
+        if settingsController.isVisible || batteryWindowController.isVisible || pendingConnectDevice != nil || pendingNoiseDevice != nil {
             LidPopLogger.debug("APP", "经典蓝牙会话异常，但前台正在操作中，延后静默重启")
             return
         }
@@ -891,6 +909,7 @@ final class AppState: ObservableObject {
                     }
                 }
                 self.refreshAudioNames()
+                self.captureBatterySamples()
 
                 if !self.hasCompletedInitialPairedLoad {
                     self.previousConnectedMacs = connectedMacs
@@ -967,6 +986,7 @@ final class AppState: ObservableObject {
                     self.pendingConnectDevice = nil
                     self.clearPopupError()
                     self.refreshAudioNames()
+                self.captureBatterySamples()
                     let inputAfter = self.defaultInput
                     self.statusState = .connectedAndSwitched(name)
                     self.appendLog(L10n.f("log.connected_switched", name, inputBefore, inputAfter))
@@ -1176,6 +1196,7 @@ final class AppState: ObservableObject {
                     guard let self else { return }
                     self.clearPopupError()
                     self.refreshAudioNames()
+                self.captureBatterySamples()
                     let inputAfter = self.defaultInput
                     self.statusState = isBuiltInSpeaker ? .switchedBuiltInSpeaker : .switchedOutput(hint)
                     self.appendLog(L10n.f("log.switched_output", self.defaultOutput, inputBefore, inputAfter))
@@ -1485,6 +1506,7 @@ final class AppState: ObservableObject {
         startupWaitTask = nil
         hal.appleControl.stopListeningModeMonitor()
         accessoryPowerMonitor.stop()
+        batteryCoordinator.stop()
         connectionWatcher.stop()
         runtime?.stop()
         NSApplication.shared.terminate(nil)
@@ -1492,6 +1514,166 @@ final class AppState: ObservableObject {
 
     func openSettings() {
         settingsController.show(state: self)
+    }
+
+    func openBatteryAnalytics(mac: String? = nil) {
+        refreshBatterySummaries()
+        batteryWindowController.show(state: self, selectedMac: mac)
+    }
+
+    func refreshBatterySummaries() {
+        guard let rt = self.runtime else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let list = rt.listBatteryDevices()
+            var map: [String: FfiBatteryDeviceSummary] = [:]
+            for item in list {
+                map[Self.normMac(item.mac)] = item
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.batterySummaries = map
+                self.lastBatterySummaryRefreshAt = Date()
+            }
+        }
+    }
+
+    func loadBatteryReport(mac: String, range: FfiBatteryTimeRange) -> FfiBatteryReport? {
+        runtime?.getBatteryReport(mac: mac, range: range)
+    }
+
+    func setBatteryCollectionEnabled(_ enabled: Bool) {
+        guard let rt = self.runtime else { return }
+        do {
+            try rt.setBatteryCollectionEnabled(enabled: enabled)
+            batteryCollectionEnabled = enabled
+        } catch {
+            LidPopLogger.error("BATTERY", "更新电池采集开关失败: \(error.localizedDescription)")
+        }
+    }
+
+    func resetBatteryBaseline(mac: String) {
+        guard let rt = self.runtime else { return }
+        do {
+            try rt.resetBatteryBaseline(mac: mac)
+            refreshBatterySummaries()
+        } catch {
+            LidPopLogger.error("BATTERY", "重置电池基线失败: \(error.localizedDescription)")
+        }
+    }
+
+    func setBatterySessionExcluded(mac: String, startMs: UInt64, excluded: Bool) {
+        guard let rt = self.runtime else { return }
+        do {
+            try rt.setBatterySessionExcluded(mac: mac, sessionStartMs: startMs, excluded: excluded)
+            refreshBatterySummaries()
+        } catch {
+            LidPopLogger.error("BATTERY", "更新会话排除状态失败: \(error.localizedDescription)")
+        }
+    }
+
+    func exportBatteryData(mac: String, format: FfiBatteryExportFormat) -> String? {
+        guard let rt = self.runtime else { return nil }
+        do {
+            return try rt.exportBatteryData(mac: mac, format: format)
+        } catch {
+            LidPopLogger.error("BATTERY", "导出电池数据失败: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func clearBatteryData(mac: String) {
+        guard let rt = self.runtime else { return }
+        do {
+            try rt.clearBatteryData(mac: mac)
+            refreshBatterySummaries()
+        } catch {
+            LidPopLogger.error("BATTERY", "清空电池数据失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// 按当前已配对设备快照采集电池与工况数据（仅采我的设备，忽略陌生 BLE 广播）
+    func captureBatterySamples() {
+        guard batteryCollectionEnabled, runtime != nil else { return }
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        var pending: [(paired: FfiPairedDevice, name: String, brand: String, modelId: String?, formFactor: FfiFormFactor, source: FfiBatterySource, precision: FfiBatteryPrecision, battery: FfiBatteryInfo, ancMode: FfiAncMode?, wear: FfiWearState?)] = []
+
+        for paired in pairedDevices {
+            let norm = Self.normMac(paired.address)
+            let adv = matchedNearby(for: paired)
+            let native = nativeStates[norm]
+            let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
+            let isApple = Self.isApplePaired(paired, binding: binding)
+            let appleSpec = AppleProductSpec.resolve(paired: paired)
+
+            let battery: FfiBatteryInfo?
+            let source: FfiBatterySource
+            let precision: FfiBatteryPrecision
+            if paired.connected, let nativeBat = native?.battery {
+                battery = displayBattery(for: paired, adv: adv) ?? nativeBat
+                source = isApple ? .nativeIops : .controlChannel
+                precision = .exact1Pct
+            } else if let advBat = adv?.battery,
+                      advBat.left != nil || advBat.right != nil || advBat.caseBox != nil || advBat.single != nil {
+                battery = advBat
+                source = .bleAdv
+                let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
+                // AirPods BLE 广播为 10% 步进；Beats Studio Pro（0x1720）和小米广播带 1% 精度
+                if isApple && modelId?.uppercased() != "0X1720" {
+                    precision = .coarse10Pct
+                } else {
+                    precision = .exact1Pct
+                }
+            } else {
+                battery = nil
+                source = .bleAdv
+                precision = .none
+            }
+            guard let battery else { continue }
+
+            let brand = adv?.brand ?? (isApple ? "apple" : (Self.isXiaomiPaired(paired, binding: binding) ? "xiaomi" : "unknown"))
+            let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
+            let ff: FfiFormFactor = isOverEar(for: paired, adv: adv, battery: battery) ? .overEarSingle : .twsWithCase
+            let ancMode = effectiveNoiseMode(deviceId: adv?.id, mac: paired.address, adv: adv, native: native)
+            let wear = displayWear(for: paired, adv: adv)
+            pending.append((paired, displayPairedName(paired), brand, modelId, ff, source, precision, battery, ancMode, wear))
+        }
+
+        guard !pending.isEmpty else { return }
+        let coreAudio = hal.coreAudio
+        let lastSummary = lastBatterySummaryRefreshAt
+        // CoreAudio 音频活跃态查询放在后台线程执行，避免阻塞主线程 UI
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let inputs: [FfiBatterySampleInput] = pending.map { item in
+                let isOut = item.paired.connected && coreAudio.isAudioOutputRunning(mac: item.paired.address)
+                let isIn = item.paired.connected && coreAudio.isAudioInputRunning(mac: item.paired.address)
+                return FfiBatterySampleInput(
+                    mac: item.paired.address,
+                    name: item.name,
+                    brand: item.brand,
+                    modelId: item.modelId,
+                    formFactor: item.formFactor,
+                    tsMs: nowMs,
+                    source: item.source,
+                    precision: item.precision,
+                    connected: item.paired.connected,
+                    battery: item.battery,
+                    audioActive: isOut,
+                    micActive: isIn,
+                    ancMode: item.ancMode,
+                    wear: item.wear
+                )
+            }
+            self.batteryCoordinator.enqueue(samples: inputs) { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let shouldRefresh = lastSummary.map { Date().timeIntervalSince($0) >= 60 } ?? true
+                    if shouldRefresh {
+                        self.refreshBatterySummaries()
+                    }
+                }
+            }
+        }
     }
 
     func dismissActivePopup(deviceId: String) {
@@ -1969,6 +2151,9 @@ final class AppState: ObservableObject {
             if device.noiseControl != nil {
                 popupController.refreshHeightIfVisible()
             }
+            if matchedPaired(for: device) != nil {
+                captureBatterySamples()
+            }
         case .popupDismissed(let deviceId, let reason):
             // 鼠标正在悬停或悬停后剩余倒计时未走完时，忽略 Rust 引擎侧的自动超时关闭
             if reason == .timeout && popupController.shouldDeferTimeoutDismiss(for: deviceId) {
@@ -2036,6 +2221,7 @@ final class AppState: ObservableObject {
         if prevMode != mode {
             let label = paired.map { displayPairedName($0) } ?? adv.map { displayName(for: $0) } ?? address
             appendLog(L10n.f("log.noise_synced", label, mode.displayTitle))
+            captureBatterySamples()
             if let rt = self.runtime {
                 DispatchQueue.global(qos: .utility).async {
                     _ = rt.refreshNativeState(deviceIdOrAddress: address)
@@ -2082,6 +2268,7 @@ final class AppState: ObservableObject {
             let label = paired.map { displayPairedName($0) } ?? adv.map { displayName(for: $0) } ?? address
             appendLog(L10n.f("log.noise_synced", label, actualMode.displayTitle))
         }
+        captureBatterySamples()
         popupController.refreshHeightIfVisible()
     }
 

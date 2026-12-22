@@ -1,6 +1,7 @@
 //! LidPop 核心库
 
 pub mod apple;
+pub mod battery;
 pub mod ble;
 pub mod config;
 pub mod driver;

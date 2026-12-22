@@ -1,0 +1,690 @@
+//! 电池历史采样与会话归档本地存储（按设备 MAC 目录拆分：`meta.json` / `summary.json` / `samples-YYYY-MM.jsonl`）。
+
+use super::analyzer::{build_report, extract_sessions, merge_sessions};
+use super::{
+    format_iso8601_utc, mac_to_slug, year_month_from_ms, BatteryDeviceMeta, BatteryDeviceSummary,
+    BatteryExportFormat, BatteryReport, BatterySample, BatterySampleInput, BatterySource,
+    BatterySummaryCache, BatteryTimeRange, SampleEventKind, HEARTBEAT_INTERVAL_MS, MS_PER_DAY,
+    RAW_RETENTION_DAYS,
+};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// `meta.json` 定时刷盘间隔（5 分钟），减少高频写入
+const META_FLUSH_INTERVAL_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BatteryStoreError {
+    #[error("Battery store I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Battery store JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Invalid MAC address for battery store: {0}")]
+    InvalidMac(String),
+}
+
+#[derive(Debug, Serialize)]
+struct ExportPayload<'a> {
+    meta: &'a Option<BatteryDeviceMeta>,
+    report: &'a BatteryReport,
+    samples: &'a [BatterySample],
+}
+
+pub struct BatteryStore {
+    base_dir: PathBuf,
+    last_samples: HashMap<String, BatterySample>,
+    last_meta_flush_ms: HashMap<String, u64>,
+    pruned_months: HashMap<String, (i32, u32)>,
+}
+
+impl BatteryStore {
+    pub fn new(base_dir: PathBuf) -> Self {
+        Self {
+            base_dir,
+            last_samples: HashMap::new(),
+            last_meta_flush_ms: HashMap::new(),
+            pruned_months: HashMap::new(),
+        }
+    }
+
+    fn device_dir(&self, slug: &str) -> PathBuf {
+        self.base_dir.join(slug)
+    }
+
+    fn meta_path(&self, slug: &str) -> PathBuf {
+        self.device_dir(slug).join("meta.json")
+    }
+
+    fn summary_path(&self, slug: &str) -> PathBuf {
+        self.device_dir(slug).join("summary.json")
+    }
+
+    fn samples_path(&self, slug: &str, year: i32, month: u32) -> PathBuf {
+        self.device_dir(slug)
+            .join(format!("samples-{year:04}-{month:02}.jsonl"))
+    }
+
+    fn parse_ym_from_filename(name: &str) -> Option<(i32, u32)> {
+        let rest = name.strip_prefix("samples-")?.strip_suffix(".jsonl")?;
+        let (y, m) = rest.split_once('-')?;
+        let year: i32 = y.parse().ok()?;
+        let month: u32 = m.parse().ok()?;
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        Some((year, month))
+    }
+
+    fn load_meta(&self, slug: &str) -> Option<BatteryDeviceMeta> {
+        let path = self.meta_path(slug);
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn save_meta(&self, slug: &str, meta: &BatteryDeviceMeta) -> Result<(), BatteryStoreError> {
+        let dir = self.device_dir(slug);
+        fs::create_dir_all(&dir)?;
+        fs::write(self.meta_path(slug), serde_json::to_string_pretty(meta)?)?;
+        Ok(())
+    }
+
+    fn load_summary(&self, slug: &str) -> BatterySummaryCache {
+        let path = self.summary_path(slug);
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_summary(
+        &self,
+        slug: &str,
+        summary: &BatterySummaryCache,
+    ) -> Result<(), BatteryStoreError> {
+        let dir = self.device_dir(slug);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            self.summary_path(slug),
+            serde_json::to_string_pretty(summary)?,
+        )?;
+        Ok(())
+    }
+
+    fn append_sample_line(
+        &self,
+        slug: &str,
+        sample: &BatterySample,
+    ) -> Result<(), BatteryStoreError> {
+        let dir = self.device_dir(slug);
+        fs::create_dir_all(&dir)?;
+        let (year, month) = year_month_from_ms(sample.ts_ms);
+        let path = self.samples_path(slug, year, month);
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let line = serde_json::to_string(sample)?;
+        writeln!(file, "{line}")?;
+        Ok(())
+    }
+
+    fn read_samples_file(path: &Path) -> Vec<BatterySample> {
+        let Ok(content) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        content
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<BatterySample>(l).ok())
+            .collect()
+    }
+
+    fn load_all_samples(&self, slug: &str) -> Vec<BatterySample> {
+        let dir = self.device_dir(slug);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<(i32, u32, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let (y, m) = Self::parse_ym_from_filename(&name)?;
+                Some((y, m, e.path()))
+            })
+            .collect();
+        files.sort_by_key(|(y, m, _)| (*y, *m));
+
+        let mut all = Vec::new();
+        for (_, _, path) in files {
+            all.extend(Self::read_samples_file(&path));
+        }
+        all.sort_by_key(|s| s.ts_ms);
+        all
+    }
+
+    fn dir_storage_bytes(&self, slug: &str) -> u64 {
+        let dir = self.device_dir(slug);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    /// 归档早于 180 天截止月份的整月原始文件，将已结算会话并入 `summary.json` 后删除旧文件
+    pub fn prune_old_months_for_device(
+        &mut self,
+        slug: &str,
+        now_ms: u64,
+    ) -> Result<u32, BatteryStoreError> {
+        let cutoff_ms = now_ms.saturating_sub((RAW_RETENTION_DAYS as u64) * MS_PER_DAY);
+        let cutoff_ym = year_month_from_ms(cutoff_ms);
+        let dir = self.device_dir(slug);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Ok(0);
+        };
+        let mut expired: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let ym = Self::parse_ym_from_filename(&name)?;
+                (ym < cutoff_ym).then_some(e.path())
+            })
+            .collect();
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        expired.sort();
+
+        let meta = self.load_meta(slug);
+        let form_factor = meta
+            .as_ref()
+            .map(|m| m.form_factor)
+            .unwrap_or(crate::model::FormFactor::TwsWithCase);
+        let excluded = meta
+            .as_ref()
+            .map(|m| m.excluded_session_starts.as_slice())
+            .unwrap_or(&[]);
+
+        let mut summary = self.load_summary(slug);
+        let mut archived_samples = Vec::new();
+        for path in &expired {
+            archived_samples.extend(Self::read_samples_file(path));
+        }
+        let newly_settled = extract_sessions(&archived_samples, form_factor, excluded);
+        summary.archived_sessions =
+            merge_sessions(&summary.archived_sessions, &newly_settled, excluded);
+        self.save_summary(slug, &summary)?;
+
+        let mut removed = 0u32;
+        for path in expired {
+            if fs::remove_file(path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// 记录一条已配对设备的电池观测样本（带语义去重与 5 分钟心跳）
+    pub fn record_sample(
+        &mut self,
+        input: BatterySampleInput,
+        enabled: bool,
+    ) -> Result<bool, BatteryStoreError> {
+        if !enabled {
+            return Ok(false);
+        }
+        let slug = mac_to_slug(&input.mac);
+        if slug.is_empty() {
+            return Err(BatteryStoreError::InvalidMac(input.mac));
+        }
+
+        let mut sample = BatterySample {
+            ts_ms: input.ts_ms,
+            event_kind: SampleEventKind::StateChange,
+            source: input.source,
+            precision: input.precision,
+            connected: input.connected,
+            left: input.battery.left,
+            right: input.battery.right,
+            case_box: input.battery.case_box,
+            single: input.battery.single,
+            charging_left: input.battery.charging_left,
+            charging_right: input.battery.charging_right,
+            charging_case: input.battery.charging_case,
+            charging_single: input.battery.charging_single,
+            audio_active: input.audio_active,
+            mic_active: input.mic_active,
+            anc_mode: input.anc_mode,
+            left_in_ear: input.wear.as_ref().and_then(|w| w.left_in_ear),
+            right_in_ear: input.wear.as_ref().and_then(|w| w.right_in_ear),
+        };
+
+        // 过滤无电量且非系统事件的空快照
+        if !sample.has_battery() && !sample.is_system_event() {
+            return Ok(false);
+        }
+
+        if let Some(prev) = self.last_samples.get(&slug) {
+            if !prev.is_system_event() && prev.same_semantic_state(&sample) {
+                if input.connected
+                    && input.ts_ms.saturating_sub(prev.ts_ms) >= HEARTBEAT_INTERVAL_MS
+                {
+                    sample.event_kind = SampleEventKind::Heartbeat;
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+
+        self.append_sample_line(&slug, &sample)?;
+        self.last_samples.insert(slug.clone(), sample);
+
+        // 更新 meta.json（首次、元数据变化或距上次落盘超过 5 分钟）
+        let norm_mac = crate::store::normalize_mac(&input.mac);
+        let existing_meta = self.load_meta(&slug);
+        let need_flush = match (&existing_meta, self.last_meta_flush_ms.get(&slug)) {
+            (None, _) => true,
+            (Some(m), last_flush) => {
+                m.name != input.name
+                    || m.model_id != input.model_id
+                    || m.form_factor != input.form_factor
+                    || last_flush
+                        .map(|t| input.ts_ms.saturating_sub(*t) >= META_FLUSH_INTERVAL_MS)
+                        .unwrap_or(true)
+            }
+        };
+        if need_flush {
+            let meta = match existing_meta {
+                Some(mut m) => {
+                    m.mac = norm_mac;
+                    m.name = input.name;
+                    m.brand = input.brand;
+                    m.model_id = input.model_id;
+                    m.form_factor = input.form_factor;
+                    m.last_seen_ms = m.last_seen_ms.max(input.ts_ms);
+                    m
+                }
+                None => BatteryDeviceMeta {
+                    mac: norm_mac,
+                    name: input.name,
+                    brand: input.brand,
+                    model_id: input.model_id,
+                    form_factor: input.form_factor,
+                    first_seen_ms: input.ts_ms,
+                    last_seen_ms: input.ts_ms,
+                    baseline_reset_ms: None,
+                    excluded_session_starts: vec![],
+                },
+            };
+            self.save_meta(&slug, &meta)?;
+            self.last_meta_flush_ms.insert(slug.clone(), input.ts_ms);
+        }
+
+        // 每月触发一次旧月度 JSONL 归档与清理
+        let cur_ym = year_month_from_ms(input.ts_ms);
+        if self.pruned_months.get(&slug) != Some(&cur_ym) {
+            let _ = self.prune_old_months_for_device(&slug, input.ts_ms);
+            self.pruned_months.insert(slug, cur_ym);
+        }
+
+        Ok(true)
+    }
+
+    /// 向当前已连接的已知设备写入系统休眠 / 唤醒边界事件
+    pub fn record_system_event(
+        &mut self,
+        kind: SampleEventKind,
+        ts_ms: u64,
+        enabled: bool,
+    ) -> Result<(), BatteryStoreError> {
+        if !enabled
+            || !matches!(
+                kind,
+                SampleEventKind::SystemSleep | SampleEventKind::SystemWake
+            )
+        {
+            return Ok(());
+        }
+        let targets: Vec<String> = self
+            .last_samples
+            .iter()
+            .filter(|(_, s)| s.connected || s.is_system_event())
+            .filter(|(_, s)| s.event_kind != kind)
+            .map(|(slug, _)| slug.clone())
+            .collect();
+
+        for slug in targets {
+            let marker = BatterySample {
+                ts_ms,
+                event_kind: kind,
+                source: BatterySource::SystemEvent,
+                precision: super::BatteryPrecision::None,
+                connected: false,
+                left: None,
+                right: None,
+                case_box: None,
+                single: None,
+                charging_left: false,
+                charging_right: false,
+                charging_case: false,
+                charging_single: false,
+                audio_active: false,
+                mic_active: false,
+                anc_mode: None,
+                left_in_ear: None,
+                right_in_ear: None,
+            };
+            self.append_sample_line(&slug, &marker)?;
+            self.last_samples.insert(slug, marker);
+        }
+        Ok(())
+    }
+
+    /// 列出所有存在电池历史记录的已配对设备摘要（默认按最近 30 天统计）
+    pub fn list_devices(&self, now_ms: u64) -> Vec<BatteryDeviceSummary> {
+        let Ok(entries) = fs::read_dir(&self.base_dir) else {
+            return Vec::new();
+        };
+        let mut list = Vec::new();
+        for entry in entries.filter_map(|e| e.ok()) {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let slug = entry.file_name().to_string_lossy().into_owned();
+            let Some(meta) = self.load_meta(&slug) else {
+                continue;
+            };
+            let samples = self.load_all_samples(&slug);
+            let summary = self.load_summary(&slug);
+            let storage_bytes = self.dir_storage_bytes(&slug);
+            let report = build_report(
+                Some(&meta),
+                &samples,
+                &summary.archived_sessions,
+                BatteryTimeRange::Days30,
+                now_ms,
+                storage_bytes,
+            );
+            list.push(BatteryDeviceSummary {
+                mac: meta.mac,
+                name: meta.name,
+                brand: meta.brand,
+                model_id: meta.model_id,
+                form_factor: meta.form_factor,
+                sample_count: samples.len() as u64,
+                valid_session_count: report.total_valid_sessions,
+                storage_bytes,
+                primary_profile: report.primary_stat.as_ref().map(|p| p.profile),
+                primary_estimated_hours: report
+                    .primary_stat
+                    .as_ref()
+                    .map(|p| p.estimated_full_hours),
+                balance_severity: report.balance.as_ref().map(|b| b.severity),
+                last_seen_ms: meta.last_seen_ms,
+            });
+        }
+        list.sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
+        list
+    }
+
+    /// 获取指定设备的电池分析报告
+    pub fn get_report(&self, mac: &str, range: BatteryTimeRange, now_ms: u64) -> BatteryReport {
+        let slug = mac_to_slug(mac);
+        let meta = self.load_meta(&slug);
+        let samples = self.load_all_samples(&slug);
+        let summary = self.load_summary(&slug);
+        let storage_bytes = self.dir_storage_bytes(&slug);
+        build_report(
+            meta.as_ref(),
+            &samples,
+            &summary.archived_sessions,
+            range,
+            now_ms,
+            storage_bytes,
+        )
+    }
+
+    /// 重置设备个人基线起点
+    pub fn reset_baseline(&mut self, mac: &str, now_ms: u64) -> Result<(), BatteryStoreError> {
+        let slug = mac_to_slug(mac);
+        let Some(mut meta) = self.load_meta(&slug) else {
+            return Err(BatteryStoreError::InvalidMac(mac.to_string()));
+        };
+        meta.baseline_reset_ms = Some(now_ms);
+        self.save_meta(&slug, &meta)
+    }
+
+    /// 排除或恢复某次放电会话
+    pub fn set_session_excluded(
+        &mut self,
+        mac: &str,
+        start_ms: u64,
+        excluded: bool,
+    ) -> Result<(), BatteryStoreError> {
+        let slug = mac_to_slug(mac);
+        let Some(mut meta) = self.load_meta(&slug) else {
+            return Err(BatteryStoreError::InvalidMac(mac.to_string()));
+        };
+        if excluded {
+            if !meta.excluded_session_starts.contains(&start_ms) {
+                meta.excluded_session_starts.push(start_ms);
+                meta.excluded_session_starts.sort_unstable();
+            }
+        } else {
+            meta.excluded_session_starts.retain(|&ts| ts != start_ms);
+        }
+        self.save_meta(&slug, &meta)
+    }
+
+    /// 删除指定设备的全部电池采集历史
+    pub fn clear_device(&mut self, mac: &str) -> Result<(), BatteryStoreError> {
+        let slug = mac_to_slug(mac);
+        if slug.is_empty() {
+            return Err(BatteryStoreError::InvalidMac(mac.to_string()));
+        }
+        let dir = self.device_dir(&slug);
+        if dir.exists() {
+            fs::remove_dir_all(dir)?;
+        }
+        self.last_samples.remove(&slug);
+        self.last_meta_flush_ms.remove(&slug);
+        self.pruned_months.remove(&slug);
+        Ok(())
+    }
+
+    /// 导出指定设备的完整历史数据（CSV 或 pretty JSON）
+    pub fn export_device(
+        &self,
+        mac: &str,
+        format: BatteryExportFormat,
+        now_ms: u64,
+    ) -> Result<String, BatteryStoreError> {
+        let slug = mac_to_slug(mac);
+        let meta = self.load_meta(&slug);
+        let samples = self.load_all_samples(&slug);
+        let summary = self.load_summary(&slug);
+        let storage_bytes = self.dir_storage_bytes(&slug);
+        let report = build_report(
+            meta.as_ref(),
+            &samples,
+            &summary.archived_sessions,
+            BatteryTimeRange::All,
+            now_ms,
+            storage_bytes,
+        );
+
+        match format {
+            BatteryExportFormat::Json => Ok(serde_json::to_string_pretty(&ExportPayload {
+                meta: &meta,
+                report: &report,
+                samples: &samples,
+            })?),
+            BatteryExportFormat::Csv => {
+                let mut out = String::from(
+                    "timestamp_utc,ts_ms,event_kind,source,precision,connected,left,right,case_box,single,charging_left,charging_right,charging_case,charging_single,audio_active,mic_active,anc_mode,left_in_ear,right_in_ear\n",
+                );
+                let opt_u8 = |v: Option<u8>| v.map(|x| x.to_string()).unwrap_or_default();
+                let opt_bool = |v: Option<bool>| v.map(|x| x.to_string()).unwrap_or_default();
+                for s in samples {
+                    let anc = s.anc_mode.map(|m| format!("{m:?}")).unwrap_or_default();
+                    out.push_str(&format!(
+                        "{},{},{:?},{:?},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                        format_iso8601_utc(s.ts_ms),
+                        s.ts_ms,
+                        s.event_kind,
+                        s.source,
+                        s.precision,
+                        s.connected,
+                        opt_u8(s.left),
+                        opt_u8(s.right),
+                        opt_u8(s.case_box),
+                        opt_u8(s.single),
+                        s.charging_left,
+                        s.charging_right,
+                        s.charging_case,
+                        s.charging_single,
+                        s.audio_active,
+                        s.mic_active,
+                        anc,
+                        opt_bool(s.left_in_ear),
+                        opt_bool(s.right_in_ear),
+                    ));
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battery::BatteryPrecision;
+    use crate::model::{AncMode, BatteryInfo, FormFactor};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("lidpop-bat-store-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    fn mk_input(ts_ms: u64, single: u8, audio: bool) -> BatterySampleInput {
+        BatterySampleInput {
+            mac: "00:BB:43:11:22:33".into(),
+            name: "Beats Test".into(),
+            brand: "apple".into(),
+            model_id: Some("0x1720".into()),
+            form_factor: FormFactor::OverEarSingle,
+            ts_ms,
+            source: BatterySource::NativeIops,
+            precision: BatteryPrecision::Exact1Pct,
+            connected: true,
+            battery: BatteryInfo {
+                single: Some(single),
+                ..Default::default()
+            },
+            audio_active: audio,
+            mic_active: false,
+            anc_mode: Some(AncMode::NoiseCancellation),
+            wear: None,
+        }
+    }
+
+    #[test]
+    fn 语义去重_五分钟心跳_与开关拦截() {
+        let dir = tmp_dir("heartbeat");
+        let mut store = BatteryStore::new(dir.clone());
+        let base = 1_797_921_000_000u64;
+
+        // 关闭时不写盘
+        assert!(!store
+            .record_sample(mk_input(base, 80, true), false)
+            .unwrap());
+        assert!(store.list_devices(base).is_empty());
+
+        // 首条写入
+        assert!(store.record_sample(mk_input(base, 80, true), true).unwrap());
+        // 同状态 4 分钟内跳过
+        assert!(!store
+            .record_sample(mk_input(base + 4 * 60_000, 80, true), true)
+            .unwrap());
+        // 同状态满 5 分钟落一条心跳
+        assert!(store
+            .record_sample(mk_input(base + 5 * 60_000, 80, true), true)
+            .unwrap());
+        // 电量变化立即落盘
+        assert!(store
+            .record_sample(mk_input(base + 6 * 60_000, 79, true), true)
+            .unwrap());
+
+        let report = store.get_report(
+            "00:bb:43:11:22:33",
+            BatteryTimeRange::Days7,
+            base + 10 * 60_000,
+        );
+        assert_eq!(report.sample_count, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 跨月归档180天旧文件并保留历史会话() {
+        let dir = tmp_dir("archive");
+        let mut store = BatteryStore::new(dir.clone());
+        // 2026-01-15T00:00:00Z
+        let jan = 1_768_435_200_000u64;
+        // 2026-12-22T00:00:00Z（超过 180 天）
+        let dec = 1_797_897_600_000u64;
+
+        assert!(store.record_sample(mk_input(jan, 90, true), true).unwrap());
+        assert!(store
+            .record_sample(mk_input(jan + 10 * 60_000, 87, true), true)
+            .unwrap());
+        assert!(store
+            .record_sample(mk_input(jan + 20 * 60_000, 83, true), true)
+            .unwrap());
+        assert!(store
+            .record_sample(mk_input(jan + 30 * 60_000, 80, true), true)
+            .unwrap());
+        // 写入 12 月样本触发自动归档 1 月份 JSONL
+        assert!(store.record_sample(mk_input(dec, 75, true), true).unwrap());
+
+        let slug = mac_to_slug("00:bb:43:11:22:33");
+        assert!(!store.samples_path(&slug, 2026, 1).exists());
+        assert!(store.samples_path(&slug, 2026, 12).exists());
+        assert!(store.summary_path(&slug).exists());
+
+        let report = store.get_report("00:bb:43:11:22:33", BatteryTimeRange::All, dec + 60_000);
+        assert_eq!(report.total_valid_sessions, 1);
+        assert_eq!(report.sample_count, 1); // 仅剩 12 月份 1 条原始点，但历史会话保留
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 导出_csv_json_与清理单设备() {
+        let dir = tmp_dir("export");
+        let mut store = BatteryStore::new(dir.clone());
+        let base = 1_797_921_000_000u64;
+        store.record_sample(mk_input(base, 85, true), true).unwrap();
+
+        let csv = store
+            .export_device("00:bb:43:11:22:33", BatteryExportFormat::Csv, base)
+            .unwrap();
+        assert!(csv.starts_with("timestamp_utc,ts_ms,event_kind"));
+        assert!(csv.contains("2026-12-22T06:30:00Z"));
+        assert!(csv.contains(",85,"));
+
+        let json = store
+            .export_device("00:bb:43:11:22:33", BatteryExportFormat::Json, base)
+            .unwrap();
+        assert!(json.contains("\"Beats Test\""));
+
+        store.clear_device("00:bb:43:11:22:33").unwrap();
+        assert!(store.list_devices(base).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

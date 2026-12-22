@@ -23,6 +23,10 @@ public final class BluetoothConnectionWatcher {
         let right: UInt8?
         let caseBox: UInt8?
         let single: UInt8?
+        let chargingLeft: Bool
+        let chargingRight: Bool
+        let chargingCase: Bool
+        let chargingSingle: Bool
         let leftInEar: Bool?
         let rightInEar: Bool?
 
@@ -33,6 +37,10 @@ public final class BluetoothConnectionWatcher {
             self.right = bat?.right
             self.caseBox = bat?.caseBox
             self.single = bat?.single
+            self.chargingLeft = bat?.chargingLeft ?? false
+            self.chargingRight = bat?.chargingRight ?? false
+            self.chargingCase = bat?.chargingCase ?? false
+            self.chargingSingle = bat?.chargingSingle ?? false
             self.leftInEar = wear?.leftInEar
             self.rightInEar = wear?.rightInEar
         }
@@ -55,6 +63,7 @@ public final class BluetoothConnectionWatcher {
     private var onConnectionChanged: (@Sendable () -> Void)?
     private var onNativeStateChanged: (@Sendable () -> Void)?
     private var onClassicSessionUnsupported: (@Sendable () -> Void)?
+    private var onBatteryTick: (@Sendable () -> Void)?
     private var connectTarget: ConnectNotificationTarget?
     private var connectNotification: IOBluetoothUserNotification?
 
@@ -64,13 +73,15 @@ public final class BluetoothConnectionWatcher {
         interval: TimeInterval = 3.0,
         onChange: (@Sendable () -> Void)? = nil,
         onNativeStateChanged: (@Sendable () -> Void)? = nil,
-        onClassicSessionUnsupported: (@Sendable () -> Void)? = nil
+        onClassicSessionUnsupported: (@Sendable () -> Void)? = nil,
+        onBatteryTick: (@Sendable () -> Void)? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
             self.onConnectionChanged = onChange
             self.onNativeStateChanged = onNativeStateChanged
             self.onClassicSessionUnsupported = onClassicSessionUnsupported
+            self.onBatteryTick = onBatteryTick
             self.consecutiveClassicUnsupportedCount = 0
             guard self.timer == nil else { return }
             let t = DispatchSource.makeTimerSource(queue: self.queue)
@@ -167,6 +178,11 @@ public final class BluetoothConnectionWatcher {
             onConnectionChanged?()
         } else if nativeChanged {
             onNativeStateChanged?()
+        }
+
+        // 有已连接耳机时复用 3 秒采样驱动电池与音频工况快照（Rust 侧做语义去重与 5 分钟心跳）
+        if now.values.contains(true) {
+            onBatteryTick?()
         }
 
         // 检查底层经典蓝牙会话是否被 bluetoothd 锁死在 .unsupported

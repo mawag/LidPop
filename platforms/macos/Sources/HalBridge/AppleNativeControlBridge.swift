@@ -229,10 +229,31 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
             }
             return v
         }
-        let left = validPercent("batteryPercentLeft")
-        let right = validPercent("batteryPercentRight")
-        let caseBox = validPercent("batteryPercentCase")
-        let single = validPercent("batteryPercentSingle")
+        var left = validPercent("batteryPercentLeft")
+        var right = validPercent("batteryPercentRight")
+        var caseBox = validPercent("batteryPercentCase")
+        var single = validPercent("batteryPercentSingle")
+        var chargingLeft = false
+        var chargingRight = false
+        var chargingCase = false
+        var chargingSingle = false
+
+        // 结合 IOPS 补全充电状态与缺失电量；仅在同 productId 唯一命中时采信，严禁按设备名猜配
+        if let pid = readDeviceIds(device: device).productId {
+            let matches = AccessoryPowerMonitor.readConnectedAppleBatteries()
+                .filter { $0.productId == pid }
+            if matches.count == 1, let iops = matches.first {
+                left = left ?? iops.left
+                right = right ?? iops.right
+                caseBox = caseBox ?? iops.caseBox
+                single = single ?? iops.single
+                chargingLeft = iops.chargingLeft
+                chargingRight = iops.chargingRight
+                chargingCase = iops.chargingCase
+                chargingSingle = iops.chargingSingle
+            }
+        }
+
         if left == nil && right == nil && caseBox == nil && single == nil {
             return nil
         }
@@ -241,10 +262,10 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
             right: right,
             caseBox: caseBox,
             single: single,
-            chargingLeft: false,
-            chargingRight: false,
-            chargingCase: false,
-            chargingSingle: false
+            chargingLeft: chargingLeft,
+            chargingRight: chargingRight,
+            chargingCase: chargingCase,
+            chargingSingle: chargingSingle
         )
     }
 
