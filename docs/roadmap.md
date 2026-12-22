@@ -63,7 +63,7 @@
   btleplug 的 `CentralState` 只有开 / 关 / 未知，分不出未授权，所以没改 `ble.rs`，改在 Swift 侧新增 `BluetoothAvailabilityMonitor`（只读 `CBCentralManager`，不扫描，关掉系统自带的开蓝牙弹框）。菜单栏列表区顶部出引导卡（放在定高区域内，面板总高不变），关闭态跳蓝牙设置，未授权跳「隐私与安全性 → 蓝牙」；顶栏状态点变琥珀色。启动时因没授权导致扫描失败的，蓝牙恢复可用后自动重试 `start()`。
   授权后没重启的情况：实测在系统设置里补开权限后，进程内的 `CBManager.authorization` 和 CoreBluetooth 状态都不会变，重建 `CBCentralManager` 也没用，只能重启。所以每次点开面板、当前又是未授权时，用 `--probe-bluetooth-authorization` 参数拉起自己的可执行文件当探针（`App.init` 里读完授权就 `exit`，不建界面），探针读到已允许就把提示切成「蓝牙权限已开启，重启后生效」+「立即重启」（用 `NSWorkspace.openApplication` + `createsNewApplicationInstance` 先拉起新实例，回调成功后再退出当前进程；最初写的「子进程等退出再 `open`」不行，App 退出时子进程会被系统一并清掉）。
   遗留：真机只验证了编译和零警告；关蓝牙、撤销授权、授权后免重启恢复 / 一键重启这几条路径，还要在 `/Applications` 安装版上点一遍。
-- [ ] **`/Applications` 实机回归并发布 `v0.1.0-rc.2`**
+- [x] **`/Applications` 实机回归并发布 `v0.1.0-rc.2`**
   PR #9～#12 及发版收口补丁尚未打新 Release tag。挂载 DMG 装进 `/Applications` 验证开机自启重启拉起（含 `requiresApproval` 分支）、关蓝牙 / 撤销授权 / 一键重启引导、中英来回切换后设置页卡片与下拉框刷新，以及 x86_64 实机冒烟后，发一版新预发布，把 `lidpop-capture-macos-universal` 同步放给社区。
 - [x] **拆分 `SettingsView.swift`**（2026-12-17，工程防膨胀）
   原 1,059 行拆到 `Sources/LidPopApp/Settings/`：`SettingsView.swift`（窗口、保存与底栏，217 行）、`SettingsProximityCards.swift`（近场校准：信号监测、阈值、弹窗节奏）、`SettingsGeneralSection.swift`（通用偏好与开机自启）、`DeviceManagerSheet.swift`（绑定与忽略）、`SkinAppearanceCard.swift`（皮肤与单机外观）。纯搬运，视图结构和状态归属不变，只把「暂停读数」的快照状态挪进了监测卡片自己。
