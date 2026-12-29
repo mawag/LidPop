@@ -222,10 +222,24 @@ struct BatteryAnalyticsView: View {
                         total: Double(max(t.requiredSessions, 1))
                     )
                     .controlSize(.mini)
-                    Text(L10n.f("battery.card.trend.span", Int(t.currentSpanDays), Int(t.requiredSpanDays)))
+                    if let anchor = t.anchorProfile {
+                        Text(
+                            L10n.f(
+                                "battery.card.trend.span_with_profile",
+                                BatteryTextHelper.profileTitle(anchor),
+                                Int(t.currentSpanDays),
+                                Int(t.requiredSpanDays)
+                            )
+                        )
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    } else {
+                        Text(L10n.f("battery.card.trend.span", Int(t.currentSpanDays), Int(t.requiredSpanDays)))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 case .baselineReady:
                     Text(L10n.t("battery.card.trend.ready"))
                         .font(.system(size: 16, weight: .bold))
@@ -255,13 +269,30 @@ struct BatteryAnalyticsView: View {
             if currentFormFactor == .twsWithCase {
                 metricCard(title: L10n.t("battery.card.balance.title")) {
                     if let bal = report.balance {
-                        Text(BatteryTextHelper.balanceTitle(bal.severity))
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(BatteryTextHelper.balanceColor(bal.severity))
-                        Text(String(format: "L %.1f · R %.1f %%/h", bal.leftDrainPctPerHour, bal.rightDrainPctPerHour))
-                            .font(.system(size: 10.5).monospacedDigit())
+                        if bal.sampleSessions < 3 {
+                            Text(L10n.t("battery.balance.observing"))
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.secondary)
+                            Text(
+                                L10n.f(
+                                    "battery.card.balance.observing_sub",
+                                    bal.leftDrainPctPerHour,
+                                    bal.rightDrainPctPerHour,
+                                    Int(bal.sampleSessions)
+                                )
+                            )
+                            .font(.system(size: 10).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        } else {
+                            Text(BatteryTextHelper.balanceTitle(bal.severity))
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(BatteryTextHelper.balanceColor(bal.severity))
+                            Text(String(format: "L %.1f · R %.1f %%/h", bal.leftDrainPctPerHour, bal.rightDrainPctPerHour))
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     } else {
                         Text("--")
                             .font(.system(size: 22, weight: .bold))

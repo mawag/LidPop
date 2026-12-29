@@ -19,6 +19,15 @@ const MAX_VALID_DRAIN_RATE: f64 = 80.0;
 /// 充电会话有效门槛：至少 5 分钟且至少充入 5%
 const VALID_CHARGE_MIN_DURATION_MS: u64 = 5 * 60 * 1000;
 const VALID_CHARGE_MIN_GAIN_PCT: u8 = 5;
+/// 会话列表保留的最短放电时长（2 分钟，过滤 0 分钟与极短抖动碎片）
+const MIN_VISIBLE_DISCHARGE_MS: u64 = 2 * 60 * 1000;
+/// 计算小时掉电速率所需的最短连续子区间时长（5 分钟，防止短时掉 1% 算出极端速率）
+const MIN_RATE_SPAN_MS: u64 = 5 * 60 * 1000;
+/// 充电速率合理上限（每 10 分钟最多充入 100%）
+const MAX_VALID_CHARGE_RATE_PER_10MIN: f64 = 100.0;
+/// 时间线非充电态触发切段的单步异常回升 / 断崖下跌阈值（%）
+const TIMELINE_MAX_UNCHARGED_RISE_PCT: u8 = 5;
+const TIMELINE_MAX_UNCHARGED_DROP_PCT: u8 = 15;
 /// 主导工况时间占比门槛（80%）
 const DOMINANT_PROFILE_SHARE: f64 = 0.80;
 /// 趋势对比所需的最少总跨度（天）与独立样本数
@@ -148,12 +157,20 @@ fn has_discharge_rebound(
     }
 }
 
+/// 单耳在放电会话内最长非充电连续子区间的结算结果
+struct EarDischargeSpan {
+    start_val: u8,
+    end_val: u8,
+    drop: u8,
+    rate: Option<f64>,
+}
+
 /// 在 TWS 放电段内，提取某一耳最长的非充电连续读数子区间并结算掉电幅度与速率
 fn compute_ear_discharge_rate(
     points: &[&BatterySample],
     get_val: impl Fn(&BatterySample) -> Option<u8>,
     is_charging: impl Fn(&BatterySample) -> bool,
-) -> (Option<u8>, Option<f64>) {
+) -> Option<EarDischargeSpan> {
     let mut best_span: Option<(u64, u8, u8)> = None;
     let mut cur_start: Option<(u64, u8)> = None;
     let mut cur_last: Option<(u64, u8)> = None;
@@ -182,15 +199,21 @@ fn compute_ear_discharge_rate(
         }
     }
 
-    let Some((dur_ms, start_v, end_v)) = best_span else {
-        return (None, None);
+    let (dur_ms, start_val, end_val) = best_span?;
+    let drop = start_val.saturating_sub(end_val);
+    let rate = if dur_ms >= MIN_RATE_SPAN_MS {
+        let hours = (dur_ms as f64) / 3_600_000.0;
+        let r = (drop as f64) / hours;
+        (hours > 0.0 && r > MIN_VALID_DRAIN_RATE && r <= MAX_VALID_DRAIN_RATE).then_some(r)
+    } else {
+        None
     };
-    let drop = start_v.saturating_sub(end_v);
-    let hours = (dur_ms as f64) / 3_600_000.0;
-    if hours <= 0.0 {
-        return (Some(drop), None);
-    }
-    (Some(drop), Some((drop as f64) / hours))
+    Some(EarDischargeSpan {
+        start_val,
+        end_val,
+        drop,
+        rate,
+    })
 }
 
 fn finalize_discharge(
@@ -204,31 +227,92 @@ fn finalize_discharge(
     let first = points[0];
     let last = points[points.len() - 1];
     let duration_ms = last.ts_ms.saturating_sub(first.ts_ms);
-    if duration_ms == 0 {
+    // 过滤极短噪声碎片，避免界面出现 0 分钟或几秒钟的无效会话
+    if duration_ms < MIN_VISIBLE_DISCHARGE_MS {
         return None;
     }
 
-    let (drop_left, drop_right, drop_single, left_rate, right_rate, drain_rate, effective_drop) =
-        match form_factor {
-            FormFactor::OverEarSingle => {
-                let (d_opt, r_opt) =
-                    compute_ear_discharge_rate(points, |p| p.single, |p| p.charging_single);
-                (None, None, d_opt, None, None, r_opt, d_opt.unwrap_or(0))
-            }
-            FormFactor::TwsWithCase => {
-                let (dl, rl) = compute_ear_discharge_rate(points, |p| p.left, |p| p.charging_left);
-                let (dr, rr) =
-                    compute_ear_discharge_rate(points, |p| p.right, |p| p.charging_right);
-                let combined_rate = match (rl, rr) {
+    let (
+        start_left,
+        end_left,
+        start_right,
+        end_right,
+        start_single,
+        end_single,
+        drop_left,
+        drop_right,
+        drop_single,
+        left_rate,
+        right_rate,
+        drain_rate,
+        effective_drop,
+    ) = match form_factor {
+        FormFactor::OverEarSingle => {
+            let single_span =
+                compute_ear_discharge_rate(points, |p| p.single, |p| p.charging_single);
+            let d_opt = single_span.as_ref().map(|s| s.drop);
+            let r_opt = single_span
+                .as_ref()
+                .and_then(|s| s.rate)
+                .filter(|_| duration_ms >= MIN_RATE_SPAN_MS);
+            (
+                first.left,
+                last.left,
+                first.right,
+                last.right,
+                single_span.as_ref().map(|s| s.start_val).or(first.single),
+                single_span.as_ref().map(|s| s.end_val).or(last.single),
+                None,
+                None,
+                d_opt,
+                None,
+                None,
+                r_opt,
+                d_opt.unwrap_or(0),
+            )
+        }
+        FormFactor::TwsWithCase => {
+            let left_span = compute_ear_discharge_rate(points, |p| p.left, |p| p.charging_left);
+            let right_span = compute_ear_discharge_rate(points, |p| p.right, |p| p.charging_right);
+            let dl = left_span.as_ref().map(|s| s.drop);
+            let dr = right_span.as_ref().map(|s| s.drop);
+            let rl = left_span
+                .as_ref()
+                .and_then(|s| s.rate)
+                .filter(|_| duration_ms >= MIN_RATE_SPAN_MS);
+            let rr = right_span
+                .as_ref()
+                .and_then(|s| s.rate)
+                .filter(|_| duration_ms >= MIN_RATE_SPAN_MS);
+            let combined_rate = if duration_ms >= MIN_RATE_SPAN_MS {
+                match (rl, rr) {
                     (Some(a), Some(b)) => Some((a + b) / 2.0),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
-                };
-                let eff_drop = dl.unwrap_or(0).max(dr.unwrap_or(0));
-                (dl, dr, None, rl, rr, combined_rate, eff_drop)
-            }
-        };
+                }
+                .filter(|&r| r > MIN_VALID_DRAIN_RATE && r <= MAX_VALID_DRAIN_RATE)
+            } else {
+                None
+            };
+            let eff_drop = dl.unwrap_or(0).max(dr.unwrap_or(0));
+            (
+                left_span.as_ref().map(|s| s.start_val).or(first.left),
+                left_span.as_ref().map(|s| s.end_val).or(last.left),
+                right_span.as_ref().map(|s| s.start_val).or(first.right),
+                right_span.as_ref().map(|s| s.end_val).or(last.right),
+                first.single,
+                last.single,
+                dl,
+                dr,
+                None,
+                rl,
+                rr,
+                combined_rate,
+                eff_drop,
+            )
+        }
+    };
 
     let rate_valid = drain_rate
         .map(|r| r > MIN_VALID_DRAIN_RATE && r <= MAX_VALID_DRAIN_RATE)
@@ -237,25 +321,20 @@ fn finalize_discharge(
         && effective_drop >= VALID_DISCHARGE_MIN_DROP_PCT
         && rate_valid;
 
-    // 过滤极短且无变化的碎片（避免 1 个点抖动产生无意义会话）
-    if duration_ms < 60_000 && effective_drop == 0 {
-        return None;
-    }
-
     Some(BatterySession {
         start_ms: first.ts_ms,
         end_ms: last.ts_ms,
         duration_ms,
         kind: SessionKind::Discharge,
         profile: dominant_profile(points),
-        start_left: first.left,
-        start_right: first.right,
+        start_left,
+        start_right,
         start_case_box: first.case_box,
-        start_single: first.single,
-        end_left: last.left,
-        end_right: last.right,
+        start_single,
+        end_left,
+        end_right,
         end_case_box: last.case_box,
-        end_single: last.single,
+        end_single,
         drop_left,
         drop_right,
         drop_single,
@@ -308,11 +387,13 @@ fn finalize_charge(
     };
 
     let mins = (duration_ms as f64) / 60_000.0;
-    let rate_per_10min = if mins > 0.0 && max_gain > 0 {
-        Some((max_gain as f64) / (mins / 10.0))
-    } else {
-        None
-    };
+    let rate_per_10min =
+        if duration_ms >= VALID_CHARGE_MIN_DURATION_MS && mins > 0.0 && max_gain > 0 {
+            let r = (max_gain as f64) / (mins / 10.0);
+            (r <= MAX_VALID_CHARGE_RATE_PER_10MIN).then_some(r)
+        } else {
+            None
+        };
     let is_valid = duration_ms >= VALID_CHARGE_MIN_DURATION_MS
         && max_gain >= VALID_CHARGE_MIN_GAIN_PCT
         && rate_per_10min.is_some();
@@ -445,7 +526,44 @@ pub fn merge_sessions(
     merged
 }
 
-/// 生成供 Swift Charts 渲染的时间线序列（跨断连/休眠自动递增 `segment_id` 并保端点抽稀）
+/// 判断相邻两条时间线样本之间是否应切开线段（避免跨断连/充放电切换/异常突跳拉出垂直刺线）
+fn should_split_timeline(prev: &BatterySample, cur: &BatterySample) -> bool {
+    if cur.ts_ms.saturating_sub(prev.ts_ms) > SESSION_MAX_GAP_MS {
+        return true;
+    }
+    if cur.precision != prev.precision {
+        return true;
+    }
+    if cur.charging_left != prev.charging_left
+        || cur.charging_right != prev.charging_right
+        || cur.charging_single != prev.charging_single
+    {
+        return true;
+    }
+    let has_jump = |p: Option<u8>, c: Option<u8>, p_chg: bool, c_chg: bool| -> bool {
+        if p_chg || c_chg {
+            return false;
+        }
+        matches!((p, c), (Some(pv), Some(cv))
+            if cv > pv.saturating_add(TIMELINE_MAX_UNCHARGED_RISE_PCT)
+                || pv > cv.saturating_add(TIMELINE_MAX_UNCHARGED_DROP_PCT))
+    };
+    has_jump(prev.left, cur.left, prev.charging_left, cur.charging_left)
+        || has_jump(
+            prev.right,
+            cur.right,
+            prev.charging_right,
+            cur.charging_right,
+        )
+        || has_jump(
+            prev.single,
+            cur.single,
+            prev.charging_single,
+            cur.charging_single,
+        )
+}
+
+/// 生成供 Swift Charts 渲染的时间线序列（跨断连/休眠/充放电切换/异常突跳自动递增 `segment_id` 并保端点抽稀）
 pub fn build_timeline(
     samples: &[BatterySample],
     range_start_ms: u64,
@@ -459,23 +577,23 @@ pub fn build_timeline(
 
     let mut points = Vec::new();
     let mut segment_id: u32 = 0;
-    let mut prev_ts: Option<u64> = None;
+    let mut prev_sample: Option<&BatterySample> = None;
     let mut need_new_seg = false;
 
     for s in sorted {
         if s.is_system_event() || !s.connected || !s.has_battery() {
-            if prev_ts.is_some() {
+            if prev_sample.is_some() {
                 need_new_seg = true;
             }
             continue;
         }
-        if let Some(pt) = prev_ts {
-            if need_new_seg || s.ts_ms.saturating_sub(pt) > SESSION_MAX_GAP_MS {
+        if let Some(prev) = prev_sample {
+            if need_new_seg || should_split_timeline(prev, s) {
                 segment_id = segment_id.saturating_add(1);
             }
         }
         need_new_seg = false;
-        prev_ts = Some(s.ts_ms);
+        prev_sample = Some(s);
         points.push(BatteryTimelinePoint {
             ts_ms: s.ts_ms,
             segment_id,
@@ -1363,5 +1481,101 @@ mod tests {
         assert_eq!(tl[0].segment_id, 0);
         assert_eq!(tl[1].segment_id, 1);
         assert_eq!(tl[2].segment_id, 2);
+    }
+
+    #[test]
+    fn 极短碎片被过滤且异常极端速率不外泄() {
+        let t = 60_000u64;
+        // 1 分钟碎片应直接过滤
+        let tiny = vec![
+            tws_sample(0, Some(90), Some(90), false, true, Some(AncMode::Off)),
+            tws_sample(t, Some(80), Some(80), false, true, Some(AncMode::Off)),
+        ];
+        assert!(extract_sessions(&tiny, FormFactor::TwsWithCase, &[]).is_empty());
+
+        // 6 分钟暴跌 20%（折合 200%/h，超上限 80%/h），速率应置为 None 且标记无效
+        let spike = vec![
+            tws_sample(0, Some(90), Some(90), false, true, Some(AncMode::Off)),
+            tws_sample(6 * t, Some(70), Some(70), false, true, Some(AncMode::Off)),
+        ];
+        let sessions = extract_sessions(&spike, FormFactor::TwsWithCase, &[]);
+        assert_eq!(sessions.len(), 1);
+        assert!(!sessions[0].is_valid);
+        assert!(sessions[0].drain_rate_pct_per_hour.is_none());
+        assert!(sessions[0].left_drain_rate.is_none());
+        assert!(sessions[0].right_drain_rate.is_none());
+    }
+
+    #[test]
+    fn 单耳中途入盒仍保留子区间真实起止电量() {
+        let t = 60_000u64;
+        let samples = vec![
+            tws_sample(
+                0,
+                Some(82),
+                Some(86),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            tws_sample(
+                10 * t,
+                Some(78),
+                Some(82),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            tws_sample(
+                20 * t,
+                Some(74),
+                Some(78),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            // 左耳中途停止上报（None），右耳继续放电
+            tws_sample(
+                30 * t,
+                None,
+                Some(74),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+        ];
+        let sessions = extract_sessions(&samples, FormFactor::TwsWithCase, &[]);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].start_left, Some(82));
+        assert_eq!(sessions[0].end_left, Some(74));
+        assert_eq!(sessions[0].start_right, Some(86));
+        assert_eq!(sessions[0].end_right, Some(74));
+        assert!(sessions[0].left_drain_rate.is_some());
+        assert!(sessions[0].right_drain_rate.is_some());
+    }
+
+    #[test]
+    fn 时间线在充放电切换_精度切换与异常突跳处递增_segment_id() {
+        let t = 60_000u64;
+        let mut coarse = tws_sample(2 * t, Some(88), Some(88), false, true, None);
+        coarse.precision = BatteryPrecision::Coarse10Pct;
+
+        let samples = vec![
+            // 段 0
+            tws_sample(0, Some(90), Some(90), false, true, None),
+            // 充放电切换 -> 段 1
+            tws_sample(t, Some(90), Some(90), true, false, None),
+            // 充电切回 + 精度切换 -> 段 2
+            coarse,
+            // 精度切回 -> 段 3
+            tws_sample(3 * t, Some(88), Some(88), false, true, None),
+            // 非充电单步回升 +6% (>5%) -> 段 4
+            tws_sample(4 * t, Some(94), Some(88), false, true, None),
+            // 非充电单步断崖下跌 -16% (>15%) -> 段 5
+            tws_sample(5 * t, Some(78), Some(88), false, true, None),
+        ];
+        let tl = build_timeline(&samples, 0, 100);
+        let segs: Vec<u32> = tl.iter().map(|p| p.segment_id).collect();
+        assert_eq!(segs, vec![0, 1, 2, 3, 4, 5]);
     }
 }

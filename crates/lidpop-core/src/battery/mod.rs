@@ -27,6 +27,8 @@ pub const RAW_RETENTION_DAYS: u32 = 180;
 pub const BASELINE_MIN_SESSIONS: u32 = 5;
 /// 建立个人基线所需的最少时间跨度（天）
 pub const BASELINE_MIN_SPAN_DAYS: u32 = 7;
+/// TWS 双耳均衡度正式评级所需的最少双耳同时有效会话数
+pub const BALANCE_MIN_SESSIONS: u32 = 3;
 /// 个人基线与近期对比窗口长度（天）
 pub const BASELINE_WINDOW_DAYS: u32 = 30;
 /// 一天与一周的毫秒数

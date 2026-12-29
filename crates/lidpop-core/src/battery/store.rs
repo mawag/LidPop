@@ -4,8 +4,8 @@ use super::analyzer::{build_report, extract_sessions, merge_sessions};
 use super::{
     format_iso8601_utc, mac_to_slug, year_month_from_ms, BatteryDeviceMeta, BatteryDeviceSummary,
     BatteryExportFormat, BatteryReport, BatterySample, BatterySampleInput, BatterySource,
-    BatterySummaryCache, BatteryTimeRange, SampleEventKind, HEARTBEAT_INTERVAL_MS, MS_PER_DAY,
-    RAW_RETENTION_DAYS,
+    BatterySummaryCache, BatteryTimeRange, SampleEventKind, BALANCE_MIN_SESSIONS,
+    HEARTBEAT_INTERVAL_MS, MS_PER_DAY, RAW_RETENTION_DAYS,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -424,7 +424,11 @@ impl BatteryStore {
                     .primary_stat
                     .as_ref()
                     .map(|p| p.estimated_full_hours),
-                balance_severity: report.balance.as_ref().map(|b| b.severity),
+                balance_severity: report
+                    .balance
+                    .as_ref()
+                    .filter(|b| b.sample_sessions >= BALANCE_MIN_SESSIONS)
+                    .map(|b| b.severity),
                 last_seen_ms: meta.last_seen_ms,
             });
         }
@@ -685,6 +689,65 @@ mod tests {
 
         store.clear_device("00:bb:43:11:22:33").unwrap();
         assert!(store.list_devices(base).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 双耳样本不足三次时不暴露均衡告警摘要() {
+        let dir = tmp_dir("balance-min-sessions");
+        let mut store = BatteryStore::new(dir.clone());
+        let base = 1_797_921_000_000u64;
+
+        let mk_tws = |ts_ms: u64, left: u8, right: u8| BatterySampleInput {
+            mac: "11:22:33:44:55:66".into(),
+            name: "TWS Test".into(),
+            brand: "xiaomi".into(),
+            model_id: Some("0x506C".into()),
+            form_factor: FormFactor::TwsWithCase,
+            ts_ms,
+            source: BatterySource::ControlChannel,
+            precision: BatteryPrecision::Exact1Pct,
+            connected: true,
+            battery: BatteryInfo {
+                left: Some(left),
+                right: Some(right),
+                case_box: Some(80),
+                ..Default::default()
+            },
+            audio_active: true,
+            mic_active: false,
+            anc_mode: Some(AncMode::NoiseCancellation),
+            wear: None,
+        };
+
+        // 写入 3 段各 30 分钟且间隔 2 小时以上的双耳放电会话（故意制造显著差异）
+        let add_session = |store: &mut BatteryStore, offset_ms: u64| {
+            let s = base + offset_ms;
+            store.record_sample(mk_tws(s, 90, 90), true).unwrap();
+            store
+                .record_sample(mk_tws(s + 10 * 60_000, 88, 82), true)
+                .unwrap();
+            store
+                .record_sample(mk_tws(s + 20 * 60_000, 86, 74), true)
+                .unwrap();
+            store
+                .record_sample(mk_tws(s + 30 * 60_000, 84, 66), true)
+                .unwrap();
+        };
+
+        add_session(&mut store, 0);
+        add_session(&mut store, 2 * 3_600_000);
+        let s2 = store.list_devices(base + 4 * 3_600_000);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].valid_session_count, 2);
+        assert!(s2[0].balance_severity.is_none());
+
+        add_session(&mut store, 4 * 3_600_000);
+        let s3 = store.list_devices(base + 6 * 3_600_000);
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].valid_session_count, 3);
+        assert!(s3[0].balance_severity.is_some());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

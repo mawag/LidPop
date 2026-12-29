@@ -89,6 +89,33 @@ struct BatteryTimelineChartView: View {
         let partLabel: String
     }
 
+    private static let maxChannelGapMs: UInt64 = 12 * 60_000
+
+    private struct ChannelTracker {
+        var subSegment: UInt32 = 0
+        var lastSegmentId: UInt32? = nil
+        var lastTsMs: UInt64? = nil
+        var sawMissing: Bool = false
+
+        mutating func nextSeriesKey(prefix: String, segmentId: UInt32, tsMs: UInt64) -> String {
+            if let prevSeg = lastSegmentId, let prevTs = lastTsMs {
+                if prevSeg != segmentId || sawMissing || tsMs > prevTs + BatteryTimelineChartView.maxChannelGapMs {
+                    subSegment += 1
+                }
+            }
+            lastSegmentId = segmentId
+            lastTsMs = tsMs
+            sawMissing = false
+            return "\(prefix)-\(segmentId)-\(subSegment)"
+        }
+
+        mutating func markMissing() {
+            if lastTsMs != nil {
+                sawMissing = true
+            }
+        }
+    }
+
     private var chartData: [ChartPoint] {
         var rows: [ChartPoint] = []
         let leftLabel = L10n.t("battery.part.left")
@@ -96,25 +123,55 @@ struct BatteryTimelineChartView: View {
         let caseLabel = L10n.t("battery.part.case")
         let singleLabel = L10n.t("battery.part.single")
 
+        var singleTracker = ChannelTracker()
+        var leftTracker = ChannelTracker()
+        var rightTracker = ChannelTracker()
+        var caseTracker = ChannelTracker()
+
         for (idx, p) in report.timeline.enumerated() {
             let date = Date(timeIntervalSince1970: Double(p.tsMs) / 1000.0)
             if formFactor == .overEarSingle {
                 if let s = p.single {
-                    rows.append(ChartPoint(id: "s-\(idx)", date: date, percent: Int(s), seriesKey: "s-\(p.segmentId)", partLabel: singleLabel))
+                    let key = singleTracker.nextSeriesKey(prefix: "s", segmentId: p.segmentId, tsMs: p.tsMs)
+                    rows.append(ChartPoint(id: "s-\(idx)", date: date, percent: Int(s), seriesKey: key, partLabel: singleLabel))
+                } else {
+                    singleTracker.markMissing()
                 }
             } else {
                 if let l = p.left {
-                    rows.append(ChartPoint(id: "l-\(idx)", date: date, percent: Int(l), seriesKey: "l-\(p.segmentId)", partLabel: leftLabel))
+                    let key = leftTracker.nextSeriesKey(prefix: "l", segmentId: p.segmentId, tsMs: p.tsMs)
+                    rows.append(ChartPoint(id: "l-\(idx)", date: date, percent: Int(l), seriesKey: key, partLabel: leftLabel))
+                } else {
+                    leftTracker.markMissing()
                 }
                 if let r = p.right {
-                    rows.append(ChartPoint(id: "r-\(idx)", date: date, percent: Int(r), seriesKey: "r-\(p.segmentId)", partLabel: rightLabel))
+                    let key = rightTracker.nextSeriesKey(prefix: "r", segmentId: p.segmentId, tsMs: p.tsMs)
+                    rows.append(ChartPoint(id: "r-\(idx)", date: date, percent: Int(r), seriesKey: key, partLabel: rightLabel))
+                } else {
+                    rightTracker.markMissing()
                 }
                 if let c = p.caseBox {
-                    rows.append(ChartPoint(id: "c-\(idx)", date: date, percent: Int(c), seriesKey: "c-\(p.segmentId)", partLabel: caseLabel))
+                    let key = caseTracker.nextSeriesKey(prefix: "c", segmentId: p.segmentId, tsMs: p.tsMs)
+                    rows.append(ChartPoint(id: "c-\(idx)", date: date, percent: Int(c), seriesKey: key, partLabel: caseLabel))
+                } else {
+                    caseTracker.markMissing()
                 }
             }
         }
         return rows
+    }
+
+    private var timelineAxisDateFormat: String {
+        guard let first = chartData.first?.date, let last = chartData.last?.date else {
+            return "M/d"
+        }
+        return last.timeIntervalSince(first) <= 36 * 3600 ? "HH:mm" : "M/d"
+    }
+
+    private func formatAxisDate(_ date: Date, format: String) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = format
+        return fmt.string(from: date)
     }
 
     var body: some View {
@@ -149,6 +206,18 @@ struct BatteryTimelineChartView: View {
                             caseLabel: LidPopPalette.batteryAmber,
                         ]
                 )
+                .chartXAxis {
+                    let axisFormat = timelineAxisDateFormat
+                    AxisMarks(values: .automatic(desiredCount: 5)) { value in
+                        AxisGridLine()
+                        AxisValueLabel {
+                            if let date = value.as(Date.self) {
+                                Text(formatAxisDate(date, format: axisFormat))
+                                    .font(.system(size: 10).monospacedDigit())
+                            }
+                        }
+                    }
+                }
                 .chartYAxis {
                     AxisMarks(values: [0, 25, 50, 75, 100]) { value in
                         AxisGridLine()
@@ -160,6 +229,7 @@ struct BatteryTimelineChartView: View {
                         }
                     }
                 }
+                .padding(.trailing, 12)
                 .frame(minHeight: 240, maxHeight: .infinity)
             }
         }
@@ -176,6 +246,39 @@ struct BatteryTimelineChartView: View {
 struct BatteryProfileAndTrendView: View {
     let report: FfiBatteryReport
 
+    /// 活跃听音与通话工况置前，混合工况居中，连接待机排在末尾避免被误读为听音续航
+    private var orderedProfileStats: [FfiProfileBatteryStat] {
+        report.profileStats.sorted { a, b in
+            let ra = profileDisplayRank(a.profile)
+            let rb = profileDisplayRank(b.profile)
+            if ra != rb { return ra < rb }
+            if a.sessionCount != b.sessionCount { return a.sessionCount > b.sessionCount }
+            return a.totalDurationMins > b.totalDurationMins
+        }
+    }
+
+    private func profileDisplayRank(_ profile: FfiUsageProfile) -> Int {
+        switch profile {
+        case .connectedIdle: return 2
+        case .mixed: return 1
+        default: return 0
+        }
+    }
+
+    private var weeklyDates: [Date] {
+        report.weeklyTrend.map { Date(timeIntervalSince1970: Double($0.weekStartMs) / 1000.0) }
+    }
+
+    /// 给首尾周点留出半天左右留白，避免圆点贴在左右坐标轴线上
+    private var weeklyXDomain: ClosedRange<Date>? {
+        guard let first = weeklyDates.first, let last = weeklyDates.last, first < last else {
+            return nil
+        }
+        let span = last.timeIntervalSince(first)
+        let pad = max(12 * 3600, span * 0.08)
+        return first.addingTimeInterval(-pad)...last.addingTimeInterval(pad)
+    }
+
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 12) {
@@ -183,19 +286,23 @@ struct BatteryProfileAndTrendView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L10n.t("battery.chart.profiles.title"))
                         .font(.system(size: 12.5, weight: .semibold))
-                    if report.profileStats.isEmpty {
+                    if orderedProfileStats.isEmpty {
                         Text(L10n.t("battery.chart.profiles.empty"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 18)
                     } else {
-                        Chart(report.profileStats, id: \.profile) { stat in
+                        Chart(orderedProfileStats, id: \.profile) { stat in
                             BarMark(
                                 x: .value(L10n.t("battery.chart.axis.hours"), stat.estimatedFullHours),
                                 y: .value(L10n.t("battery.chart.axis.profile"), BatteryTextHelper.profileTitle(stat.profile))
                             )
-                            .foregroundStyle(Color.accentColor.gradient)
+                            .foregroundStyle(
+                                stat.profile == .connectedIdle
+                                    ? Color.secondary.opacity(0.45).gradient
+                                    : Color.accentColor.gradient
+                            )
                             .cornerRadius(4)
                             .annotation(position: .trailing) {
                                 Text(L10n.f("battery.profile.bar_label", stat.estimatedFullHours, stat.medianDrainPctPerHour, Int(stat.sessionCount)))
@@ -203,7 +310,7 @@ struct BatteryProfileAndTrendView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .frame(height: max(110, CGFloat(report.profileStats.count) * 42))
+                        .frame(height: max(110, CGFloat(orderedProfileStats.count) * 42))
                     }
                 }
                 .padding(14)
@@ -235,8 +342,33 @@ struct BatteryProfileAndTrendView: View {
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 18)
+                    } else if report.weeklyTrend.count == 1, let single = report.weeklyTrend.first {
+                        HStack(spacing: 12) {
+                            Image(systemName: "chart.line.uptrend.xyaxis")
+                                .font(.system(size: 18))
+                                .foregroundStyle(LidPopPalette.ancIndigo)
+                                .frame(width: 34, height: 34)
+                                .background(LidPopPalette.ancIndigo.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(
+                                    L10n.f(
+                                        "battery.chart.weekly.single_week_val",
+                                        BatteryTextHelper.formatHours(single.estimatedFullHours),
+                                        Int(single.sessionCount)
+                                    )
+                                )
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                Text(L10n.t("battery.chart.weekly.single_week_hint"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 12)
                     } else {
-                        Chart {
+                        let dates = weeklyDates
+                        let showPointLabels = report.weeklyTrend.count <= 6
+                        let chart = Chart {
                             ForEach(report.weeklyTrend, id: \.weekStartMs) { pt in
                                 let d = Date(timeIntervalSince1970: Double(pt.weekStartMs) / 1000.0)
                                 LineMark(
@@ -251,6 +383,13 @@ struct BatteryProfileAndTrendView: View {
                                     y: .value(L10n.t("battery.chart.axis.hours"), pt.estimatedFullHours)
                                 )
                                 .foregroundStyle(LidPopPalette.ancIndigo)
+                                .annotation(position: .top, spacing: 4) {
+                                    if showPointLabels {
+                                        Text(BatteryTextHelper.formatHours(pt.estimatedFullHours))
+                                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                             if let baseHours = report.trend.baselineEstimatedHours {
                                 RuleMark(y: .value(L10n.t("battery.chart.axis.baseline"), baseHours))
@@ -258,7 +397,37 @@ struct BatteryProfileAndTrendView: View {
                                     .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [5, 4]))
                             }
                         }
+                        .chartXAxis {
+                            if dates.count <= 8 {
+                                AxisMarks(values: dates) { value in
+                                    AxisGridLine()
+                                    AxisValueLabel {
+                                        if let date = value.as(Date.self) {
+                                            Text(formatWeekLabel(date))
+                                                .font(.system(size: 10).monospacedDigit())
+                                        }
+                                    }
+                                }
+                            } else {
+                                AxisMarks(values: .automatic(desiredCount: 6)) { value in
+                                    AxisGridLine()
+                                    AxisValueLabel {
+                                        if let date = value.as(Date.self) {
+                                            Text(formatWeekLabel(date))
+                                                .font(.system(size: 10).monospacedDigit())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.trailing, 12)
                         .frame(height: 150)
+
+                        if let domain = weeklyXDomain {
+                            chart.chartXScale(domain: domain)
+                        } else {
+                            chart
+                        }
                     }
                 }
                 .padding(14)
@@ -270,6 +439,12 @@ struct BatteryProfileAndTrendView: View {
             }
             .padding(.bottom, 4)
         }
+    }
+
+    private func formatWeekLabel(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "M/d"
+        return fmt.string(from: date)
     }
 }
 

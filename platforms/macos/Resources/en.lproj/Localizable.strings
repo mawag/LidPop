@@ -287,6 +287,7 @@
 "battery.balance.balanced" = "Balanced";
 "battery.balance.mild" = "Mild skew";
 "battery.balance.noticeable" = "Noticeable skew";
+"battery.balance.observing" = "Observing";
 "battery.confidence.low" = "Low conf.";
 "battery.confidence.medium" = "Med conf.";
 "battery.confidence.high" = "High conf.";
@@ -298,11 +299,13 @@
 "battery.card.trend.title" = "Trend vs. Baseline";
 "battery.card.trend.progress" = "%d / %d runs";
 "battery.card.trend.span" = "Span %d / %d days";
+"battery.card.trend.span_with_profile" = "%@ · %d / %d days";
 "battery.card.trend.ready" = "Baseline Ready";
 "battery.card.trend.baseline_val" = "Baseline ~%.1fh";
 "battery.card.trend.comparing_sub" = "%@ · %d recent";
 "battery.card.balance.title" = "L/R Balance";
 "battery.card.balance.empty" = "Needs dual-ear discharge";
+"battery.card.balance.observing_sub" = "L %.1f · R %.1f %%/h (%d/3)";
 "battery.card.charge.title" = "Charge Rate";
 "battery.card.charge.per_10min" = "Gain per 10 min";
 "battery.card.charge.empty" = "No valid charge runs";
@@ -322,7 +325,13 @@
 "battery.chart.weekly.title" = "Weekly Runtime Trend";
 "battery.chart.weekly.baseline_tag" = "Baseline ~%.1fh";
 "battery.chart.weekly.empty" = "Weekly runtime trends will appear as valid sessions accumulate.";
+"battery.chart.weekly.single_week_val" = "Week 1: %@ (%d valid)";
+"battery.chart.weekly.single_week_hint" = "Collect 1 more week of valid runs to plot the trend curve.";
 "battery.sessions.empty" = "No sessions in this time range";
+"battery.sessions.hide_short" = "Hide short runs (%d)";
+"battery.sessions.all_short_hidden" = "All sessions in this range are short runs.";
+"battery.sessions.show_short" = "Show short runs";
+"battery.sessions.insufficient_rate" = "Insufficient data";
 "battery.sessions.short_badge" = "Short";
 "battery.sessions.excluded_badge" = "Excluded";
 "battery.sessions.exclude" = "Exclude";

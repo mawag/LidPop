@@ -7,6 +7,16 @@ struct BatterySessionsListView: View {
     let formFactor: FfiFormFactor
     let onToggleExclude: (UInt64, Bool) -> Void
 
+    @State private var hideShortSessions: Bool = true
+
+    private var shortCount: Int {
+        sessions.filter { !$0.isValid }.count
+    }
+
+    private var displayedSessions: [FfiBatterySession] {
+        hideShortSessions ? sessions.filter { $0.isValid } : sessions
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if sessions.isEmpty {
@@ -21,13 +31,44 @@ struct BatterySessionsListView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.vertical, 48)
             } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(spacing: 7) {
-                        ForEach(sessions, id: \.startMs) { session in
-                            sessionRow(session)
-                        }
+                if shortCount > 0 {
+                    HStack {
+                        Spacer()
+                        Toggle(
+                            L10n.f("battery.sessions.hide_short", shortCount),
+                            isOn: $hideShortSessions
+                        )
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .controlSize(.small)
                     }
-                    .padding(10)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 9)
+                    .padding(.bottom, 2)
+                }
+
+                if displayedSessions.isEmpty {
+                    VStack(spacing: 8) {
+                        Text(L10n.t("battery.sessions.all_short_hidden"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Button(L10n.t("battery.sessions.show_short")) {
+                            hideShortSessions = false
+                        }
+                        .controlSize(.small)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.vertical, 40)
+                } else {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(spacing: 7) {
+                            ForEach(displayedSessions, id: \.startMs) { session in
+                                sessionRow(session)
+                            }
+                        }
+                        .padding(10)
+                    }
                 }
             }
         }
@@ -99,6 +140,10 @@ struct BatterySessionsListView: View {
                     Text(String(format: "+%.1f%%/10m", rate))
                         .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(LidPopPalette.batteryGreen)
+                } else if !isCharge && !session.isValid {
+                    Text(L10n.t("battery.sessions.insufficient_rate"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
                 } else if let rate = session.drainRatePctPerHour {
                     Text(String(format: "%.1f%%/h", rate))
                         .font(.system(size: 11.5, weight: .semibold).monospacedDigit())

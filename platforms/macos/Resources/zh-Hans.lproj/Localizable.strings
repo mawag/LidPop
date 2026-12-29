@@ -287,6 +287,7 @@
 "battery.balance.balanced" = "双耳均衡";
 "battery.balance.mild" = "轻度偏耗";
 "battery.balance.noticeable" = "明显失衡";
+"battery.balance.observing" = "观察中";
 "battery.confidence.low" = "低置信";
 "battery.confidence.medium" = "中置信";
 "battery.confidence.high" = "高置信";
@@ -298,11 +299,13 @@
 "battery.card.trend.title" = "相对基线趋势";
 "battery.card.trend.progress" = "%d / %d 次";
 "battery.card.trend.span" = "跨度 %d / %d 天";
+"battery.card.trend.span_with_profile" = "%@ · 跨度 %d / %d 天";
 "battery.card.trend.ready" = "基线已建立";
 "battery.card.trend.baseline_val" = "基准 ~%.1fh";
 "battery.card.trend.comparing_sub" = "%@ · 近 %d 次";
 "battery.card.balance.title" = "左右耳均衡度";
 "battery.card.balance.empty" = "需双耳同时放电样本";
+"battery.card.balance.observing_sub" = "L %.1f · R %.1f %%/h（%d/3 次）";
 "battery.card.charge.title" = "平均充电速度";
 "battery.card.charge.per_10min" = "每 10 分钟充入";
 "battery.card.charge.empty" = "暂无有效充电样本";
@@ -322,7 +325,13 @@
 "battery.chart.weekly.title" = "周维度续航趋势";
 "battery.chart.weekly.baseline_tag" = "个人基线 ~%.1fh";
 "battery.chart.weekly.empty" = "积累更多有效使用后将按周展示续航变化趋势。";
+"battery.chart.weekly.single_week_val" = "第 1 周实测 %@（%d 次有效）";
+"battery.chart.weekly.single_week_hint" = "再积累 1 周有效数据后即可绘制续航变化曲线。";
 "battery.sessions.empty" = "该时间范围内暂无会话记录";
+"battery.sessions.hide_short" = "隐藏短会话（%d）";
+"battery.sessions.all_short_hidden" = "该时间范围内目前均为短会话，已默认隐藏。";
+"battery.sessions.show_short" = "显示短会话";
+"battery.sessions.insufficient_rate" = "样本不足";
 "battery.sessions.short_badge" = "短会话";
 "battery.sessions.excluded_badge" = "已排除";
 "battery.sessions.exclude" = "排除";
