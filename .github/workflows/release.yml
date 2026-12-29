@@ -40,14 +40,18 @@ jobs:
             target/lidpop-capture-macos-universal.sha256
           body: |
             ## 安装
-            1. 下载 `LidPop-macos-universal.dmg`，双击打开，把 LidPop 拖进「应用程序」文件夹。
-            2. 当前产物使用 ad-hoc 签名，没有经过公证，从网上下载的 App 首次打开会被 macOS 拦截（提示“已损坏”或“无法验证开发者”）。在终端执行一次即可：
+            1. 下载 `LidPop-macos-universal.dmg`（可顺带下载 `.sha256` 校验文件），双击打开，把 LidPop 拖进「应用程序」文件夹。
+            2. 可选完整性校验：
+               ```bash
+               shasum -a 256 -c LidPop-macos-universal.dmg.sha256
+               ```
+            3. 当前产物使用 ad-hoc 签名，没有经过公证，从网上下载的 App 首次打开会被 macOS 拦截（提示“已损坏”或“无法验证开发者”）。在终端执行一次即可：
                ```bash
                xattr -cr /Applications/LidPop.app
                ```
-            3. 从「应用程序」里启动 LidPop，首次启动按提示允许蓝牙权限。
+            4. 从「应用程序」里启动 LidPop，首次启动按提示允许蓝牙权限。
 
-            Apple 芯片和 Intel 芯片的 Mac 用的是同一个安装包（通用二进制）。`LidPop-macos-universal.zip` 是同一个 App 的压缩包，给习惯 Zip 的用户保留。
+            通用包同时包含 `arm64` 和 `x86_64`：Apple 芯片（`arm64`）已实机验证；Intel（`x86_64`）仅通过 CI 编译链接检查，尚未在 Intel 真机实跑，欢迎反馈。`LidPop-macos-universal.zip` 是同一个 App 的压缩包，给习惯 Zip 的用户保留。
 
             ## 协助适配新耳机（单文件采集 CLI）
             想帮 LidPop 适配你的耳机？无需下载源码，直接下载附件里的 `lidpop-capture-macos-universal`，在终端运行一次即可按引导完成录制、自动脱敏并打包成 `.zip`：

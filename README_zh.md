@@ -47,12 +47,25 @@
 | **Bose** | 📋 规划中（已完成协议调研） | — | — | BMAP 协议、免鉴权操作与适配路线已调研完毕，详见 [Bose 协议调研](docs/bose-protocol-research.md) |
 | **华为 / 三星 / 索尼** | 📋 规划中 | — | — | 已完成协议调研与统一模型预留，详见 [协议参考](docs/protocols.md) |
 
+完整的兼容矩阵、待校验机型和当前最急需的真机抓包样本见 [DEVICES.md](DEVICES.md)。
+
+### 和同类工具的简单对比
+
+| 特性 | LidPop | AirBuddy 3 | ToothFairy |
+| :--- | :---: | :---: | :---: |
+| 授权 / 价格 | 开源免费（MIT） | 付费 | 付费 |
+| 同时覆盖 Apple / Beats 与小米 / Redmi | ✅ | 仅 Apple / Beats | 通用蓝牙 |
+| 只切音频输出，绝不动麦克风 | ✅ | — | — |
+| 跨品牌降噪模式控制 | ✅ | 仅 Apple / Beats | — |
+| 纯本地续航与双耳均衡分析 | ✅ | 提醒 / 小组件 | 电量显示 |
+
 ## 下载安装（macOS 13+）
 
-1. 到 [Releases](https://github.com/mawag/LidPop/releases) 下载最新的 `LidPop-macos-universal.dmg`。Apple 芯片和 Intel 芯片的 Mac 用同一个包。
+1. 到 [Releases](https://github.com/mawag/LidPop/releases) 下载最新的 `LidPop-macos-universal.dmg`（可一并下载 `.sha256` 校验文件）。通用包同时包含 `arm64` 和 `x86_64`：**Apple 芯片（`arm64`）已实机验证，Intel（`x86_64`）已通过 CI 编译链接校验但尚未在真机实跑，欢迎 Intel Mac 用户反馈。**
 2. 双击打开 DMG，把 LidPop 拖进「应用程序」文件夹。
-3. 第一次打开前先在终端执行一次 `xattr -cr /Applications/LidPop.app`。App 没做公证，不执行这一步 macOS 会提示“已损坏”，原因见下方「首次运行提示」。
-4. 从「应用程序」里启动 LidPop，按提示允许蓝牙权限。
+3. 可选校验完整性：`shasum -a 256 -c LidPop-macos-universal.dmg.sha256`
+4. 第一次打开前在终端执行一次 `xattr -cr /Applications/LidPop.app`。App 目前采用 ad-hoc 签名、没做公证，不执行这一步 macOS 会提示“已损坏”，原因见下方「首次运行提示」。
+5. 从「应用程序」里启动 LidPop，按提示允许蓝牙权限。
 
 ## 从源码构建（macOS 13+）
 
@@ -125,6 +138,7 @@ cargo run -p lidpop-cli -- inspect /tmp/sample.jsonl
 
 ## 文档与参与贡献
 
+- [支持设备清单](DEVICES.md) — 完整兼容矩阵与最急需的真机抓包样本
 - [架构设计](docs/architecture.md) — 分层设计、目录结构与近场防抖状态机
 - [协议参考](docs/protocols.md) — 多品牌蓝牙耳机通信方式对比与实测笔记
 - [Bose 协议调研](docs/bose-protocol-research.md) — BMAP 协议拆解、免鉴权控制点与适配路线

@@ -1,7 +1,7 @@
 # LidPop 路线图与待办跟进
 
-> 现状基线：`v0.1.0-rc.1` 之后（PR #1～#13 及后续小米 RCSP 收口与电池采集 V1 已推至 `mawag/fix/bug`），95 个 Rust 单元测试通过（`cargo clippy -- -D warnings`、`cargo fmt`、`check-i18n.py` 均通过）。
-> 基线核对日期：2026-12-22。做完一项就把 `[ ]` 改成 `[x]`，顺手写上日期或 PR 号。
+> 现状基线：`v0.1.0-rc.3` 之后（`main` 分支已合入 PR #1～#16、电池分析最小止血与 `DEVICES.md`），Rust 单元测试全绿（`cargo clippy -- -D warnings`、`cargo fmt`、`check-i18n.py` 均通过）。
+> 基线核对日期：2026-12-29。配套规划与调研：[阶段规划](project-plan-2026-12.md) · [电池分析重设计](battery-analytics-redesign.md) · [未配对近场配对调研 v2](unpaired-proximity-pairing-research.md) · [设备兼容清单](../DEVICES.md)。做完一项就把 `[ ]` 改成 `[x]`，顺手写上日期或 PR 号。
 
 **状态（2026-12-18）：P0 全部完成，P1 已完成大半（PR #1～#12），现处于发版收口、真机校准与品牌扩展阶段。**
 
@@ -100,7 +100,7 @@
   - 要避开刘海屏和 Dock，沿用 `visibleFrame`。
   - 设置存 `UserDefaults`，和 `PopupScreenMode` 放在一起；先做九宫格，其余看反馈。
 - [ ] **菜单栏演示模式**：用假设备数据支持干净截屏/录屏，补齐 README 菜单栏展示素材，避免暴露真实设备名与蓝牙地址。
-- [ ] **设备兼容清单**：拆出 `DEVICES.md`（或结构化 JSON），标固件版本和各功能实测状态，别让 README 表格膨胀。
+- [x] **设备兼容清单**：拆出 `DEVICES.md`（2026-12-29），顶部置顶最急需的真机抓包样本，标明各机型当前实测状态，并在中英文 README 中互链。
 - [ ] **自建 Homebrew tap**（`brew install --cask mawag/lidpop/lidpop` 这类形式）。
   受决策 D1 影响：官方 homebrew-cask 不收过不了 Gatekeeper 的应用，所以只能自建 tap，且用户首次运行仍要处理 Gatekeeper 提示。cask 可以直接指向 Release 里的 DMG。tap 的具体写法落地时再核对 Homebrew 当时的文档。
 - [ ] **检查更新**：只做轻量版，调 GitHub Release API 比对版本号，发现新版就提示并跳转下载页。不接 Sparkle（见 D1）。
@@ -155,3 +155,4 @@
 - 2026-12-17：合入 PR #12 及切回中文后设置页部分卡片 / 下拉框 / 头戴式电量卡未刷新的修复；补齐 README、架构文档、贡献指南与 PR 模板里的最新代码结构、双语校验门禁、Bose 调研和皮肤规范入口。
 - 2026-12-18：Apple 设备改为系统原生优先，过滤非耳机蓝牙设备，完成 AirPods 2 真机开合盖/连接弹窗、外设电源事件驱动电量刷新及系统显示名对齐。
 - 2026-12-22：补全小米通用 RCSP 协议与去 `name` 精确识别；落地耳机电池数据采集与分析 V1（`3d7715f`），同步 README、架构文档、更新日志与路线图（95 个 Rust 单元测试通过）。
+- 2026-12-29：完成 `v0.1.0` 正式版收口准备——清理旧设计压缩包并将 `design/` 加入 `.gitignore`；纳入阶段规划、电池分析重设计方案与未配对近场配对调研 v2；拆出 `DEVICES.md` 并在 README / Release 模板补齐 `arm64`/`x86_64` 实测说明与 SHA256 校验；落地电池分析最小止血（过滤极短碎片与极端速率、单耳中途入盒保留子区间起止电量、双耳样本 `<3` 次显示观察中、时间线防刺线切段与各耳独立断线、默认隐藏短会话、X 轴防截断与单周引导卡）。

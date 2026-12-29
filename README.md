@@ -46,12 +46,25 @@ An open-source Bluetooth headphone companion that lives in the macOS menu bar. O
 | **Bose** | 📋 Planned (researched) | — | — | BMAP protocol, unauthenticated ops and transport plan are documented; see the [Bose protocol research](docs/bose-protocol-research.md) (Chinese) |
 | **Huawei / Samsung / Sony** | 📋 Planned | — | — | Protocol research is done and the unified model has room for them, see the [protocol reference](docs/protocols.md) (Chinese) |
 
+See [DEVICES.md](DEVICES.md) for the full compatibility matrix, hardware-verification backlog, and the most wanted capture samples.
+
+### How it compares
+
+| Feature | LidPop | AirBuddy 3 | ToothFairy |
+| :--- | :---: | :---: | :---: |
+| License / price | Open source (MIT) | Paid | Paid |
+| Apple / Beats + Xiaomi / Redmi | ✅ | Apple / Beats only | Generic Bluetooth |
+| Switch output without moving mic | ✅ | — | — |
+| Cross-brand noise control | ✅ | Apple / Beats | — |
+| Local-only battery runtime analytics | ✅ | Alerts / widgets | Battery indicator |
+
 ## Download and install (macOS 13+)
 
-1. Download the latest `LidPop-macos-universal.dmg` from [Releases](https://github.com/mawag/LidPop/releases). The same package runs on both Apple silicon and Intel Macs.
+1. Download the latest `LidPop-macos-universal.dmg` (and optional `.sha256`) from [Releases](https://github.com/mawag/LidPop/releases). The same package targets both Apple silicon (`arm64`) and Intel (`x86_64`). **Note:** `arm64` is verified on real hardware; `x86_64` passes CI build/link checks but has not yet been run on an Intel Mac (feedback welcome).
 2. Open the DMG and drag LidPop into the Applications folder.
-3. Before the first launch, run `xattr -cr /Applications/LidPop.app` once in a terminal. The app is not notarized, so without this step macOS reports it as "damaged". See "First launch" below for why.
-4. Launch LidPop from Applications and allow Bluetooth access when asked.
+3. Optional integrity check: `shasum -a 256 -c LidPop-macos-universal.dmg.sha256`
+4. Before the first launch, run `xattr -cr /Applications/LidPop.app` once in a terminal. The app is ad-hoc signed and not notarized, so without this step macOS reports it as "damaged". See "First launch" below for why.
+5. Launch LidPop from Applications and allow Bluetooth access when asked.
 
 ## Build from source (macOS 13+)
 
@@ -126,6 +139,7 @@ cargo run -p lidpop-cli -- inspect /tmp/sample.jsonl
 
 The documents under `docs/` are currently written in Chinese only.
 
+- [Supported devices](DEVICES.md): full compatibility matrix and most wanted hardware captures
 - [Architecture](docs/architecture.md) (Chinese): layers, directory layout and the proximity debounce state machine
 - [Protocol reference](docs/protocols.md) (Chinese): how different brands talk over Bluetooth, with field notes
 - [Bose protocol research](docs/bose-protocol-research.md) (Chinese): BMAP protocol breakdown, unauthenticated operations and integration plan
