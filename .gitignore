@@ -15,3 +15,4 @@ platforms/macos/Sources/LidPopFFIHeaders/module.modulemap
 *.dmg
 *.zip
 *.log
+design/
