@@ -13,12 +13,15 @@ struct BatteryAnalyticsView: View {
     @ObservedObject var state: AppState
 
     @State private var selectedRange: FfiBatteryTimeRange = .days30
-    @State private var activeTab: PanelTab = .timeline
+    @State private var activeTab: PanelTab = .health
     @State private var report: FfiBatteryReport? = nil
-    @State private var selectedSessionStartMs: UInt64? = nil
+    @State private var selectedSessionKey: BatterySessionKey? = nil
+    @State private var lastLoadedSliceKey: BatterySessionKey? = nil
     @State private var sessionSlice: FfiSessionTimelineSlice? = nil
     @State private var liveEstimate: FfiLiveBatteryEstimate? = nil
     @State private var liveSnapshot: AppState.LiveDeviceBatterySnapshot? = nil
+    @State private var dashboardGeneration: UInt64 = 0
+    @State private var liveEstimateGeneration: UInt64 = 0
 
     @State private var showResetConfirm: Bool = false
     @State private var showClearConfirm: Bool = false
@@ -56,6 +59,10 @@ struct BatteryAnalyticsView: View {
 
     private var currentMac: String? { currentOption?.mac }
 
+    private var currentNativeState: FfiStatePatch? {
+        currentMac.flatMap { state.nativeStates[AppState.normMac($0)] }
+    }
+
     private var currentFormFactor: FfiFormFactor {
         report?.meta?.formFactor ?? currentOption?.formFactor ?? .twsWithCase
     }
@@ -67,11 +74,10 @@ struct BatteryAnalyticsView: View {
     }
 
     private var selectedSession: FfiBatterySession? {
-        guard let sessions = report?.sessions, !sessions.isEmpty else { return nil }
-        if let target = selectedSessionStartMs, let hit = sessions.first(where: { $0.startMs == target }) {
-            return hit
+        guard let sessions = report?.sessions, !sessions.isEmpty, let target = selectedSessionKey else {
+            return nil
         }
-        return sessions.first(where: { $0.isValid }) ?? sessions.first
+        return sessions.first(where: { $0.selectionKey == target })
     }
 
     var body: some View {
@@ -116,18 +122,32 @@ struct BatteryAnalyticsView: View {
             reloadAll()
         }
         .onChange(of: state.selectedBatteryMac) { _ in
-            selectedSessionStartMs = nil
+            selectedSessionKey = nil
             reloadAll()
         }
         .onChange(of: selectedRange) { _ in
             reloadAll()
         }
-        .onChange(of: selectedSessionStartMs) { _ in
+        .onChange(of: selectedSessionKey) { _ in
             reloadSelectedSessionSlice()
         }
         .onChange(of: state.batterySummaries.count) { _ in
             ensureSelection()
             reloadAll()
+        }
+        .onChange(of: state.batteryDataRevision) { _ in
+            reloadAll()
+        }
+        .onChange(of: currentNativeState) { _ in
+            if let mac = currentMac {
+                refreshLiveEstimate(mac: mac, fallbackReport: report)
+            }
+        }
+        .onChange(of: state.pairedDevices) { _ in
+            ensureSelection()
+            if let mac = currentMac {
+                refreshLiveEstimate(mac: mac, fallbackReport: report)
+            }
         }
         .alert(L10n.t("battery.confirm.reset_title"), isPresented: $showResetConfirm) {
             Button(L10n.t("common.cancel"), role: .cancel) {}
@@ -366,7 +386,8 @@ struct BatteryAnalyticsView: View {
         let prefix = isCoarse ? "≈" : ""
         let bat = liveSnapshot?.battery ?? lastKnownBattery(from: report)
         let isOffline = liveSnapshot?.isConnected != true
-        let bottleneck = liveEstimate?.bottleneckSide
+        let isAllCharging = !isOffline && isCurrentlyAllCharging(bat: bat)
+        let bottleneck = isAllCharging ? nil : liveEstimate?.bottleneckSide
 
         return HStack(spacing: 14) {
             // 左侧硬件胶囊
@@ -381,7 +402,8 @@ struct BatteryAnalyticsView: View {
                         prefix: prefix,
                         color: .accentColor,
                         coarse10: isCoarse,
-                        isBottleneck: bottleneck == .left
+                        isBottleneck: bottleneck == .left,
+                        isCharging: bat?.chargingLeft == true
                     )
                     miniPodCapsule(
                         label: L10n.t("battery.pod.right"),
@@ -389,7 +411,8 @@ struct BatteryAnalyticsView: View {
                         prefix: prefix,
                         color: LidPopPalette.ancIndigo,
                         coarse10: isCoarse,
-                        isBottleneck: bottleneck == .right
+                        isBottleneck: bottleneck == .right,
+                        isCharging: bat?.chargingRight == true
                     )
                     miniPodCapsule(
                         label: L10n.t("battery.pod.case"),
@@ -397,7 +420,8 @@ struct BatteryAnalyticsView: View {
                         prefix: "",
                         color: LidPopPalette.batteryAmber,
                         coarse10: false,
-                        isBottleneck: false
+                        isBottleneck: false,
+                        isCharging: bat?.chargingCase == true
                     )
 
                     if let lv = lVal, let rv = rVal {
@@ -423,7 +447,8 @@ struct BatteryAnalyticsView: View {
                         prefix: prefix,
                         color: LidPopPalette.batteryGreen,
                         coarse10: isCoarse,
-                        isBottleneck: false
+                        isBottleneck: false,
+                        isCharging: bat?.chargingSingle == true
                     )
                     Text(isCoarse ? L10n.t("battery.badge.coarse10") : L10n.t("battery.badge.native_iops"))
                         .font(.system(size: 10.5, weight: .semibold))
@@ -440,17 +465,27 @@ struct BatteryAnalyticsView: View {
             // 右侧直读预计剩余时长（无下拉框，无模拟器）
             VStack(alignment: .trailing, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(liveModeLabel(isOffline: isOffline))
+                    Text(isAllCharging ? L10n.t("battery.live.mode_charging") : liveModeLabel(isOffline: isOffline))
                         .font(.system(size: 10.5, weight: .semibold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(
-                            (isOffline ? Color.secondary : Color.accentColor).opacity(0.13),
+                            (isAllCharging ? LidPopPalette.batteryGreen : (isOffline ? Color.secondary : Color.accentColor)).opacity(0.13),
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                         )
-                        .foregroundStyle(isOffline ? Color.secondary : Color.accentColor)
+                        .foregroundStyle(isAllCharging ? LidPopPalette.batteryGreen : (isOffline ? Color.secondary : Color.accentColor))
 
-                    if let remMins = liveEstimate?.estimatedRemainingMins {
+                    if isAllCharging {
+                        if let rate = report.medianChargeRatePctPer10min {
+                            Text(String(format: "+%.1f%%/10m", rate))
+                                .font(.system(size: 20, weight: .bold).monospacedDigit())
+                                .foregroundStyle(LidPopPalette.batteryGreen)
+                        } else {
+                            Text(L10n.t("battery.live.charging_value"))
+                                .font(.system(size: 19, weight: .bold))
+                                .foregroundStyle(LidPopPalette.batteryGreen)
+                        }
+                    } else if let remMins = liveEstimate?.estimatedRemainingMins {
                         Text(L10n.f("battery.live.remaining_approx", BatteryTextHelper.formatShortDuration(minutes: UInt64(remMins))))
                             .font(.system(size: 21, weight: .bold).monospacedDigit())
                     } else {
@@ -460,7 +495,7 @@ struct BatteryAnalyticsView: View {
                     }
                 }
 
-                let subText = liveSublineText(report: report, isOffline: isOffline)
+                let subText = liveSublineText(report: report, isOffline: isOffline, isAllCharging: isAllCharging)
                 if !subText.isEmpty {
                     Text(subText)
                         .font(.system(size: 10.5).monospacedDigit())
@@ -483,9 +518,11 @@ struct BatteryAnalyticsView: View {
         prefix: String,
         color: Color,
         coarse10: Bool,
-        isBottleneck: Bool
+        isBottleneck: Bool,
+        isCharging: Bool
     ) -> some View {
-        HStack(spacing: 8) {
+        let fillTint = isCharging ? LidPopPalette.batteryGreen : color
+        return HStack(spacing: 8) {
             ZStack(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                     .fill(Color.primary.opacity(0.065))
@@ -500,13 +537,13 @@ struct BatteryAnalyticsView: View {
                         VStack(spacing: 1) {
                             ForEach((1...10).reversed(), id: \.self) { idx in
                                 RoundedRectangle(cornerRadius: 1)
-                                    .fill(idx <= lit ? color : Color.secondary.opacity(0.18))
+                                    .fill(idx <= lit ? fillTint : Color.secondary.opacity(0.18))
                             }
                         }
                         .padding(2)
                     } else {
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(color)
+                            .fill(fillTint)
                             .frame(height: max(2, 30 * CGFloat(p) / 100.0))
                             .padding(2)
                     }
@@ -515,9 +552,16 @@ struct BatteryAnalyticsView: View {
             .frame(width: 15, height: 34)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(label)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                HStack(spacing: 2.5) {
+                    Text(label)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    if isCharging {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(LidPopPalette.batteryGreen)
+                    }
+                }
                 Text(percent.map { "\(prefix)\($0)%" } ?? "--")
                     .font(.system(size: 14, weight: .bold).monospacedDigit())
                     .foregroundStyle(percent == nil ? .secondary : .primary)
@@ -537,8 +581,8 @@ struct BatteryAnalyticsView: View {
     private var panelSwitchBar: some View {
         HStack {
             HStack(spacing: 2) {
-                tabButton(title: L10n.t("battery.tab.timeline_v2"), tab: .timeline)
                 tabButton(title: L10n.t("battery.tab.health_v2"), tab: .health)
+                tabButton(title: L10n.t("battery.tab.timeline_v2"), tab: .timeline)
             }
             .padding(2)
             .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -589,7 +633,7 @@ struct BatteryAnalyticsView: View {
                 sessions: report.sessions,
                 shortFragments: report.shortFragments,
                 formFactor: currentFormFactor,
-                selectedSessionStartMs: $selectedSessionStartMs
+                selectedSessionKey: $selectedSessionKey
             )
 
             Divider()
@@ -703,7 +747,28 @@ struct BatteryAnalyticsView: View {
         return L10n.t("battery.live.mode_connected")
     }
 
-    private func liveSublineText(report: FfiBatteryReport, isOffline: Bool) -> String {
+    private func isCurrentlyAllCharging(bat: FfiBatteryInfo?) -> Bool {
+        guard let bat else { return false }
+        if currentFormFactor == .overEarSingle {
+            return bat.single != nil && bat.chargingSingle
+        }
+        let hasLeft = bat.left != nil
+        let hasRight = bat.right != nil
+        guard hasLeft || hasRight else { return false }
+        let leftOk = !hasLeft || bat.chargingLeft
+        let rightOk = !hasRight || bat.chargingRight
+        return leftOk && rightOk
+    }
+
+    private func liveSublineText(report: FfiBatteryReport, isOffline: Bool, isAllCharging: Bool) -> String {
+        if isAllCharging {
+            if let chargeRate = report.medianChargeRatePctPer10min,
+               let primary = report.primaryStat,
+               primary.medianDrainPctPerHour > 0 {
+                return L10n.f("battery.live.sub_charging_fast", chargeRate / primary.medianDrainPctPerHour)
+            }
+            return L10n.t("battery.live.sub_charging_active")
+        }
         var parts: [String] = []
         if isOffline, let lastTs = report.meta?.lastSeenMs, lastTs > 0 {
             parts.append(L10n.f("battery.live.sub_offline_at", BatteryTextHelper.formatCompactDayTime(lastTs)))
@@ -741,31 +806,59 @@ struct BatteryAnalyticsView: View {
 
     private func reloadAll() {
         guard let mac = currentMac else {
+            dashboardGeneration &+= 1
+            liveEstimateGeneration &+= 1
             report = nil
             sessionSlice = nil
+            lastLoadedSliceKey = nil
             liveSnapshot = nil
             liveEstimate = nil
+            selectedSessionKey = nil
             return
         }
-        let loaded = state.loadBatteryReport(mac: mac, range: selectedRange)
-        report = loaded
-        if let loaded {
-            if let sel = selectedSessionStartMs, loaded.sessions.contains(where: { $0.startMs == sel }) {
-                // 保持当前选中会话
-            } else {
-                selectedSessionStartMs = loaded.sessions.first(where: { $0.isValid })?.startMs ?? loaded.sessions.first?.startMs
+        dashboardGeneration &+= 1
+        liveEstimateGeneration &+= 1
+        let gen = dashboardGeneration
+        let range = selectedRange
+        let prefKey = selectedSessionKey
+        let fallbackFF = currentFormFactor
+        let snap = state.liveBatterySnapshot(forMac: mac)
+        liveSnapshot = snap
+
+        state.loadBatteryDashboardAsync(
+            mac: mac,
+            range: range,
+            liveSnapshot: snap,
+            fallbackFormFactor: fallbackFF,
+            preferredSession: prefKey
+        ) { loadedReport, loadedLive, resolvedKey, loadedSlice in
+            guard dashboardGeneration == gen, currentMac == mac else { return }
+            report = loadedReport
+            liveEstimate = loadedLive
+            lastLoadedSliceKey = resolvedKey
+            sessionSlice = loadedSlice
+            if selectedSessionKey != resolvedKey {
+                selectedSessionKey = resolvedKey
             }
         }
-        reloadSelectedSessionSlice()
-        refreshLiveEstimate(mac: mac, fallbackReport: loaded)
     }
 
     private func reloadSelectedSessionSlice() {
         guard let mac = currentMac, let session = selectedSession else {
+            lastLoadedSliceKey = nil
             sessionSlice = nil
             return
         }
-        sessionSlice = state.loadBatterySessionTimeline(mac: mac, startMs: session.startMs, endMs: session.endMs)
+        let targetKey = session.selectionKey
+        // 若 reloadAll 刚已带回同一会话切片，跳过重复读盘
+        if lastLoadedSliceKey == targetKey && sessionSlice != nil {
+            return
+        }
+        state.loadBatterySessionTimelineAsync(mac: mac, startMs: session.startMs, endMs: session.endMs) { slice in
+            guard currentMac == mac, selectedSessionKey == targetKey else { return }
+            lastLoadedSliceKey = targetKey
+            sessionSlice = slice
+        }
     }
 
     private func refreshLiveEstimate(mac: String, fallbackReport: FfiBatteryReport?) {
@@ -779,30 +872,33 @@ struct BatteryAnalyticsView: View {
         let ff = snap?.formFactor ?? currentFormFactor
         let prec = snap?.precision ?? currentPrecision
         let anc = snap?.ancMode
+        let isConnected = snap?.isConnected == true
+        let range = selectedRange
+        liveEstimateGeneration &+= 1
+        let gen = liveEstimateGeneration
 
-        if snap?.isConnected == true {
-            state.fetchLiveAudioActivity(mac: mac) { isOut, isIn in
-                guard currentMac == mac else { return }
-                let input = FfiLiveBatteryInput(
-                    battery: bat,
-                    formFactor: ff,
-                    precision: prec,
-                    audioActive: isOut,
-                    micActive: isIn,
-                    ancMode: anc
-                )
-                liveEstimate = state.loadLiveBatteryEstimate(mac: mac, input: input, range: selectedRange)
-            }
-        } else {
+        let runEstimate: @MainActor (Bool, Bool) -> Void = { isOut, isIn in
+            guard liveEstimateGeneration == gen, currentMac == mac else { return }
             let input = FfiLiveBatteryInput(
                 battery: bat,
                 formFactor: ff,
                 precision: prec,
-                audioActive: false,
-                micActive: false,
+                audioActive: isOut,
+                micActive: isIn,
                 ancMode: anc
             )
-            liveEstimate = state.loadLiveBatteryEstimate(mac: mac, input: input, range: selectedRange)
+            state.loadLiveBatteryEstimateAsync(mac: mac, input: input, range: range) { est in
+                guard liveEstimateGeneration == gen, currentMac == mac else { return }
+                liveEstimate = est
+            }
+        }
+
+        if isConnected {
+            state.fetchLiveAudioActivity(mac: mac) { isOut, isIn in
+                runEstimate(isOut, isIn)
+            }
+        } else {
+            runEstimate(false, false)
         }
     }
 

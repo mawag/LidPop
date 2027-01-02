@@ -190,6 +190,8 @@ final class AppState: ObservableObject {
     @Published var batterySummaries: [String: FfiBatteryDeviceSummary] = [:]
     /// 电池分析窗口当前选中的设备 MAC
     @Published var selectedBatteryMac: String? = nil
+    /// 电池采样落盘版本号，驱动已打开的电池分析窗口自动刷新
+    @Published var batteryDataRevision: UInt64 = 0
 
     private static let ignoredIdsKey = "lidpop.ignoredDeviceIds"
     private static let ignoredNamesKey = "lidpop.ignoredDeviceNames"
@@ -225,6 +227,7 @@ final class AppState: ObservableObject {
     private let batteryWindowController = BatteryWindowController()
     private let batteryCoordinator = BatteryCollectionCoordinator()
     private var lastBatterySummaryRefreshAt: Date? = nil
+    private var lastBleBatteryCaptureAt: [String: Date] = [:]
     private var errorClearGeneration: UInt64 = 0
     private var noiseSwitchGeneration: UInt64 = 0
     private var lastQuietSyncAt: [String: Date] = [:]
@@ -915,6 +918,12 @@ final class AppState: ObservableObject {
                     self.previousConnectedMacs = connectedMacs
                     self.hasCompletedInitialPairedLoad = true
                 } else {
+                    let newlyDisconnectedMacs = self.previousConnectedMacs.subtracting(connectedMacs)
+                    for mac in newlyDisconnectedMacs {
+                        if let paired = list.first(where: { Self.normMac($0.address) == mac }) {
+                            self.recordBatteryDisconnectBoundary(for: paired)
+                        }
+                    }
                     let newlyConnected = list.filter {
                         $0.connected && !self.previousConnectedMacs.contains(Self.normMac($0.address))
                     }
@@ -1549,6 +1558,112 @@ final class AppState: ObservableObject {
         runtime?.estimateLiveBattery(mac: mac, input: input, range: range)
     }
 
+    /// 异步计算顶部「此刻状态」预计剩余时长（避免主线程同步读盘与抢占 battery_store 锁）
+    func loadLiveBatteryEstimateAsync(
+        mac: String,
+        input: FfiLiveBatteryInput,
+        range: FfiBatteryTimeRange,
+        completion: @escaping @MainActor (FfiLiveBatteryEstimate?) -> Void
+    ) {
+        guard let rt = runtime else {
+            completion(nil)
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let est = rt.estimateLiveBattery(mac: mac, input: input, range: range)
+            Task { @MainActor in
+                completion(est)
+            }
+        }
+    }
+
+    /// 异步单次加载电池分析报告、实时剩余估算与可选的会话四轨切片（彻底避免主线程同步读盘与重复计算）
+    func loadBatteryDashboardAsync(
+        mac: String,
+        range: FfiBatteryTimeRange,
+        liveSnapshot: LiveDeviceBatterySnapshot?,
+        fallbackFormFactor: FfiFormFactor,
+        preferredSession: BatterySessionKey?,
+        completion: @escaping @MainActor (FfiBatteryReport, FfiLiveBatteryEstimate?, BatterySessionKey?, FfiSessionTimelineSlice?) -> Void
+    ) {
+        guard let rt = runtime else { return }
+        let coreAudio = hal.coreAudio
+        DispatchQueue.global(qos: .utility).async {
+            let liveInput: FfiLiveBatteryInput? = liveSnapshot.map { snap in
+                let activity = snap.isConnected
+                    ? coreAudio.audioActivity(mac: snap.mac)
+                    : (outputRunning: false, inputRunning: false)
+                return FfiLiveBatteryInput(
+                    battery: snap.battery,
+                    formFactor: snap.formFactor,
+                    precision: snap.precision,
+                    audioActive: activity.outputRunning,
+                    micActive: activity.inputRunning,
+                    ancMode: snap.ancMode
+                )
+            }
+            let combined = rt.getBatteryReportWithLive(mac: mac, range: range, liveInput: liveInput)
+            // 设备离线且无实时广播快照时，直接在后台用报告末次已知电量补算参考续航，避免主线程二次扫盘
+            let resolvedLive: FfiLiveBatteryEstimate? = {
+                if let est = combined.liveEstimate {
+                    return est
+                }
+                guard let last = combined.report.timeline.last else { return nil }
+                let lastBat = FfiBatteryInfo(
+                    left: last.left,
+                    right: last.right,
+                    caseBox: last.caseBox,
+                    single: last.single,
+                    chargingLeft: last.chargingLeft,
+                    chargingRight: last.chargingRight,
+                    chargingCase: last.chargingCase,
+                    chargingSingle: last.chargingSingle
+                )
+                let offlineInput = FfiLiveBatteryInput(
+                    battery: lastBat,
+                    formFactor: combined.report.meta?.formFactor ?? fallbackFormFactor,
+                    precision: last.precision,
+                    audioActive: false,
+                    micActive: false,
+                    ancMode: nil
+                )
+                return rt.estimateLiveBattery(mac: mac, input: offlineInput, range: range)
+            }()
+            let chosenSession: FfiBatterySession? = {
+                if let pref = preferredSession,
+                   let hit = combined.report.sessions.first(where: { $0.selectionKey == pref }) {
+                    return hit
+                }
+                return combined.report.sessions.first(where: { $0.isValid }) ?? combined.report.sessions.first
+            }()
+            let slice = chosenSession.map {
+                rt.getBatterySessionTimeline(mac: mac, sessionStartMs: $0.startMs, sessionEndMs: $0.endMs)
+            }
+            let key = chosenSession?.selectionKey
+            Task { @MainActor in
+                completion(combined.report, resolvedLive, key, slice)
+            }
+        }
+    }
+
+    func loadBatterySessionTimelineAsync(
+        mac: String,
+        startMs: UInt64,
+        endMs: UInt64,
+        completion: @escaping @MainActor (FfiSessionTimelineSlice?) -> Void
+    ) {
+        guard let rt = runtime else {
+            completion(nil)
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let slice = rt.getBatterySessionTimeline(mac: mac, sessionStartMs: startMs, sessionEndMs: endMs)
+            Task { @MainActor in
+                completion(slice)
+            }
+        }
+    }
+
     /// 供顶部「此刻状态」硬件条读取的实时设备快照
     struct LiveDeviceBatterySnapshot {
         let mac: String
@@ -1561,7 +1676,10 @@ final class AppState: ObservableObject {
         let wear: FfiWearState?
     }
 
-    private func resolveBatteryContext(for paired: FfiPairedDevice) -> (
+    private func resolveBatteryContext(
+        for paired: FfiPairedDevice,
+        includeDisplayCaseFallback: Bool = false
+    ) -> (
         name: String,
         brand: String,
         modelId: String?,
@@ -1579,11 +1697,27 @@ final class AppState: ObservableObject {
         let isApple = Self.isApplePaired(paired, binding: binding)
         let appleSpec = AppleProductSpec.resolve(paired: paired)
 
+        let wear = displayWear(for: paired, adv: adv)
         let battery: FfiBatteryInfo?
         let source: FfiBatterySource
         let precision: FfiBatteryPrecision
         if paired.connected, let nativeBat = native?.battery {
-            battery = displayBattery(for: paired, adv: adv) ?? nativeBat
+            // 数值坚持只读原生 1%，避免 BLE 10% 粗粒度电量污染精确采样；
+            // 若 IOPS 未命中需借用 BLE 充电位，需加「未入耳」互斥，防止刚出盒戴入 15s 内旧广播误报充电。
+            let advBat = adv?.battery
+            let borrowCharging = isApple && advBat != nil
+            let allowAdvChargeLeft = borrowCharging && wear?.leftInEar != true
+            let allowAdvChargeRight = borrowCharging && wear?.rightInEar != true
+            battery = FfiBatteryInfo(
+                left: nativeBat.left,
+                right: nativeBat.right,
+                caseBox: includeDisplayCaseFallback ? (nativeBat.caseBox ?? advBat?.caseBox) : nativeBat.caseBox,
+                single: nativeBat.single,
+                chargingLeft: nativeBat.chargingLeft || (allowAdvChargeLeft && (advBat?.chargingLeft ?? false)),
+                chargingRight: nativeBat.chargingRight || (allowAdvChargeRight && (advBat?.chargingRight ?? false)),
+                chargingCase: borrowCharging ? (nativeBat.chargingCase || (advBat?.chargingCase ?? false)) : nativeBat.chargingCase,
+                chargingSingle: borrowCharging ? (nativeBat.chargingSingle || (advBat?.chargingSingle ?? false)) : nativeBat.chargingSingle
+            )
             source = isApple ? .nativeIops : .controlChannel
             precision = .exact1Pct
         } else if let advBat = adv?.battery,
@@ -1608,14 +1742,13 @@ final class AppState: ObservableObject {
         let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
         let ff: FfiFormFactor = isOverEar(for: paired, adv: adv, battery: battery) ? .overEarSingle : .twsWithCase
         let ancMode = effectiveNoiseMode(deviceId: adv?.id, mac: paired.address, adv: adv, native: native)
-        let wear = displayWear(for: paired, adv: adv)
         return (displayPairedName(paired), brand, modelId, ff, source, precision, battery, ancMode, wear)
     }
 
     func liveBatterySnapshot(forMac mac: String) -> LiveDeviceBatterySnapshot? {
         let want = Self.normMac(mac)
         guard let paired = pairedDevices.first(where: { Self.normMac($0.address) == want }),
-              let ctx = resolveBatteryContext(for: paired) else {
+              let ctx = resolveBatteryContext(for: paired, includeDisplayCaseFallback: true) else {
             return nil
         }
         return LiveDeviceBatterySnapshot(
@@ -1630,14 +1763,13 @@ final class AppState: ObservableObject {
         )
     }
 
-    /// 异步查询指定设备当前 CoreAudio 输出/输入活跃态（避免阻塞主线程）
+    /// 异步查询指定设备当前 CoreAudio 输出/输入活跃态（单次遍历音频设备，避免阻塞主线程）
     func fetchLiveAudioActivity(mac: String, completion: @escaping @MainActor (Bool, Bool) -> Void) {
         let coreAudio = hal.coreAudio
         DispatchQueue.global(qos: .utility).async {
-            let isOut = coreAudio.isAudioOutputRunning(mac: mac)
-            let isIn = coreAudio.isAudioInputRunning(mac: mac)
+            let activity = coreAudio.audioActivity(mac: mac)
             Task { @MainActor in
-                completion(isOut, isIn)
+                completion(activity.outputRunning, activity.inputRunning)
             }
         }
     }
@@ -1706,12 +1838,14 @@ final class AppState: ObservableObject {
         guard !pending.isEmpty else { return }
         let coreAudio = hal.coreAudio
         let lastSummary = lastBatterySummaryRefreshAt
-        // CoreAudio 音频活跃态查询放在后台线程执行，避免阻塞主线程 UI
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else { return }
-            let inputs: [FfiBatterySampleInput] = pending.map { item in
-                let isOut = item.paired.connected && coreAudio.isAudioOutputRunning(mac: item.paired.address)
-                let isIn = item.paired.connected && coreAudio.isAudioInputRunning(mac: item.paired.address)
+        // CoreAudio 音频活跃态查询与写盘统一收口到 BatteryCollectionCoordinator 串行队列，
+        // 既不阻塞主线程 UI，也保证普通采样与断连边界、系统休眠/唤醒严格按 FIFO 顺序入库。
+        let snapshots = pending
+        batteryCoordinator.enqueue(buildSamples: {
+            snapshots.map { item in
+                let activity = item.paired.connected
+                    ? coreAudio.audioActivity(mac: item.paired.address)
+                    : (outputRunning: false, inputRunning: false)
                 return FfiBatterySampleInput(
                     mac: item.paired.address,
                     name: item.name,
@@ -1723,20 +1857,64 @@ final class AppState: ObservableObject {
                     precision: item.precision,
                     connected: item.paired.connected,
                     battery: item.battery,
-                    audioActive: isOut,
-                    micActive: isIn,
+                    audioActive: activity.outputRunning,
+                    micActive: activity.inputRunning,
                     ancMode: item.ancMode,
                     wear: item.wear
                 )
             }
-            self.batteryCoordinator.enqueue(samples: inputs) { [weak self] in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    let shouldRefresh = lastSummary.map { Date().timeIntervalSince($0) >= 60 } ?? true
-                    if shouldRefresh {
-                        self.refreshBatterySummaries()
-                    }
+        }, onWritten: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.batteryDataRevision &+= 1
+                let shouldRefresh = lastSummary.map { Date().timeIntervalSince($0) >= 60 } ?? true
+                if shouldRefresh {
+                    self.refreshBatterySummaries()
                 }
+            }
+        })
+    }
+
+    /// 设备从已连接转为已断开时补写一条断连边界，确保 12 分钟内的短重连不会把两段会话粘连在一起
+    private func recordBatteryDisconnectBoundary(for paired: FfiPairedDevice) {
+        guard batteryCollectionEnabled, runtime != nil else { return }
+        let norm = Self.normMac(paired.address)
+        let adv = matchedNearby(for: paired)
+        let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
+        let isApple = Self.isApplePaired(paired, binding: binding)
+        let appleSpec = AppleProductSpec.resolve(paired: paired)
+        let brand = adv?.brand ?? (isApple ? "apple" : (Self.isXiaomiPaired(paired, binding: binding) ? "xiaomi" : "unknown"))
+        let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
+        let ff: FfiFormFactor = isOverEar(for: paired, adv: adv, battery: nil) ? .overEarSingle : .twsWithCase
+        let emptyBat = FfiBatteryInfo(
+            left: nil,
+            right: nil,
+            caseBox: nil,
+            single: nil,
+            chargingLeft: false,
+            chargingRight: false,
+            chargingCase: false,
+            chargingSingle: false
+        )
+        let sample = FfiBatterySampleInput(
+            mac: paired.address,
+            name: displayPairedName(paired),
+            brand: brand,
+            modelId: modelId,
+            formFactor: ff,
+            tsMs: UInt64(Date().timeIntervalSince1970 * 1000.0),
+            source: isApple ? .nativeIops : .controlChannel,
+            precision: .none,
+            connected: false,
+            battery: emptyBat,
+            audioActive: false,
+            micActive: false,
+            ancMode: nil,
+            wear: nil
+        )
+        batteryCoordinator.enqueue(samples: [sample]) { [weak self] in
+            DispatchQueue.main.async {
+                self?.batteryDataRevision &+= 1
             }
         }
     }
@@ -2196,6 +2374,7 @@ final class AppState: ObservableObject {
                 }
             }
         case .deviceUpdated(let device):
+            let previousDevice = nearbyDevices.first(where: { $0.id == device.id })
             upsertDevice(device)
             if let actualMode = device.noiseControl?.mode {
                 let keys = noiseKeysFor(target: device.classicMac ?? device.id, deviceId: device.id)
@@ -2216,8 +2395,19 @@ final class AppState: ObservableObject {
             if device.noiseControl != nil {
                 popupController.refreshHeightIfVisible()
             }
-            if matchedPaired(for: device) != nil {
-                captureBatterySamples()
+            if let paired = matchedPaired(for: device) {
+                let stateChanged = previousDevice == nil
+                    || previousDevice?.battery != device.battery
+                    || previousDevice?.wear != device.wear
+                    || previousDevice?.noiseControl?.mode != device.noiseControl?.mode
+                let macKey = Self.normMac(paired.address)
+                let now = Date()
+                let throttled = !stateChanged
+                    && lastBleBatteryCaptureAt[macKey].map { now.timeIntervalSince($0) < 5.0 } == true
+                if !throttled {
+                    lastBleBatteryCaptureAt[macKey] = now
+                    captureBatterySamples()
+                }
             }
         case .popupDismissed(let deviceId, let reason):
             // 鼠标正在悬停或悬停后剩余倒计时未走完时，忽略 Rust 引擎侧的自动超时关闭
@@ -2305,7 +2495,12 @@ final class AppState: ObservableObject {
             toggles: patch.toggles ?? existing?.toggles
         )
 
-        guard let actualMode = patch.noiseControl?.mode else { return }
+        guard let actualMode = patch.noiseControl?.mode else {
+            if patch.battery != nil || patch.wear != nil {
+                captureBatterySamples()
+            }
+            return
+        }
         let paired = pairedDevices.first(where: { Self.normMac($0.address) == norm })
         let adv = paired.flatMap { matchedNearby(for: $0) }
             ?? nearbyDevices.first(where: { $0.classicMac.map(Self.normMac) == norm })

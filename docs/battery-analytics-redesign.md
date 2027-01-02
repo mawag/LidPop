@@ -1,8 +1,8 @@
 # 耳机电池分析页产品设计与 UI/UX 定稿方案
 
-> 文档状态：**设计定稿（待实施）**  
+> 文档状态：**已实施**  
 > 更新日期：2027-01-02  
-> 关联进度：`v0.1.0`（`40fa6f3`）已落地基础数据止血；本文档为正式改版定稿方案，对应本地交互原型 `design/battery-analytics-gui-compact/index.html`  
+> 关联进度：`3b6d7c6` 已完成 Rust 分析引擎升级与 macOS 一屏重构，并同步补齐采集管线优化；本文档对应本地交互原型 `design/battery-analytics-gui-compact/index.html`  
 > 适用范围：`platforms/macos/Sources/LidPopApp/Battery/`（macOS SwiftUI + Swift Charts）、`crates/lidpop-core/src/battery/`（Rust 采集存储与分析引擎）、`crates/lidpop-ffi/src/lib.rs`
 
 ---

@@ -1242,14 +1242,18 @@ fn compute_profile_stats(
 
     let mut stats = Vec::new();
     for (profile, group) in by_profile {
-        // 过滤疑似多点连接假待机，避免污染连接待机基线
-        let mut rates: Vec<f64> = group
-            .iter()
+        // 统一过滤疑似多点连接假待机与无合法速率样本，避免次数/时长与中位数口径分裂
+        let eligible: Vec<&BatterySession> = group
+            .into_iter()
             .filter(|s| {
                 !(profile == UsageProfile::ConnectedIdle
                     && s.diagnosis_tags
                         .contains(&SessionDiagnosisTag::SuspectedMultipointIdle))
             })
+            .filter(|s| s.drain_rate_pct_per_hour.is_some())
+            .collect();
+        let mut rates: Vec<f64> = eligible
+            .iter()
             .filter_map(|s| s.drain_rate_pct_per_hour)
             .collect();
         let Some(med_rate) = median(&mut rates) else {
@@ -1264,14 +1268,14 @@ fn compute_profile_stats(
         } else {
             (percentile(&rates, 0.25), percentile(&rates, 0.75))
         };
-        let total_ms: u64 = group.iter().map(|s| s.duration_ms).sum();
+        let total_ms: u64 = eligible.iter().map(|s| s.duration_ms).sum();
         stats.push(ProfileBatteryStat {
             profile,
             median_drain_pct_per_hour: med_rate,
             p25_drain_pct_per_hour: p25,
             p75_drain_pct_per_hour: p75,
             estimated_full_hours: 100.0 / med_rate,
-            session_count: group.len() as u32,
+            session_count: eligible.len() as u32,
             total_duration_mins: total_ms / 60_000,
         });
     }
@@ -1384,6 +1388,9 @@ fn compute_trend(
                 && !s.excluded
                 && s.start_ms >= reset_floor
                 && s.drain_rate_pct_per_hour.is_some()
+                && !(s.profile == UsageProfile::ConnectedIdle
+                    && s.diagnosis_tags
+                        .contains(&SessionDiagnosisTag::SuspectedMultipointIdle))
         })
         .collect();
 
@@ -2777,5 +2784,71 @@ mod tests {
         assert!(!est.is_fallback_profile);
         assert_eq!(est.call_remaining_mins, None);
         assert!((est.case_full_charges_left.unwrap() - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn 疑似多点假待机同时从计数与时长中剔除() {
+        let meta = make_meta(FormFactor::TwsWithCase);
+        let mk_idle = |day: u64, mins: u64, rate: f64, fake: bool| BatterySession {
+            start_ms: day * MS_PER_DAY,
+            end_ms: day * MS_PER_DAY + mins * 60_000,
+            duration_ms: mins * 60_000,
+            kind: SessionKind::Discharge,
+            profile: UsageProfile::ConnectedIdle,
+            start_left: Some(90),
+            start_right: Some(90),
+            start_case_box: None,
+            start_single: None,
+            end_left: Some(80),
+            end_right: Some(80),
+            end_case_box: None,
+            end_single: None,
+            drop_left: Some(10),
+            drop_right: Some(10),
+            drop_single: None,
+            gain_left: None,
+            gain_right: None,
+            gain_single: None,
+            drain_rate_pct_per_hour: Some(rate),
+            left_drain_rate: Some(rate),
+            right_drain_rate: Some(rate),
+            charge_rate_pct_per_10min: None,
+            is_valid: true,
+            excluded: false,
+            sample_count: 6,
+            profile_breakdown: vec![],
+            diagnosis_tags: if fake {
+                vec![SessionDiagnosisTag::SuspectedMultipointIdle]
+            } else {
+                vec![]
+            },
+            dual_ear_wear_ratio: None,
+            dominant_profile_ratio: 1.0,
+            case_charge_cost_pct_per_full: None,
+        };
+
+        let sessions = vec![
+            mk_idle(1, 30, 5.0, false),
+            mk_idle(2, 40, 7.0, false),
+            mk_idle(3, 60, 18.0, true),
+            mk_idle(4, 60, 20.0, true),
+        ];
+        let report = build_report(
+            Some(&meta),
+            &[],
+            &sessions,
+            BatteryTimeRange::Days30,
+            10 * MS_PER_DAY,
+            0,
+        );
+        let idle_stat = report
+            .profile_stats
+            .iter()
+            .find(|s| s.profile == UsageProfile::ConnectedIdle)
+            .unwrap();
+        assert_eq!(idle_stat.session_count, 2);
+        assert_eq!(idle_stat.total_duration_mins, 70);
+        assert!((idle_stat.median_drain_pct_per_hour - 6.0).abs() < 0.01);
+        assert_eq!(report.trend.current_sessions, 2);
     }
 }

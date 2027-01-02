@@ -1448,3 +1448,9 @@ impl From<BatteryReport> for FfiBatteryReport {
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiBatteryReportWithLive {
+    pub report: FfiBatteryReport,
+    pub live_estimate: Option<FfiLiveBatteryEstimate>,
+}

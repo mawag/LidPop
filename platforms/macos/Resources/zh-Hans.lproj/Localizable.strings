@@ -302,10 +302,14 @@
 "battery.part.right" = "右耳";
 "battery.live.mode_offline" = "末次快照";
 "battery.live.mode_connected" = "当前已连";
+"battery.live.mode_charging" = "充电中";
+"battery.live.charging_value" = "正在充电";
 "battery.live.mode_current" = "当前%@";
 "battery.live.mode_ref" = "参考%@";
 "battery.live.remaining_approx" = "约 %@";
 "battery.live.sub_offline_at" = "离线于 %@";
+"battery.live.sub_charging_fast" = "按实测充电速率，10 分钟约可补 %.1fh";
+"battery.live.sub_charging_active" = "正在补充电量，拔出或开盖使用后恢复剩余估算";
 "battery.live.sub_left_first" = "左耳先耗尽";
 "battery.live.sub_right_first" = "右耳先耗尽";
 "battery.live.sub_call_ref" = "若切换通话约 %@";

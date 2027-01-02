@@ -143,6 +143,14 @@ impl BatteryStore {
     }
 
     fn load_all_samples(&self, slug: &str) -> Vec<BatterySample> {
+        self.load_samples_in_ym_range(slug, None)
+    }
+
+    fn load_samples_in_ym_range(
+        &self,
+        slug: &str,
+        ym_range: Option<((i32, u32), (i32, u32))>,
+    ) -> Vec<BatterySample> {
         let dir = self.device_dir(slug);
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
@@ -152,6 +160,11 @@ impl BatteryStore {
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let (y, m) = Self::parse_ym_from_filename(&name)?;
+                if let Some((start_ym, end_ym)) = ym_range {
+                    if (y, m) < start_ym || (y, m) > end_ym {
+                        return None;
+                    }
+                }
                 Some((y, m, e.path()))
             })
             .collect();
@@ -267,8 +280,16 @@ impl BatteryStore {
             right_in_ear: input.wear.as_ref().and_then(|w| w.right_in_ear),
         };
 
-        // 过滤无电量且非系统事件的空快照
-        if !sample.has_battery() && !sample.is_system_event() {
+        // 仅允许「已连接 -> 已断开」状态跳变写入无电量的断连边界标记，用于切分 <12 分钟的短重连会话
+        let prev_connected = self
+            .last_samples
+            .get(&slug)
+            .map(|p| p.connected && !p.is_system_event())
+            .unwrap_or(false);
+        let is_disconnect_boundary = !sample.connected && prev_connected;
+
+        // 过滤无电量且非系统事件、非断连边界的空快照
+        if !sample.has_battery() && !sample.is_system_event() && !is_disconnect_boundary {
             return Ok(false);
         }
 
@@ -456,7 +477,7 @@ impl BatteryStore {
         )
     }
 
-    /// 按单个会话区间切片，返回紧密四轨时间点、短断档虚线桥与斜率标注
+    /// 按单个会话区间切片，返回紧密四轨时间点、短断档虚线桥与斜率标注（仅加载该会话涉及的月份文件）
     pub fn get_session_timeline(
         &self,
         mac: &str,
@@ -469,7 +490,9 @@ impl BatteryStore {
             .as_ref()
             .map(|m| m.form_factor)
             .unwrap_or(crate::model::FormFactor::TwsWithCase);
-        let samples = self.load_all_samples(&slug);
+        let start_ym = year_month_from_ms(session_start_ms);
+        let end_ym = year_month_from_ms(session_end_ms.max(session_start_ms));
+        let samples = self.load_samples_in_ym_range(&slug, Some((start_ym, end_ym)));
         build_session_timeline(&samples, session_start_ms, session_end_ms, form_factor)
     }
 
@@ -483,6 +506,19 @@ impl BatteryStore {
     ) -> LiveBatteryEstimate {
         let report = self.get_report(mac, range, now_ms);
         compute_live_estimate(input, &report)
+    }
+
+    /// 一次读盘同时计算完整报告与实时剩余估算，避免界面刷新时重复加载全部月度 JSONL
+    pub fn get_report_with_live(
+        &self,
+        mac: &str,
+        range: BatteryTimeRange,
+        live_input: Option<&LiveBatteryInput>,
+        now_ms: u64,
+    ) -> (BatteryReport, Option<LiveBatteryEstimate>) {
+        let report = self.get_report(mac, range, now_ms);
+        let live = live_input.map(|input| compute_live_estimate(input, &report));
+        (report, live)
     }
 
     /// 重置设备个人基线起点
@@ -779,6 +815,58 @@ mod tests {
         assert_eq!(s3.len(), 1);
         assert_eq!(s3[0].valid_session_count, 3);
         assert!(s3[0].balance_severity.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 断连空快照切分短重连会话且时间轴按月切片() {
+        let dir = tmp_dir("disconnect-boundary");
+        let mut store = BatteryStore::new(dir.clone());
+        let base = 1_797_921_000_000u64;
+
+        // 第一段 20 分钟放电会话
+        assert!(store.record_sample(mk_input(base, 90, true), true).unwrap());
+        assert!(store
+            .record_sample(mk_input(base + 10 * 60_000, 86, true), true)
+            .unwrap());
+        assert!(store
+            .record_sample(mk_input(base + 20 * 60_000, 82, true), true)
+            .unwrap());
+
+        // 21 分钟时断开连接（无电量空快照），随后重复断连应被去重拦截
+        let mut disconnect = mk_input(base + 21 * 60_000, 0, false);
+        disconnect.connected = false;
+        disconnect.battery = BatteryInfo::default();
+        disconnect.precision = BatteryPrecision::None;
+        assert!(store.record_sample(disconnect.clone(), true).unwrap());
+        disconnect.ts_ms = base + 22 * 60_000;
+        assert!(!store.record_sample(disconnect, true).unwrap());
+
+        // 仅 5 分钟后（< 12m SESSION_MAX_GAP_MS）重新连接并开始第二段 20 分钟放电
+        let s2 = base + 26 * 60_000;
+        assert!(store.record_sample(mk_input(s2, 82, true), true).unwrap());
+        assert!(store
+            .record_sample(mk_input(s2 + 10 * 60_000, 78, true), true)
+            .unwrap());
+        assert!(store
+            .record_sample(mk_input(s2 + 20 * 60_000, 74, true), true)
+            .unwrap());
+
+        let report = store.get_report(
+            "00:bb:43:11:22:33",
+            BatteryTimeRange::Days7,
+            s2 + 30 * 60_000,
+        );
+        assert_eq!(report.total_valid_sessions, 2);
+
+        let first_session = report.sessions.last().unwrap();
+        let slice = store.get_session_timeline(
+            "00:bb:43:11:22:33",
+            first_session.start_ms,
+            first_session.end_ms,
+        );
+        assert_eq!(slice.points.len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

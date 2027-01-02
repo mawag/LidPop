@@ -28,26 +28,36 @@ public final class CoreAudioBridge: @unchecked Sendable {
         defaultDeviceID(for: kAudioHardwarePropertyDefaultInputDevice).flatMap { deviceUID($0) }
     }
 
+    /// 一次枚举查询指定 MAC 蓝牙耳机的输出与输入活跃态，避免单次采样重复扫描 CoreAudio 设备列表
+    public func audioActivity(mac: String) -> (outputRunning: Bool, inputRunning: Bool) {
+        let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
+        guard !macDash.isEmpty else { return (false, false) }
+        var outputRunning = false
+        var inputRunning = false
+        for id in allAudioDeviceIDs() {
+            guard deviceUID(id)?.uppercased().contains(macDash) == true else { continue }
+            guard isDeviceRunningSomewhere(id) else { continue }
+            if !outputRunning && hasOutputStreams(id) {
+                outputRunning = true
+            }
+            if !inputRunning && hasInputStreams(id) {
+                inputRunning = true
+            }
+            if outputRunning && inputRunning {
+                break
+            }
+        }
+        return (outputRunning, inputRunning)
+    }
+
     /// 判断指定 MAC 蓝牙耳机的输出端点当前是否正在播放音频
     public func isAudioOutputRunning(mac: String) -> Bool {
-        let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
-        guard !macDash.isEmpty else { return false }
-        return allAudioDeviceIDs().contains { id in
-            hasOutputStreams(id)
-                && (deviceUID(id)?.uppercased().contains(macDash) == true)
-                && isDeviceRunningSomewhere(id)
-        }
+        audioActivity(mac: mac).outputRunning
     }
 
     /// 判断指定 MAC 蓝牙耳机的输入端点（麦克风/HFP）当前是否正在被占用
     public func isAudioInputRunning(mac: String) -> Bool {
-        let macDash = mac.uppercased().replacingOccurrences(of: ":", with: "-")
-        guard !macDash.isEmpty else { return false }
-        return allAudioDeviceIDs().contains { id in
-            hasInputStreams(id)
-                && (deviceUID(id)?.uppercased().contains(macDash) == true)
-                && isDeviceRunningSomewhere(id)
-        }
+        audioActivity(mac: mac).inputRunning
     }
 
     public func listOutputDeviceNames() -> [String] {

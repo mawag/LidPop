@@ -302,10 +302,14 @@
 "battery.part.right" = "Right";
 "battery.live.mode_offline" = "Last Snapshot";
 "battery.live.mode_connected" = "Connected";
+"battery.live.mode_charging" = "Charging";
+"battery.live.charging_value" = "Charging";
 "battery.live.mode_current" = "Live %@";
 "battery.live.mode_ref" = "Ref %@";
 "battery.live.remaining_approx" = "~%@";
 "battery.live.sub_offline_at" = "Offline since %@";
+"battery.live.sub_charging_fast" = "10 min charge adds ~%.1fh at measured rate";
+"battery.live.sub_charging_active" = "Topping up now; runtime resumes when unplugged";
 "battery.live.sub_left_first" = "Left drains first";
 "battery.live.sub_right_first" = "Right drains first";
 "battery.live.sub_call_ref" = "Call ref ~%@";

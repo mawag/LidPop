@@ -45,16 +45,36 @@ enum BatteryTextHelper {
         String(format: "%.1fh", hours)
     }
 
-    static func formatByteCount(_ bytes: UInt64) -> String {
+    private static let clockFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm"
+        return fmt
+    }()
+
+    private static let compactDayTimeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "M/d HH:mm"
+        return fmt
+    }()
+
+    private static let shortDayFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "M/d"
+        return fmt
+    }()
+
+    private static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
-        return formatter.string(fromByteCount: Int64(bytes))
+        return formatter
+    }()
+
+    static func formatByteCount(_ bytes: UInt64) -> String {
+        byteFormatter.string(fromByteCount: Int64(bytes))
     }
 
     static func formatClock(_ tsMs: UInt64) -> String {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
-        return fmt.string(from: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
+        clockFormatter.string(from: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
     }
 
     static func formatCompactDayTime(_ tsMs: UInt64) -> String {
@@ -67,9 +87,7 @@ enum BatteryTextHelper {
         if cal.isDateInYesterday(date) {
             return "\(L10n.t("battery.day.yesterday")) \(clock)"
         }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "M/d HH:mm"
-        return fmt.string(from: date)
+        return compactDayTimeFormatter.string(from: date)
     }
 
     static func sessionDayLabel(_ tsMs: UInt64) -> String {
@@ -81,9 +99,7 @@ enum BatteryTextHelper {
         if cal.isDateInYesterday(date) {
             return L10n.t("battery.day.yesterday")
         }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "M/d"
-        return fmt.string(from: date)
+        return shortDayFormatter.string(from: date)
     }
 
     static func sessionTimeRange(startMs: UInt64, endMs: UInt64) -> String {
@@ -156,10 +172,6 @@ struct BatterySessionTimelineCanvasView: View {
     private let plotLeft: CGFloat = 44
     private let plotRight: CGFloat = 34
     private let track1Top: CGFloat = 10
-
-    private var hasCoarsePoints: Bool {
-        slice?.points.contains(where: { $0.precision == .coarse10Pct }) == true
-    }
 
     private var hoveredPoint: FfiBatteryTimelinePoint? {
         guard let frac = hoverFraction, let pts = slice?.points, !pts.isEmpty else { return nil }
@@ -264,6 +276,9 @@ struct BatterySessionTimelineCanvasView: View {
         }
         .padding(EdgeInsets(top: 10, leading: 14, bottom: 12, trailing: 14))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: session.selectionKey) { _ in
+            hoverFraction = nil
+        }
     }
 
     private var scrubberBar: some View {
@@ -392,10 +407,10 @@ struct BatterySessionTimelineCanvasView: View {
                     }
                 }
 
-                // 按 segmentId 分段绘制电量曲线
+                // 按 segmentId 分段绘制电量曲线（每段各自决定是否画 10% 阶梯线）
                 let segments = groupBySegment(slice.points)
-                let stepLine = hasCoarsePoints
                 for seg in segments {
+                    let stepLine = seg.first?.precision == .coarse10Pct
                     if formFactor == .overEarSingle {
                         let pts = seg.compactMap { p -> CGPoint? in
                             p.single.map { CGPoint(x: xOf(p.tsMs), y: yOf(Double($0))) }
@@ -444,9 +459,12 @@ struct BatterySessionTimelineCanvasView: View {
                     }
                 }
 
-                // 纯净子区间斜率标注
+                // 纯净子区间斜率标注（限幅避免贴边压住坐标轴）
                 for note in slice.slopeNotes {
-                    let nx = xOf(note.midMs)
+                    let rawX = xOf(note.midMs)
+                    let nx: CGFloat = plotW > 64
+                        ? min(max(rawX, plotLeft + 32), plotLeft + plotW - 32)
+                        : plotLeft + plotW / 2
                     let ny = max(track1Top + 9, yOf(note.anchorPct) - 10)
                     let text: String = note.isCharge
                         ? String(format: "+%.0f%%/10m", note.rateValue)
@@ -676,6 +694,11 @@ struct BatterySessionTimelineCanvasView: View {
     }
 
     private func strokeSeries(ctx: inout GraphicsContext, pts: [CGPoint], color: Color, width: CGFloat, dashed: Bool, stepAfter: Bool) {
+        if pts.count == 1 {
+            let dot = CGRect(x: pts[0].x - 2.5, y: pts[0].y - 2.5, width: 5, height: 5)
+            ctx.fill(Path(ellipseIn: dot), with: .color(color))
+            return
+        }
         guard pts.count >= 2 else { return }
         var path = Path()
         path.move(to: pts[0])

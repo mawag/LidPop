@@ -64,6 +64,8 @@ public final class BluetoothConnectionWatcher {
     private var onNativeStateChanged: (@Sendable () -> Void)?
     private var onClassicSessionUnsupported: (@Sendable () -> Void)?
     private var onBatteryTick: (@Sendable () -> Void)?
+    private var batteryTickInterval: TimeInterval = 30.0
+    private var lastBatteryTickAt: Date = .distantPast
     private var connectTarget: ConnectNotificationTarget?
     private var connectNotification: IOBluetoothUserNotification?
 
@@ -71,6 +73,7 @@ public final class BluetoothConnectionWatcher {
 
     public func start(
         interval: TimeInterval = 3.0,
+        batteryTickInterval: TimeInterval = 30.0,
         onChange: (@Sendable () -> Void)? = nil,
         onNativeStateChanged: (@Sendable () -> Void)? = nil,
         onClassicSessionUnsupported: (@Sendable () -> Void)? = nil,
@@ -82,6 +85,8 @@ public final class BluetoothConnectionWatcher {
             self.onNativeStateChanged = onNativeStateChanged
             self.onClassicSessionUnsupported = onClassicSessionUnsupported
             self.onBatteryTick = onBatteryTick
+            self.batteryTickInterval = max(interval, batteryTickInterval)
+            self.lastBatteryTickAt = .distantPast
             self.consecutiveClassicUnsupportedCount = 0
             guard self.timer == nil else { return }
             let t = DispatchSource.makeTimerSource(queue: self.queue)
@@ -180,9 +185,18 @@ public final class BluetoothConnectionWatcher {
             onNativeStateChanged?()
         }
 
-        // 有已连接耳机时复用 3 秒采样驱动电池与音频工况快照（Rust 侧做语义去重与 5 分钟心跳）
+        // 有已连接耳机时按独立低频节拍（默认 30s）驱动电池与音频工况快照，避免每 3s 轮询 CoreAudio；
+        // 若本次采样已因连接或原生电量变化触发上层刷新，则顺带重置节拍避免重复触发。
         if now.values.contains(true) {
-            onBatteryTick?()
+            let nowDate = Date()
+            if changed || nativeChanged {
+                lastBatteryTickAt = nowDate
+            } else if nowDate.timeIntervalSince(lastBatteryTickAt) >= batteryTickInterval {
+                lastBatteryTickAt = nowDate
+                onBatteryTick?()
+            }
+        } else {
+            lastBatteryTickAt = .distantPast
         }
 
         // 检查底层经典蓝牙会话是否被 bluetoothd 锁死在 .unsupported

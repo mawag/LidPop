@@ -1,6 +1,18 @@
 import LidPopFFI
 import SwiftUI
 
+/// 会话唯一选择键（避免单耳放电与另一耳充电同毫秒开始时撞车）
+struct BatterySessionKey: Hashable {
+    let startMs: UInt64
+    let kind: FfiSessionKind
+}
+
+extension FfiBatterySession {
+    var selectionKey: BatterySessionKey {
+        BatterySessionKey(startMs: startMs, kind: kind)
+    }
+}
+
 /// 左栏紧凑会话流：顶部筛选（全部 / 异常 / 通话）+ 可滚动卡片流 + 底部短碎片折叠条
 struct BatterySessionsListView: View {
     enum FilterKind: String, CaseIterable, Identifiable {
@@ -22,7 +34,7 @@ struct BatterySessionsListView: View {
     let sessions: [FfiBatterySession]
     let shortFragments: [FfiBatteryFragment]
     let formFactor: FfiFormFactor
-    @Binding var selectedSessionStartMs: UInt64?
+    @Binding var selectedSessionKey: BatterySessionKey?
 
     @State private var filter: FilterKind = .all
     @State private var showShortFragments: Bool = false
@@ -97,13 +109,13 @@ struct BatterySessionsListView: View {
                             .padding(.horizontal, 4)
                             .padding(.vertical, 12)
                     } else {
-                        ForEach(filteredMainSessions, id: \.startMs) { session in
+                        ForEach(filteredMainSessions, id: \.selectionKey) { session in
                             sessionCard(session)
                         }
                     }
 
                     if showShortFragments {
-                        ForEach(shortSessions, id: \.startMs) { session in
+                        ForEach(shortSessions, id: \.selectionKey) { session in
                             sessionCard(session)
                         }
                         ForEach(Array(shortFragments.enumerated()), id: \.offset) { _, frag in
@@ -150,16 +162,26 @@ struct BatterySessionsListView: View {
         .frame(width: 222)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color.primary.opacity(0.028))
+        .onChange(of: filter) { _ in
+            let visible = filteredMainSessions
+            let expandedShort = showShortFragments ? shortSessions : []
+            if let current = selectedSessionKey,
+               visible.contains(where: { $0.selectionKey == current })
+                || expandedShort.contains(where: { $0.selectionKey == current }) {
+                return
+            }
+            selectedSessionKey = visible.first?.selectionKey ?? expandedShort.first?.selectionKey
+        }
     }
 
     private func sessionCard(_ session: FfiBatterySession) -> some View {
-        let isSelected = selectedSessionStartMs == session.startMs
+        let isSelected = selectedSessionKey == session.selectionKey
         let isCharge = session.kind == .charge
         let mins = session.durationMs / 60_000
         let tags = badgeItems(for: session)
 
         return Button {
-            selectedSessionStartMs = session.startMs
+            selectedSessionKey = session.selectionKey
         } label: {
             VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 4) {

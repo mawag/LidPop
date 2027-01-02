@@ -53,8 +53,20 @@ final class BatteryCollectionCoordinator: @unchecked Sendable {
 
     /// 异步批量提交一组已配对设备的电池快照
     func enqueue(samples: [FfiBatterySampleInput], onWritten: (@Sendable () -> Void)? = nil) {
-        guard !samples.isEmpty, let rt = runtime else { return }
+        guard !samples.isEmpty else { return }
+        enqueue(buildSamples: { samples }, onWritten: onWritten)
+    }
+
+    /// 在唯一串行采集队列内构造并写入样本（用于需要后台查 CoreAudio 的采样路径，
+    /// 确保周期采集、事件触发采集、断连边界与系统休眠/唤醒严格按 FIFO 顺序落盘）
+    func enqueue(
+        buildSamples: @escaping @Sendable () -> [FfiBatterySampleInput],
+        onWritten: (@Sendable () -> Void)? = nil
+    ) {
+        guard let rt = runtime else { return }
         queue.async {
+            let samples = buildSamples()
+            guard !samples.isEmpty else { return }
             var anyWritten = false
             for sample in samples {
                 if rt.recordBatterySample(input: sample) {
