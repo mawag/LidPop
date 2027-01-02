@@ -1424,6 +1424,7 @@ pub struct FfiBatteryReport {
     pub sessions: Vec<FfiBatterySession>,
     pub case_pct_per_full_charge: Option<f64>,
     pub short_fragments: Vec<FfiBatteryFragment>,
+    pub last_known_point: Option<FfiBatteryTimelinePoint>,
 }
 
 impl From<BatteryReport> for FfiBatteryReport {
@@ -1445,6 +1446,7 @@ impl From<BatteryReport> for FfiBatteryReport {
             sessions: v.sessions.into_iter().map(Into::into).collect(),
             case_pct_per_full_charge: v.case_pct_per_full_charge,
             short_fragments: v.short_fragments.into_iter().map(Into::into).collect(),
+            last_known_point: v.last_known_point.map(Into::into),
         }
     }
 }

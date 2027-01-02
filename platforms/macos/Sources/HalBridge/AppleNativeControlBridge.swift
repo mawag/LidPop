@@ -11,6 +11,17 @@ import LidPopFFI
 /// 2. IOBluetoothDevice.setListeningMode: 仅修改进程内本地字段，不会下发给耳机硬件；
 /// 3. Beats/AirPods 会在 CoreAudio 同时注册 :input 与 :output 端点，必须扫描全部匹配端点及其 Control/Stream 对象。
 public final class AppleNativeControlBridge: @unchecked Sendable {
+    /// Apple 原生电量读取元信息：明确区分 IOPS 与 IOBluetooth 来源，并透传充电位是否权威
+    public struct NativeBatteryMeta: Equatable, Sendable {
+        public let source: FfiBatterySource
+        public let chargingAuthoritative: Bool
+
+        public init(source: FfiBatterySource, chargingAuthoritative: Bool) {
+            self.source = source
+            self.chargingAuthoritative = chargingAuthoritative
+        }
+    }
+
     private static let selectorLSTM: AudioObjectPropertySelector = 0x6C73746D // 'lstm'
     private static let selectorLSMS: AudioObjectPropertySelector = 0x6C736D73 // 'lsms'
 
@@ -50,6 +61,8 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
     private var deviceListListenerAddress: AudioObjectPropertyAddress?
     private var deviceListListenerBlock: AudioObjectPropertyListenerBlock?
     private var lstmListeners: [AudioObjectID: LstmListenerEntry] = [:]
+    private let batteryMetaLock = NSLock()
+    private var lastBatteryMetaByMac: [String: NativeBatteryMeta] = [:]
 
     public init() {}
 
@@ -170,12 +183,30 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         }
     }
 
+    private static func normalizeMac(_ address: String) -> String {
+        address.lowercased().replacingOccurrences(of: "-", with: ":")
+    }
+
+    /// 读取最近一次 buildStatePatch/queryNativeState 单次快照产出的电量元信息（避免二次硬件查询引入 TOCTOU）
+    public func lastBatteryMeta(address: String) -> NativeBatteryMeta? {
+        batteryMetaLock.lock()
+        defer { batteryMetaLock.unlock() }
+        return lastBatteryMetaByMac[Self.normalizeMac(address)]
+    }
+
     /// 查询已连接 Apple/Beats 设备的原生状态（聆听模式仅信 CoreAudio 'lstm'，辅以入耳与电量兜底）
     public func queryNativeState(address: String) -> FfiStatePatch? {
+        let norm = Self.normalizeMac(address)
         guard let device = findPairedDevice(address: address), device.isConnected() else {
+            batteryMetaLock.lock()
+            lastBatteryMetaByMac.removeValue(forKey: norm)
+            batteryMetaLock.unlock()
             return nil
         }
         guard Self.isAppleDevice(device) else {
+            batteryMetaLock.lock()
+            lastBatteryMetaByMac.removeValue(forKey: norm)
+            batteryMetaLock.unlock()
             return nil
         }
         let patch = buildStatePatch(device: device, address: address, overrideMode: nil)
@@ -183,6 +214,17 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
             return nil
         }
         return patch
+    }
+
+    /// 查询已连接 Apple/Beats 设备的原生电量来源与充电位权威性（与 readBatteryState 共用同一套判定）
+    public func queryBatteryMeta(address: String) -> NativeBatteryMeta? {
+        guard let device = findPairedDevice(address: address), device.isConnected() else {
+            return nil
+        }
+        guard Self.isAppleDevice(device) else {
+            return nil
+        }
+        return Self.readBatterySnapshot(device: device)?.meta
     }
 
     // MARK: - 状态组装
@@ -199,7 +241,16 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         }
 
         let wear = Self.readWearState(device: device)
-        let battery = Self.readBatteryState(device: device)
+        let batterySnapshot = Self.readBatterySnapshot(device: device)
+        let norm = Self.normalizeMac(address)
+        batteryMetaLock.lock()
+        if let meta = batterySnapshot?.meta {
+            lastBatteryMetaByMac[norm] = meta
+        } else {
+            lastBatteryMetaByMac.removeValue(forKey: norm)
+        }
+        batteryMetaLock.unlock()
+        let battery = batterySnapshot?.battery
 
         return FfiStatePatch(
             battery: battery,
@@ -223,6 +274,10 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
     }
 
     internal static func readBatteryState(device: IOBluetoothDevice) -> FfiBatteryInfo? {
+        readBatterySnapshot(device: device)?.battery
+    }
+
+    internal static func readBatterySnapshot(device: IOBluetoothDevice) -> (battery: FfiBatteryInfo, meta: NativeBatteryMeta)? {
         func validPercent(_ sel: String) -> UInt8? {
             guard let v = callUInt8(device, sel), (1...100).contains(v) else {
                 return nil
@@ -237,6 +292,7 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
         var chargingRight = false
         var chargingCase = false
         var chargingSingle = false
+        var iopsMatched = false
 
         // 结合 IOPS 补全充电状态与缺失电量；仅在同 productId 唯一命中时采信，严禁按设备名猜配
         if let pid = readDeviceIds(device: device).productId {
@@ -251,22 +307,28 @@ public final class AppleNativeControlBridge: @unchecked Sendable {
                 chargingRight = iops.chargingRight
                 chargingCase = iops.chargingCase
                 chargingSingle = iops.chargingSingle
+                iopsMatched = true
             }
         }
 
         if left == nil && right == nil && caseBox == nil && single == nil {
             return nil
         }
-        return FfiBatteryInfo(
+        let info = FfiBatteryInfo(
             left: left,
             right: right,
             caseBox: caseBox,
             single: single,
-            chargingLeft: chargingLeft,
-            chargingRight: chargingRight,
-            chargingCase: chargingCase,
-            chargingSingle: chargingSingle
+            chargingLeft: left != nil && chargingLeft,
+            chargingRight: right != nil && chargingRight,
+            chargingCase: caseBox != nil && chargingCase,
+            chargingSingle: single != nil && chargingSingle
         )
+        let meta = NativeBatteryMeta(
+            source: iopsMatched ? .nativeIops : .nativeIobt,
+            chargingAuthoritative: iopsMatched
+        )
+        return (info, meta)
     }
 
     // MARK: - CoreAudio 'lstm' 实时事件监听（耳机端按键 / 控制中心切换模式）

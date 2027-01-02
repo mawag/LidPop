@@ -1,20 +1,24 @@
 //! 电池历史采样与会话归档本地存储（按设备 MAC 目录拆分：`meta.json` / `summary.json` / `samples-YYYY-MM.jsonl`）。
 
 use super::analyzer::{
-    build_report, build_session_timeline, compute_live_estimate, extract_sessions, merge_sessions,
+    build_device_summary_metrics, build_report, build_session_timeline, compute_live_estimate,
+    extract_sessions, merge_sessions,
 };
 use super::{
     format_iso8601_utc, mac_to_slug, year_month_from_ms, BatteryDeviceMeta, BatteryDeviceSummary,
     BatteryExportFormat, BatteryReport, BatterySample, BatterySampleInput, BatterySource,
     BatterySummaryCache, BatteryTimeRange, LiveBatteryEstimate, LiveBatteryInput, SampleEventKind,
-    SessionTimelineSlice, BALANCE_MIN_SESSIONS, HEARTBEAT_INTERVAL_MS, MS_PER_DAY,
-    RAW_RETENTION_DAYS,
+    SessionTimelineSlice, HEARTBEAT_INTERVAL_MS, MS_PER_DAY, RAW_RETENTION_DAYS,
 };
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 同进程原子写临时文件递增序号，避免多线程并发写同一目标路径发生临时文件名冲突
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `meta.json` 定时刷盘间隔（5 分钟），减少高频写入
 const META_FLUSH_INTERVAL_MS: u64 = 5 * 60 * 1000;
@@ -39,8 +43,37 @@ struct ExportPayload<'a> {
 pub struct BatteryStore {
     base_dir: PathBuf,
     last_samples: HashMap<String, BatterySample>,
+    meta_cache: HashMap<String, BatteryDeviceMeta>,
     last_meta_flush_ms: HashMap<String, u64>,
     pruned_months: HashMap<String, (i32, u32)>,
+}
+
+/// 原子写入文本文件：同目录写临时文件并 sync_all 后 rename，避免中断导致原文件截断损坏
+fn atomic_write_string(path: &Path, content: &str) -> Result<(), BatteryStoreError> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 impl BatteryStore {
@@ -48,6 +81,7 @@ impl BatteryStore {
         Self {
             base_dir,
             last_samples: HashMap::new(),
+            meta_cache: HashMap::new(),
             last_meta_flush_ms: HashMap::new(),
             pruned_months: HashMap::new(),
         }
@@ -81,16 +115,23 @@ impl BatteryStore {
         Some((year, month))
     }
 
-    fn load_meta(&self, slug: &str) -> Option<BatteryDeviceMeta> {
+    fn load_meta_from_disk(&self, slug: &str) -> Option<BatteryDeviceMeta> {
         let path = self.meta_path(slug);
         let raw = fs::read_to_string(path).ok()?;
         serde_json::from_str(&raw).ok()
     }
 
-    fn save_meta(&self, slug: &str, meta: &BatteryDeviceMeta) -> Result<(), BatteryStoreError> {
-        let dir = self.device_dir(slug);
-        fs::create_dir_all(&dir)?;
-        fs::write(self.meta_path(slug), serde_json::to_string_pretty(meta)?)?;
+    fn load_meta(&self, slug: &str) -> Option<BatteryDeviceMeta> {
+        self.meta_cache
+            .get(slug)
+            .cloned()
+            .or_else(|| self.load_meta_from_disk(slug))
+    }
+
+    fn save_meta(&mut self, slug: &str, meta: &BatteryDeviceMeta) -> Result<(), BatteryStoreError> {
+        let serialized = serde_json::to_string_pretty(meta)?;
+        atomic_write_string(&self.meta_path(slug), &serialized)?;
+        self.meta_cache.insert(slug.to_string(), meta.clone());
         Ok(())
     }
 
@@ -107,12 +148,8 @@ impl BatteryStore {
         slug: &str,
         summary: &BatterySummaryCache,
     ) -> Result<(), BatteryStoreError> {
-        let dir = self.device_dir(slug);
-        fs::create_dir_all(&dir)?;
-        fs::write(
-            self.summary_path(slug),
-            serde_json::to_string_pretty(summary)?,
-        )?;
+        let serialized = serde_json::to_string_pretty(summary)?;
+        atomic_write_string(&self.summary_path(slug), &serialized)?;
         Ok(())
     }
 
@@ -308,13 +345,19 @@ impl BatteryStore {
         self.append_sample_line(&slug, &sample)?;
         self.last_samples.insert(slug.clone(), sample);
 
-        // 更新 meta.json（首次、元数据变化或距上次落盘超过 5 分钟）
+        // 更新 meta.json（先命中内存缓存，仅在首次、元数据变化或距上次落盘超过 5 分钟时写盘）
+        if !self.meta_cache.contains_key(&slug) {
+            if let Some(disk_meta) = self.load_meta_from_disk(&slug) {
+                self.meta_cache.insert(slug.clone(), disk_meta);
+            }
+        }
         let norm_mac = crate::store::normalize_mac(&input.mac);
-        let existing_meta = self.load_meta(&slug);
+        let existing_meta = self.meta_cache.get(&slug).cloned();
         let need_flush = match (&existing_meta, self.last_meta_flush_ms.get(&slug)) {
             (None, _) => true,
             (Some(m), last_flush) => {
                 m.name != input.name
+                    || m.brand != input.brand
                     || m.model_id != input.model_id
                     || m.form_factor != input.form_factor
                     || last_flush
@@ -347,6 +390,8 @@ impl BatteryStore {
             };
             self.save_meta(&slug, &meta)?;
             self.last_meta_flush_ms.insert(slug.clone(), input.ts_ms);
+        } else if let Some(m) = self.meta_cache.get_mut(&slug) {
+            m.last_seen_ms = m.last_seen_ms.max(input.ts_ms);
         }
 
         // 每月触发一次旧月度 JSONL 归档与清理
@@ -426,13 +471,12 @@ impl BatteryStore {
             let samples = self.load_all_samples(&slug);
             let summary = self.load_summary(&slug);
             let storage_bytes = self.dir_storage_bytes(&slug);
-            let report = build_report(
-                Some(&meta),
+            let metrics = build_device_summary_metrics(
+                &meta,
                 &samples,
                 &summary.archived_sessions,
                 BatteryTimeRange::Days30,
                 now_ms,
-                storage_bytes,
             );
             list.push(BatteryDeviceSummary {
                 mac: meta.mac,
@@ -441,18 +485,11 @@ impl BatteryStore {
                 model_id: meta.model_id,
                 form_factor: meta.form_factor,
                 sample_count: samples.len() as u64,
-                valid_session_count: report.total_valid_sessions,
+                valid_session_count: metrics.valid_session_count,
                 storage_bytes,
-                primary_profile: report.primary_stat.as_ref().map(|p| p.profile),
-                primary_estimated_hours: report
-                    .primary_stat
-                    .as_ref()
-                    .map(|p| p.estimated_full_hours),
-                balance_severity: report
-                    .balance
-                    .as_ref()
-                    .filter(|b| b.sample_sessions >= BALANCE_MIN_SESSIONS)
-                    .map(|b| b.severity),
+                primary_profile: metrics.primary_profile,
+                primary_estimated_hours: metrics.primary_estimated_hours,
+                balance_severity: metrics.balance_severity,
                 last_seen_ms: meta.last_seen_ms,
             });
         }
@@ -508,7 +545,8 @@ impl BatteryStore {
         compute_live_estimate(input, &report)
     }
 
-    /// 一次读盘同时计算完整报告与实时剩余估算，避免界面刷新时重复加载全部月度 JSONL
+    /// 一次读盘同时计算完整报告与实时剩余估算，避免界面刷新时重复加载全部月度 JSONL；
+    /// 当设备离线（`live_input` 为 `None`）且报告含 `last_known_point` 时，直接基于最后已知读数计算离线参考估算。
     pub fn get_report_with_live(
         &self,
         mac: &str,
@@ -517,7 +555,35 @@ impl BatteryStore {
         now_ms: u64,
     ) -> (BatteryReport, Option<LiveBatteryEstimate>) {
         let report = self.get_report(mac, range, now_ms);
-        let live = live_input.map(|input| compute_live_estimate(input, &report));
+        let live = if let Some(input) = live_input {
+            Some(compute_live_estimate(input, &report))
+        } else {
+            report.last_known_point.as_ref().map(|last| {
+                let form_factor = report
+                    .meta
+                    .as_ref()
+                    .map(|m| m.form_factor)
+                    .unwrap_or(crate::model::FormFactor::TwsWithCase);
+                let offline_input = LiveBatteryInput {
+                    battery: crate::model::BatteryInfo {
+                        left: last.left,
+                        right: last.right,
+                        case_box: last.case_box,
+                        single: last.single,
+                        charging_left: last.charging_left,
+                        charging_right: last.charging_right,
+                        charging_case: last.charging_case,
+                        charging_single: last.charging_single,
+                    },
+                    form_factor,
+                    precision: last.precision,
+                    audio_active: false,
+                    mic_active: false,
+                    anc_mode: None,
+                };
+                compute_live_estimate(&offline_input, &report)
+            })
+        };
         (report, live)
     }
 
@@ -564,6 +630,7 @@ impl BatteryStore {
             fs::remove_dir_all(dir)?;
         }
         self.last_samples.remove(&slug);
+        self.meta_cache.remove(&slug);
         self.last_meta_flush_ms.remove(&slug);
         self.pruned_months.remove(&slug);
         Ok(())
@@ -867,6 +934,129 @@ mod tests {
             first_session.end_ms,
         );
         assert_eq!(slice.points.len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 离线_get_report_with_live_单次读盘返回参考估算且原子写不留临时文件() {
+        let dir = tmp_dir("offline-live-and-cache");
+        let mut store = BatteryStore::new(dir.clone());
+        let base = 1_797_921_000_000u64;
+
+        // 写入一段有效 30 分钟放电（90 -> 80，20%/h）
+        assert!(store.record_sample(mk_input(base, 90, true), true).unwrap());
+        assert!(store
+            .record_sample(mk_input(base + 10 * 60_000, 87, true), true)
+            .unwrap());
+        assert!(store
+            .record_sample(mk_input(base + 20 * 60_000, 83, true), true)
+            .unwrap());
+        assert!(store
+            .record_sample(mk_input(base + 30 * 60_000, 80, true), true)
+            .unwrap());
+
+        // 验证 meta_cache 命中且无残留 .tmp 临时文件
+        let slug = mac_to_slug("00:bb:43:11:22:33");
+        assert!(store.meta_cache.contains_key(&slug));
+        let entries: Vec<String> = fs::read_dir(store.device_dir(&slug))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|name| name.contains(".tmp.")));
+
+        // 离线态传入 live_input = None，应直接基于 last_known_point (80%) 计算参考剩余（4h = 240m）
+        let (report, live) = store.get_report_with_live(
+            "00:bb:43:11:22:33",
+            BatteryTimeRange::Days7,
+            None,
+            base + 40 * 60_000,
+        );
+        assert!(report.timeline.is_empty());
+        assert_eq!(
+            report.last_known_point.as_ref().and_then(|p| p.single),
+            Some(80)
+        );
+        let est = live.expect("离线时应直接从 last_known_point 生成参考估算");
+        assert_eq!(est.estimated_remaining_mins, Some(240));
+        assert!(est.is_fallback_profile);
+
+        // 验证 reset_baseline / set_session_excluded 同步更新 meta_cache
+        store
+            .reset_baseline("00:bb:43:11:22:33", base + 50 * 60_000)
+            .unwrap();
+        assert_eq!(
+            store
+                .meta_cache
+                .get(&slug)
+                .and_then(|m| m.baseline_reset_ms),
+            Some(base + 50 * 60_000)
+        );
+        store
+            .set_session_excluded("00:bb:43:11:22:33", base, true)
+            .unwrap();
+        assert_eq!(
+            store
+                .meta_cache
+                .get(&slug)
+                .map(|m| m.excluded_session_starts.clone()),
+            Some(vec![base])
+        );
+        store.clear_device("00:bb:43:11:22:33").unwrap();
+        assert!(!store.meta_cache.contains_key(&slug));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 超出时间范围时_last_known_point_与离线估算均返回_none_且旧报告json向后兼容() {
+        let dir = tmp_dir("out-of-range-and-compat");
+        let mut store = BatteryStore::new(dir.clone());
+        let base = 1_797_921_000_000u64;
+        assert!(store.record_sample(mk_input(base, 85, true), true).unwrap());
+
+        // 10 天后按 Days7 查询：范围内无样本，last_known_point 与离线估算均应为 None
+        let (report, live) = store.get_report_with_live(
+            "00:bb:43:11:22:33",
+            BatteryTimeRange::Days7,
+            None,
+            base + 10 * MS_PER_DAY,
+        );
+        assert!(report.last_known_point.is_none());
+        assert!(live.is_none());
+
+        // 旧版不含 last_known_point 字段的 BatteryReport JSON 仍可正常反序列化
+        let mut val = serde_json::to_value(&report).unwrap();
+        val.as_object_mut().unwrap().remove("last_known_point");
+        let decoded: BatteryReport = serde_json::from_value(val).unwrap();
+        assert!(decoded.last_known_point.is_none());
+
+        // 同文件多线程并发原子写不应冲突、不损坏 JSON 且不残留 .tmp 文件
+        let target = dir.join("concurrent.json");
+        let mut handles = Vec::new();
+        for i in 0..8u32 {
+            let p = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10u32 {
+                    let payload = format!(r#"{{"worker":{i},"iter":{j}}}"#);
+                    atomic_write_string(&p, &payload).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_raw = fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_raw).unwrap();
+        assert!(parsed.get("worker").is_some());
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

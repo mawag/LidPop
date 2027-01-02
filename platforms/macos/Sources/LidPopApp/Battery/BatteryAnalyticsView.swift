@@ -69,7 +69,7 @@ struct BatteryAnalyticsView: View {
 
     private var currentPrecision: FfiBatteryPrecision {
         if let snap = liveSnapshot { return snap.precision }
-        if let last = report?.timeline.last { return last.precision }
+        if let last = report?.lastKnownPoint { return last.precision }
         return .exact1Pct
     }
 
@@ -721,7 +721,7 @@ struct BatteryAnalyticsView: View {
     }
 
     private func lastKnownBattery(from report: FfiBatteryReport) -> FfiBatteryInfo? {
-        guard let last = report.timeline.last else { return nil }
+        guard let last = report.lastKnownPoint else { return nil }
         return FfiBatteryInfo(
             left: last.left,
             right: last.right,

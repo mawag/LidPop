@@ -9,8 +9,9 @@ use crate::model::{AncMode, BatteryInfo, FormFactor, WearState};
 use serde::{Deserialize, Serialize};
 
 pub use analyzer::{
-    build_report, build_session_timeline, build_timeline, classify_sample_profile,
-    compute_live_estimate, extract_sessions, extract_short_fragments, merge_sessions,
+    build_device_summary_metrics, build_report, build_session_timeline, build_timeline,
+    classify_sample_profile, compute_live_estimate, extract_sessions, extract_short_fragments,
+    merge_sessions, DeviceSummaryMetrics,
 };
 pub use store::{BatteryStore, BatteryStoreError};
 
@@ -489,6 +490,9 @@ pub struct BatteryReport {
     /// 被主列表折叠的极短碎片（< 2 分钟，按开始时间倒序）
     #[serde(default)]
     pub short_fragments: Vec<BatteryFragment>,
+    /// 范围内最后一条已连接且含有效电量的读数（替代整条全量时间线，供离线快照与参考估算使用）
+    #[serde(default)]
+    pub last_known_point: Option<BatteryTimelinePoint>,
 }
 
 // ---------------------------------------------------------------------------

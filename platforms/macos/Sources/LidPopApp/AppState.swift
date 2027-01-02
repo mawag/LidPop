@@ -226,6 +226,8 @@ final class AppState: ObservableObject {
     private let settingsController = SettingsWindowController()
     private let batteryWindowController = BatteryWindowController()
     private let batteryCoordinator = BatteryCollectionCoordinator()
+    /// 各已连接设备原生电量的来源与充电位权威性（按归一化 MAC 索引）
+    private var nativeBatteryMeta: [String: AppleNativeControlBridge.NativeBatteryMeta] = [:]
     private var lastBatterySummaryRefreshAt: Date? = nil
     private var lastBleBatteryCaptureAt: [String: Date] = [:]
     private var errorClearGeneration: UInt64 = 0
@@ -842,6 +844,7 @@ final class AppState: ObservableObject {
                 return
             }
             var patches: [String: FfiStatePatch] = [:]
+            var batteryMetas: [String: AppleNativeControlBridge.NativeBatteryMeta] = [:]
             var syncedKeys: [String] = []
 
             for dev in list where dev.connected {
@@ -849,6 +852,10 @@ final class AppState: ObservableObject {
                 if dev.vendorId == 0x004C {
                     if let patch = rt.refreshNativeState(deviceIdOrAddress: dev.address) {
                         patches[norm] = patch
+                        if patch.battery != nil,
+                           let meta = appleControl.lastBatteryMeta(address: dev.address) {
+                            batteryMetas[norm] = meta
+                        }
                     }
                 } else {
                     // 非 Apple 经典蓝牙设备（如小米 RFCOMM）：按 8 秒节流静默确保控制会话已建链（已建链在 Rust 侧直接短路）
@@ -890,6 +897,9 @@ final class AppState: ObservableObject {
                 for key in Array(self.nativeStates.keys) where !connectedMacs.contains(key) {
                     self.nativeStates.removeValue(forKey: key)
                 }
+                for key in Array(self.nativeBatteryMeta.keys) where !connectedMacs.contains(key) {
+                    self.nativeBatteryMeta.removeValue(forKey: key)
+                }
                 for key in Array(self.lastQuietSyncAt.keys) where !connectedMacs.contains(key) {
                     self.lastQuietSyncAt.removeValue(forKey: key)
                 }
@@ -903,6 +913,12 @@ final class AppState: ObservableObject {
                 for (k, v) in patches {
                     if self.nativeStates[k] != v {
                         self.nativeStates[k] = v
+                    }
+                    if let meta = batteryMetas[k] {
+                        self.nativeBatteryMeta[k] = meta
+                    } else {
+                        // 本轮未拿到明确原生元信息时清除旧权威标记，避免过期 IOPS 权威位污染非权威快照
+                        self.nativeBatteryMeta.removeValue(forKey: k)
                     }
                     if let mode = v.noiseControl?.mode {
                         let isPending = self.pendingNoiseSwitches[k].map { Date() < $0.deadline } ?? false
@@ -1246,16 +1262,24 @@ final class AppState: ObservableObject {
 
         pendingNoiseDevice = target
         statusState = .switchingNoise(label)
+        let appleControl = self.hal.appleControl
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 try rt.setNoiseMode(deviceIdOrAddress: target, mode: mode)
                 let refreshed = rt.refreshNativeState(deviceIdOrAddress: target)
+                let refreshedMeta = (refreshed?.battery != nil) ? appleControl.lastBatteryMeta(address: target) : nil
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.pendingNoiseDevice = nil
                     self.clearPopupError()
                     if let refreshed {
-                        self.nativeStates[Self.normMac(target)] = refreshed
+                        let targetNorm = Self.normMac(target)
+                        self.nativeStates[targetNorm] = refreshed
+                        if let refreshedMeta {
+                            self.nativeBatteryMeta[targetNorm] = refreshedMeta
+                        } else {
+                            self.nativeBatteryMeta.removeValue(forKey: targetNorm)
+                        }
                         if let actualMode = refreshed.noiseControl?.mode {
                             for k in keys {
                                 self.confirmedNoiseModes[k] = actualMode
@@ -1274,9 +1298,16 @@ final class AppState: ObservableObject {
                     let rtRef = rt
                     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.7) { [weak self] in
                         let latePatch = rtRef.refreshNativeState(deviceIdOrAddress: target)
+                        let lateMeta = (latePatch?.battery != nil) ? appleControl.lastBatteryMeta(address: target) : nil
                         DispatchQueue.main.async {
                             guard let self, let latePatch else { return }
-                            self.nativeStates[Self.normMac(target)] = latePatch
+                            let targetNorm = Self.normMac(target)
+                            self.nativeStates[targetNorm] = latePatch
+                            if let lateMeta {
+                                self.nativeBatteryMeta[targetNorm] = lateMeta
+                            } else {
+                                self.nativeBatteryMeta.removeValue(forKey: targetNorm)
+                            }
                             if let actual = latePatch.noiseControl?.mode {
                                 for k in keys {
                                     self.confirmedNoiseModes[k] = actual
@@ -1602,33 +1633,10 @@ final class AppState: ObservableObject {
                     ancMode: snap.ancMode
                 )
             }
+            // Rust 侧 getBatteryReportWithLive 在 liveInput == nil 时已复用刚算好的 report.lastKnownPoint 计算离线参考估算，
+            // 无需二次全盘读取与二次 build_report。
             let combined = rt.getBatteryReportWithLive(mac: mac, range: range, liveInput: liveInput)
-            // 设备离线且无实时广播快照时，直接在后台用报告末次已知电量补算参考续航，避免主线程二次扫盘
-            let resolvedLive: FfiLiveBatteryEstimate? = {
-                if let est = combined.liveEstimate {
-                    return est
-                }
-                guard let last = combined.report.timeline.last else { return nil }
-                let lastBat = FfiBatteryInfo(
-                    left: last.left,
-                    right: last.right,
-                    caseBox: last.caseBox,
-                    single: last.single,
-                    chargingLeft: last.chargingLeft,
-                    chargingRight: last.chargingRight,
-                    chargingCase: last.chargingCase,
-                    chargingSingle: last.chargingSingle
-                )
-                let offlineInput = FfiLiveBatteryInput(
-                    battery: lastBat,
-                    formFactor: combined.report.meta?.formFactor ?? fallbackFormFactor,
-                    precision: last.precision,
-                    audioActive: false,
-                    micActive: false,
-                    ancMode: nil
-                )
-                return rt.estimateLiveBattery(mac: mac, input: offlineInput, range: range)
-            }()
+            let resolvedLive = combined.liveEstimate
             let chosenSession: FfiBatterySession? = {
                 if let pref = preferredSession,
                    let hit = combined.report.sessions.first(where: { $0.selectionKey == pref }) {
@@ -1676,6 +1684,82 @@ final class AppState: ObservableObject {
         let wear: FfiWearState?
     }
 
+    /// 统一多源电量融合入口：展示层（displayBattery）与入库层（resolveBatteryContext）共用同一套权威与互斥策略
+    private func fuseBattery(
+        for paired: FfiPairedDevice,
+        adv: FfiHeadphoneState?,
+        nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000.0)
+    ) -> FusedBatteryResult? {
+        let norm = Self.normMac(paired.address)
+        let native = nativeStates[norm]
+        let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
+        let isApple = Self.isApplePaired(paired, binding: binding)
+        let appleSpec = AppleProductSpec.resolve(paired: paired)
+        let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
+        let normalizedModelHex = modelId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .replacingOccurrences(of: "0X", with: "")
+        let blePrecision: BatteryObservationPrecision = (isApple && normalizedModelHex != "1720")
+            ? .coarse10Pct
+            : .exact1Pct
+        let overEar = isOverEar(for: paired, adv: adv, battery: native?.battery ?? adv?.battery)
+        let capabilities = BatteryCapabilities(
+            blePrecision: blePrecision,
+            hasControlChargingBits: !isApple,
+            supportsChargingWhileWorn: overEar
+        )
+
+        let primaryObs: BatteryObservation? = {
+            guard paired.connected, let nativeBat = native?.battery else { return nil }
+            let snapshot = BatterySnapshot(ffi: nativeBat)
+            guard snapshot.hasAnyValue else { return nil }
+            let meta = nativeBatteryMeta[norm]
+            let source: BatteryObservationSource
+            let authoritative: Bool
+            if let meta {
+                source = BatteryObservationSource(ffi: meta.source)
+                authoritative = meta.chargingAuthoritative
+            } else if isApple {
+                // 未拿到明确 IOPS 元信息时保守按 IOBT 非权威处理，避免把缺失充电位当权威
+                source = .nativeIobt
+                authoritative = false
+            } else {
+                source = .controlChannel
+                authoritative = capabilities.hasControlChargingBits
+            }
+            return BatteryObservation(
+                battery: snapshot,
+                source: source,
+                precision: .exact1Pct,
+                chargingAuthoritative: authoritative,
+                observedAtMs: nowMs
+            )
+        }()
+
+        let auxiliaryObs: BatteryObservation? = {
+            guard let adv else { return nil }
+            let snapshot = BatterySnapshot(ffi: adv.battery)
+            guard snapshot.hasAnyValue else { return nil }
+            return BatteryObservation(
+                battery: snapshot,
+                source: .bleAdv,
+                precision: blePrecision,
+                chargingAuthoritative: false,
+                observedAtMs: adv.lastSeenMs > 0 ? adv.lastSeenMs : nil
+            )
+        }()
+
+        let wear = displayWear(for: paired, adv: adv).map(BatteryWearSnapshot.init(ffi:))
+        return BatteryFusionPolicy.fuse(
+            primary: primaryObs,
+            auxiliary: auxiliaryObs,
+            wear: wear,
+            capabilities: capabilities,
+            nowMs: nowMs
+        )
+    }
+
     private func resolveBatteryContext(
         for paired: FfiPairedDevice,
         includeDisplayCaseFallback: Bool = false
@@ -1696,47 +1780,22 @@ final class AppState: ObservableObject {
         let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
         let isApple = Self.isApplePaired(paired, binding: binding)
         let appleSpec = AppleProductSpec.resolve(paired: paired)
-
         let wear = displayWear(for: paired, adv: adv)
-        let battery: FfiBatteryInfo?
-        let source: FfiBatterySource
-        let precision: FfiBatteryPrecision
-        if paired.connected, let nativeBat = native?.battery {
-            // 数值坚持只读原生 1%，避免 BLE 10% 粗粒度电量污染精确采样；
-            // 若 IOPS 未命中需借用 BLE 充电位，需加「未入耳」互斥，防止刚出盒戴入 15s 内旧广播误报充电。
-            let advBat = adv?.battery
-            let borrowCharging = isApple && advBat != nil
-            let allowAdvChargeLeft = borrowCharging && wear?.leftInEar != true
-            let allowAdvChargeRight = borrowCharging && wear?.rightInEar != true
-            battery = FfiBatteryInfo(
-                left: nativeBat.left,
-                right: nativeBat.right,
-                caseBox: includeDisplayCaseFallback ? (nativeBat.caseBox ?? advBat?.caseBox) : nativeBat.caseBox,
-                single: nativeBat.single,
-                chargingLeft: nativeBat.chargingLeft || (allowAdvChargeLeft && (advBat?.chargingLeft ?? false)),
-                chargingRight: nativeBat.chargingRight || (allowAdvChargeRight && (advBat?.chargingRight ?? false)),
-                chargingCase: borrowCharging ? (nativeBat.chargingCase || (advBat?.chargingCase ?? false)) : nativeBat.chargingCase,
-                chargingSingle: borrowCharging ? (nativeBat.chargingSingle || (advBat?.chargingSingle ?? false)) : nativeBat.chargingSingle
-            )
-            source = isApple ? .nativeIops : .controlChannel
-            precision = .exact1Pct
-        } else if let advBat = adv?.battery,
-                  advBat.left != nil || advBat.right != nil || advBat.caseBox != nil || advBat.single != nil {
-            battery = advBat
-            source = .bleAdv
-            let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
-            // AirPods BLE 广播为 10% 步进；Beats Studio Pro（0x1720）和小米广播带 1% 精度
-            if isApple && modelId?.uppercased() != "0X1720" {
-                precision = .coarse10Pct
-            } else {
-                precision = .exact1Pct
-            }
-        } else {
-            battery = nil
-            source = .bleAdv
-            precision = .none
+
+        guard let fused = fuseBattery(for: paired, adv: adv) else {
+            return nil
         }
-        guard let battery else { return nil }
+        let resolvedSnapshot: BatterySnapshot
+        if includeDisplayCaseFallback {
+            resolvedSnapshot = fused.displayBattery
+        } else if let sampleSnap = fused.sampleBattery {
+            resolvedSnapshot = sampleSnap
+        } else {
+            return nil
+        }
+        let battery = resolvedSnapshot.toFfi()
+        let source = fused.source.toFfi()
+        let precision = fused.precision.toFfi()
 
         let brand = adv?.brand ?? (isApple ? "apple" : (Self.isXiaomiPaired(paired, binding: binding) ? "xiaomi" : "unknown"))
         let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
@@ -1827,7 +1886,6 @@ final class AppState: ObservableObject {
     /// 按当前已配对设备快照采集电池与工况数据（仅采我的设备，忽略陌生 BLE 广播）
     func captureBatterySamples() {
         guard batteryCollectionEnabled, runtime != nil else { return }
-        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
         var pending: [(paired: FfiPairedDevice, name: String, brand: String, modelId: String?, formFactor: FfiFormFactor, source: FfiBatterySource, precision: FfiBatteryPrecision, battery: FfiBatteryInfo, ancMode: FfiAncMode?, wear: FfiWearState?)] = []
 
         for paired in pairedDevices {
@@ -1839,10 +1897,12 @@ final class AppState: ObservableObject {
         let coreAudio = hal.coreAudio
         let lastSummary = lastBatterySummaryRefreshAt
         // CoreAudio 音频活跃态查询与写盘统一收口到 BatteryCollectionCoordinator 串行队列，
-        // 既不阻塞主线程 UI，也保证普通采样与断连边界、系统休眠/唤醒严格按 FIFO 顺序入库。
+        // 既不阻塞主线程 UI，也保证普通采样与断连边界、系统休眠/唤醒严格按 FIFO 顺序入库；
+        // tsMs 在闭包内与 audioActivity 同刻读取，避免队列等待造成「旧时间戳 + 新音频态」错位。
         let snapshots = pending
         batteryCoordinator.enqueue(buildSamples: {
-            snapshots.map { item in
+            let sampleTsMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+            return snapshots.map { item in
                 let activity = item.paired.connected
                     ? coreAudio.audioActivity(mac: item.paired.address)
                     : (outputRunning: false, inputRunning: false)
@@ -1852,7 +1912,7 @@ final class AppState: ObservableObject {
                     brand: item.brand,
                     modelId: item.modelId,
                     formFactor: item.formFactor,
-                    tsMs: nowMs,
+                    tsMs: sampleTsMs,
                     source: item.source,
                     precision: item.precision,
                     connected: item.paired.connected,
@@ -2185,28 +2245,9 @@ final class AppState: ObservableObject {
     }
 
     /// 设备卡片、菜单栏徽章与已连接弹窗展示的电量。
-    /// 系统原生/控制通道数据永远优先于 BLE 广播；仅对无原生充电位的 Apple 借用精确匹配广播的充电位，
-    /// 小米等自带 0x0E 实时充电位的设备直接保留控制通道值，避免滞后广播把闪电图标刷掉。
+    /// 统一交由 BatteryFusionPolicy 生成展示投影，与入库层保持同一套权威充电位与入耳互斥不变量。
     func displayBattery(for paired: FfiPairedDevice, adv: FfiHeadphoneState?) -> FfiBatteryInfo? {
-        let norm = Self.normMac(paired.address)
-        let native = nativeStates[norm]?.battery
-        let advBat = adv?.battery
-        if paired.connected, let native {
-            guard let advBat else { return native }
-            let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
-            let useAdvChargingForNative = Self.isApplePaired(paired, binding: binding)
-            return FfiBatteryInfo(
-                left: native.left ?? advBat.left,
-                right: native.right ?? advBat.right,
-                caseBox: native.caseBox ?? advBat.caseBox,
-                single: native.single ?? advBat.single,
-                chargingLeft: (native.left == nil || useAdvChargingForNative) ? advBat.chargingLeft : native.chargingLeft,
-                chargingRight: (native.right == nil || useAdvChargingForNative) ? advBat.chargingRight : native.chargingRight,
-                chargingCase: (native.caseBox == nil || useAdvChargingForNative) ? advBat.chargingCase : native.chargingCase,
-                chargingSingle: (native.single == nil || useAdvChargingForNative) ? advBat.chargingSingle : native.chargingSingle
-            )
-        }
-        return native ?? advBat
+        fuseBattery(for: paired, adv: adv)?.displayBattery.toFfi()
     }
 
     /// 已连接设备的佩戴状态（系统原生永远优先于 BLE 广播，未连接时不展示）
@@ -2362,10 +2403,17 @@ final class AppState: ObservableObject {
                effectiveNoiseMode(deviceId: device.id, mac: target, adv: device, native: nativeStates[Self.normMac(target)]) == nil,
                let rt = self.runtime {
                 let norm = Self.normMac(target)
+                let appleControl = self.hal.appleControl
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     if let patch = rt.refreshNativeState(deviceIdOrAddress: target) {
+                        let meta = (patch.battery != nil) ? appleControl.lastBatteryMeta(address: target) : nil
                         DispatchQueue.main.async {
                             self?.nativeStates[norm] = patch
+                            if let meta {
+                                self?.nativeBatteryMeta[norm] = meta
+                            } else {
+                                self?.nativeBatteryMeta.removeValue(forKey: norm)
+                            }
                             if let mode = patch.noiseControl?.mode {
                                 self?.confirmedNoiseModes[norm] = mode
                             }
@@ -2494,6 +2542,15 @@ final class AppState: ObservableObject {
             wear: patch.wear ?? existing?.wear,
             toggles: patch.toggles ?? existing?.toggles
         )
+        if patch.battery != nil {
+            let paired = pairedDevices.first(where: { Self.normMac($0.address) == norm })
+            let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
+            let chargingAuthoritative = paired.map { !Self.isApplePaired($0, binding: binding) } ?? false
+            nativeBatteryMeta[norm] = AppleNativeControlBridge.NativeBatteryMeta(
+                source: .controlChannel,
+                chargingAuthoritative: chargingAuthoritative
+            )
+        }
 
         guard let actualMode = patch.noiseControl?.mode else {
             if patch.battery != nil || patch.wear != nil {

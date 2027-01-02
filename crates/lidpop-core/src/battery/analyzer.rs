@@ -758,26 +758,51 @@ fn finalize_charge(
     })
 }
 
-/// 从原始采样流切分放电与充电会话（自动跳过粗粒度 10% 广播点）
-pub fn extract_sessions(
-    samples: &[BatterySample],
+/// 将样本切片转为按 `ts_ms` 升序排列的引用列表；若输入已有序则跳过排序（O(n) 检查）
+fn prepare_sorted_refs(samples: &[BatterySample]) -> Vec<&BatterySample> {
+    let mut refs: Vec<&BatterySample> = samples.iter().collect();
+    if !refs.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms) {
+        refs.sort_by_key(|s| s.ts_ms);
+    }
+    refs
+}
+
+/// 单趟扫描已排序样本，同时提取放电/充电会话与（可选）极短放电碎片
+fn extract_sessions_and_fragments_sorted(
+    sorted: &[&BatterySample],
     form_factor: FormFactor,
     excluded_starts: &[u64],
-) -> Vec<BatterySession> {
-    if samples.is_empty() {
-        return Vec::new();
+    collect_fragments: bool,
+) -> (Vec<BatterySession>, Vec<BatteryFragment>) {
+    if sorted.is_empty() {
+        return (Vec::new(), Vec::new());
     }
-    let mut sorted: Vec<&BatterySample> = samples.iter().collect();
-    sorted.sort_by_key(|s| s.ts_ms);
     let excluded_set: BTreeSet<u64> = excluded_starts.iter().copied().collect();
 
     let mut sessions = Vec::new();
+    let mut fragments = Vec::new();
     let mut dis_buf: Vec<&BatterySample> = Vec::new();
     let mut chg_buf: Vec<&BatterySample> = Vec::new();
 
-    let flush_dis = |buf: &mut Vec<&BatterySample>, out: &mut Vec<BatterySession>| {
-        if let Some(s) = finalize_discharge(buf, form_factor, &excluded_set) {
-            out.push(s);
+    let flush_dis = |buf: &mut Vec<&BatterySample>,
+                     out_sessions: &mut Vec<BatterySession>,
+                     out_fragments: &mut Vec<BatteryFragment>| {
+        if buf.len() >= 2 {
+            let first = buf[0];
+            let last = buf[buf.len() - 1];
+            let duration_ms = last.ts_ms.saturating_sub(first.ts_ms);
+            if duration_ms < MIN_VISIBLE_DISCHARGE_MS {
+                if collect_fragments {
+                    out_fragments.push(BatteryFragment {
+                        start_ms: first.ts_ms,
+                        end_ms: last.ts_ms,
+                        duration_ms,
+                        sample_count: buf.len() as u32,
+                    });
+                }
+            } else if let Some(s) = finalize_discharge(buf, form_factor, &excluded_set) {
+                out_sessions.push(s);
+            }
         }
         buf.clear();
     };
@@ -788,10 +813,10 @@ pub fn extract_sessions(
         buf.clear();
     };
 
-    for sample in sorted {
+    for &sample in sorted {
         // 系统休眠/唤醒强行切段
         if sample.is_system_event() {
-            flush_dis(&mut dis_buf, &mut sessions);
+            flush_dis(&mut dis_buf, &mut sessions, &mut fragments);
             flush_chg(&mut chg_buf, &mut sessions);
             continue;
         }
@@ -807,11 +832,11 @@ pub fn extract_sessions(
                     || has_discharge_rebound(prev, sample, form_factor)
             });
             if should_cut {
-                flush_dis(&mut dis_buf, &mut sessions);
+                flush_dis(&mut dis_buf, &mut sessions, &mut fragments);
             }
             dis_buf.push(sample);
         } else {
-            flush_dis(&mut dis_buf, &mut sessions);
+            flush_dis(&mut dis_buf, &mut sessions, &mut fragments);
         }
 
         // 充电会话状态机
@@ -828,10 +853,26 @@ pub fn extract_sessions(
         }
     }
 
-    flush_dis(&mut dis_buf, &mut sessions);
+    flush_dis(&mut dis_buf, &mut sessions, &mut fragments);
     flush_chg(&mut chg_buf, &mut sessions);
     sessions.sort_by_key(|s| (s.start_ms, s.kind));
-    sessions
+    if collect_fragments {
+        fragments.sort_by_key(|f| f.start_ms);
+    }
+    (sessions, fragments)
+}
+
+/// 从原始采样流切分放电与充电会话（自动跳过粗粒度 10% 广播点）
+pub fn extract_sessions(
+    samples: &[BatterySample],
+    form_factor: FormFactor,
+    excluded_starts: &[u64],
+) -> Vec<BatterySession> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let sorted = prepare_sorted_refs(samples);
+    extract_sessions_and_fragments_sorted(&sorted, form_factor, excluded_starts, false).0
 }
 
 /// 合并归档会话与近期重新计算的会话（以 `(start_ms, kind)` 去重，新算的优先）
@@ -955,53 +996,45 @@ pub fn extract_short_fragments(
     if samples.is_empty() {
         return Vec::new();
     }
-    let mut sorted: Vec<&BatterySample> = samples.iter().collect();
-    sorted.sort_by_key(|s| s.ts_ms);
+    let sorted = prepare_sorted_refs(samples);
+    extract_sessions_and_fragments_sorted(&sorted, form_factor, &[], true).1
+}
 
-    let mut fragments = Vec::new();
-    let mut dis_buf: Vec<&BatterySample> = Vec::new();
-
-    let flush = |buf: &mut Vec<&BatterySample>, out: &mut Vec<BatteryFragment>| {
-        if buf.len() >= 2 {
-            let first = buf[0];
-            let last = buf[buf.len() - 1];
-            let duration_ms = last.ts_ms.saturating_sub(first.ts_ms);
-            if duration_ms < MIN_VISIBLE_DISCHARGE_MS {
-                out.push(BatteryFragment {
-                    start_ms: first.ts_ms,
-                    end_ms: last.ts_ms,
-                    duration_ms,
-                    sample_count: buf.len() as u32,
-                });
-            }
-        }
-        buf.clear();
-    };
-
-    for sample in sorted {
-        if sample.is_system_event() {
-            flush(&mut dis_buf, &mut fragments);
+/// 倒序单次扫描已排序样本，定位 `[range_start_ms, now_ms]` 范围内最后一条已连接且含有效电量的读数
+fn find_last_known_point(
+    sorted: &[&BatterySample],
+    range_start_ms: u64,
+    now_ms: u64,
+) -> Option<BatteryTimelinePoint> {
+    for &s in sorted.iter().rev() {
+        if s.ts_ms > now_ms {
             continue;
         }
-        if sample.precision == BatteryPrecision::Coarse10Pct && sample.connected {
-            continue;
+        if s.ts_ms < range_start_ms {
+            break;
         }
-        if has_active_discharge(sample, form_factor) {
-            let should_cut = dis_buf.last().is_some_and(|prev| {
-                sample.ts_ms.saturating_sub(prev.ts_ms) > SESSION_MAX_GAP_MS
-                    || has_discharge_rebound(prev, sample, form_factor)
+        if !s.is_system_event() && s.connected && s.has_battery() {
+            return Some(BatteryTimelinePoint {
+                ts_ms: s.ts_ms,
+                segment_id: 0,
+                left: s.left,
+                right: s.right,
+                case_box: s.case_box,
+                single: s.single,
+                charging_left: s.charging_left,
+                charging_right: s.charging_right,
+                charging_case: s.charging_case,
+                charging_single: s.charging_single,
+                anc_mode: s.anc_mode.clone(),
+                audio_active: s.audio_active,
+                mic_active: s.mic_active,
+                left_in_ear: s.left_in_ear,
+                right_in_ear: s.right_in_ear,
+                precision: s.precision,
             });
-            if should_cut {
-                flush(&mut dis_buf, &mut fragments);
-            }
-            dis_buf.push(sample);
-        } else {
-            flush(&mut dis_buf, &mut fragments);
         }
     }
-    flush(&mut dis_buf, &mut fragments);
-    fragments.sort_by_key(|f| f.start_ms);
-    fragments
+    None
 }
 
 /// 按单个会话时间区间切片，输出紧密四轨时间点、短断档虚线桥与纯净子区间斜率标注
@@ -1572,6 +1605,59 @@ fn compute_weekly_trend(
         .collect()
 }
 
+/// 供设备选择器使用的轻量聚合指标（跳过时间线、碎片、趋势与充电盒消耗计算）
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceSummaryMetrics {
+    pub valid_session_count: u32,
+    pub primary_profile: Option<UsageProfile>,
+    pub primary_estimated_hours: Option<f64>,
+    pub balance_severity: Option<EarBalanceSeverity>,
+}
+
+/// 轻量计算单台设备在指定时间范围内的摘要指标（供 `BatteryStore::list_devices` 使用）
+pub fn build_device_summary_metrics(
+    meta: &BatteryDeviceMeta,
+    all_samples: &[BatterySample],
+    archived_sessions: &[BatterySession],
+    range: BatteryTimeRange,
+    now_ms: u64,
+) -> DeviceSummaryMetrics {
+    let sorted_refs = prepare_sorted_refs(all_samples);
+    let (extracted, _) = extract_sessions_and_fragments_sorted(
+        &sorted_refs,
+        meta.form_factor,
+        &meta.excluded_session_starts,
+        false,
+    );
+    let all_sessions = merge_sessions(archived_sessions, &extracted, &meta.excluded_session_starts);
+    let range_start_ms = range_start_ms_for(range, now_ms);
+    let valid_discharge: Vec<&BatterySession> = all_sessions
+        .iter()
+        .filter(|s| {
+            s.start_ms >= range_start_ms
+                && s.kind == SessionKind::Discharge
+                && s.is_valid
+                && !s.excluded
+        })
+        .collect();
+
+    let (_, primary_stat) = compute_profile_stats(&valid_discharge);
+    let balance_severity = if meta.form_factor == FormFactor::TwsWithCase {
+        compute_ear_balance(&valid_discharge)
+            .filter(|b| b.sample_sessions >= BALANCE_MIN_SESSIONS)
+            .map(|b| b.severity)
+    } else {
+        None
+    };
+
+    DeviceSummaryMetrics {
+        valid_session_count: valid_discharge.len() as u32,
+        primary_profile: primary_stat.as_ref().map(|p| p.profile),
+        primary_estimated_hours: primary_stat.as_ref().map(|p| p.estimated_full_hours),
+        balance_severity,
+    }
+}
+
 /// 组装完整的设备电池分析报告
 pub fn build_report(
     meta: Option<&BatteryDeviceMeta>,
@@ -1589,7 +1675,9 @@ pub fn build_report(
         .unwrap_or(&[]);
     let baseline_reset_ms = meta.and_then(|m| m.baseline_reset_ms);
 
-    let extracted = extract_sessions(all_samples, form_factor, excluded);
+    let sorted_refs = prepare_sorted_refs(all_samples);
+    let (extracted, raw_fragments) =
+        extract_sessions_and_fragments_sorted(&sorted_refs, form_factor, excluded, true);
     let all_sessions = merge_sessions(archived_sessions, &extracted, excluded);
 
     let range_start_ms = range_start_ms_for(range, now_ms);
@@ -1625,11 +1713,10 @@ pub fn build_report(
         .collect();
     let case_pct_per_full_charge = median(&mut case_costs);
 
-    let mut short_fragments: Vec<BatteryFragment> =
-        extract_short_fragments(all_samples, form_factor)
-            .into_iter()
-            .filter(|f| f.start_ms >= range_start_ms)
-            .collect();
+    let mut short_fragments: Vec<BatteryFragment> = raw_fragments
+        .into_iter()
+        .filter(|f| f.start_ms >= range_start_ms)
+        .collect();
     short_fragments.reverse();
 
     let (trend, anchor_profile) = compute_trend(&all_sessions, baseline_reset_ms);
@@ -1643,7 +1730,7 @@ pub fn build_report(
         .sum();
     let total_valid_sessions = valid_discharge.len() as u32;
 
-    let timeline = build_timeline(all_samples, range_start_ms, DEFAULT_TIMELINE_MAX_POINTS);
+    let last_known_point = find_last_known_point(&sorted_refs, range_start_ms, now_ms);
 
     let mut sessions_desc: Vec<BatterySession> = in_range_sessions.into_iter().cloned().collect();
     sessions_desc.reverse();
@@ -1660,11 +1747,12 @@ pub fn build_report(
         balance,
         median_charge_rate_pct_per_10min,
         trend,
-        timeline,
+        timeline: Vec::new(),
         weekly_trend,
         sessions: sessions_desc,
         case_pct_per_full_charge,
         short_fragments,
+        last_known_point,
     }
 }
 
@@ -2850,5 +2938,225 @@ mod tests {
         assert_eq!(idle_stat.total_duration_mins, 70);
         assert!((idle_stat.median_drain_pct_per_hour - 6.0).abs() < 0.01);
         assert_eq!(report.trend.current_sessions, 2);
+    }
+
+    #[test]
+    fn 报告跳过全量时间线并准确填充_last_known_point_且轻量摘要口径一致() {
+        let meta = make_meta(FormFactor::TwsWithCase);
+        let t = 60_000u64;
+        let mut disconnect = tws_sample(36 * t, None, None, false, false, None);
+        disconnect.connected = false;
+        disconnect.case_box = None;
+        let mut sleep = tws_sample(37 * t, None, None, false, false, None);
+        sleep.event_kind = SampleEventKind::SystemSleep;
+        sleep.precision = BatteryPrecision::None;
+        sleep.case_box = None;
+
+        // 故意乱序输入，验证单次排序与单趟提取会话/碎片的正确性
+        let samples = vec![
+            sleep,
+            tws_sample(
+                20 * t,
+                Some(80),
+                Some(78),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            // 与前段间隔 13 分钟（> SESSION_MAX_GAP_MS）的极短 1 分钟碎片（应归入 short_fragments）
+            tws_sample(
+                34 * t,
+                Some(79),
+                Some(77),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            tws_sample(
+                33 * t,
+                Some(80),
+                Some(78),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            disconnect,
+            tws_sample(
+                0,
+                Some(90),
+                Some(90),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            tws_sample(
+                10 * t,
+                Some(85),
+                Some(84),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+        ];
+
+        let report = build_report(
+            Some(&meta),
+            &samples,
+            &[],
+            BatteryTimeRange::Days30,
+            40 * t,
+            1024,
+        );
+        // P0-2: build_report 不再生成整条全量时间线
+        assert!(report.timeline.is_empty());
+        // last_known_point 应指向最后一条已连接且带电量的样本（34*t），跳过断连与休眠事件
+        let last = report.last_known_point.expect("应填充 last_known_point");
+        assert_eq!(last.ts_ms, 34 * t);
+        assert_eq!(last.left, Some(79));
+        assert_eq!(last.right, Some(77));
+        // 短碎片应与单趟提取一致
+        assert_eq!(report.short_fragments.len(), 1);
+        assert_eq!(report.short_fragments[0].start_ms, 33 * t);
+        assert_eq!(report.short_fragments[0].end_ms, 34 * t);
+
+        // 轻量设备摘要应与完整报告字段口径完全一致
+        let metrics =
+            build_device_summary_metrics(&meta, &samples, &[], BatteryTimeRange::Days30, 40 * t);
+        assert_eq!(metrics.valid_session_count, report.total_valid_sessions);
+        assert_eq!(
+            metrics.primary_profile,
+            report.primary_stat.as_ref().map(|p| p.profile)
+        );
+        assert_eq!(
+            metrics.primary_estimated_hours,
+            report.primary_stat.as_ref().map(|p| p.estimated_full_hours)
+        );
+    }
+
+    #[test]
+    fn last_known_point跳过未来时间戳样本() {
+        let meta = make_meta(FormFactor::TwsWithCase);
+        let t = 60_000u64;
+        let now_ms = 30 * t;
+        let samples = vec![
+            tws_sample(
+                10 * t,
+                Some(88),
+                Some(86),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            tws_sample(
+                25 * t,
+                Some(82),
+                Some(80),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+            // 未来时间戳样本（> now_ms），应被跳过
+            tws_sample(
+                45 * t,
+                Some(50),
+                Some(48),
+                false,
+                true,
+                Some(AncMode::NoiseCancellation),
+            ),
+        ];
+
+        let report = build_report(
+            Some(&meta),
+            &samples,
+            &[],
+            BatteryTimeRange::Days30,
+            now_ms,
+            0,
+        );
+        let last = report
+            .last_known_point
+            .expect("应返回 <= now_ms 的最新有效点");
+        assert_eq!(last.ts_ms, 25 * t);
+        assert_eq!(last.left, Some(82));
+        assert_eq!(last.right, Some(80));
+    }
+
+    #[test]
+    fn 轻量摘要与完整报告在排除会话与双耳均衡样本门槛边界口径一致() {
+        let mut meta = make_meta(FormFactor::TwsWithCase);
+        let mk_sess = |day: u64, lr: f64, rr: f64| BatterySession {
+            start_ms: day * MS_PER_DAY,
+            end_ms: day * MS_PER_DAY + 3_600_000,
+            duration_ms: 3_600_000,
+            kind: SessionKind::Discharge,
+            profile: UsageProfile::AudioAnc,
+            start_left: Some(90),
+            start_right: Some(90),
+            start_case_box: Some(80),
+            start_single: None,
+            end_left: Some(75),
+            end_right: Some(65),
+            end_case_box: Some(80),
+            end_single: None,
+            drop_left: Some(15),
+            drop_right: Some(25),
+            drop_single: None,
+            gain_left: None,
+            gain_right: None,
+            gain_single: None,
+            drain_rate_pct_per_hour: Some((lr + rr) / 2.0),
+            left_drain_rate: Some(lr),
+            right_drain_rate: Some(rr),
+            charge_rate_pct_per_10min: None,
+            is_valid: true,
+            excluded: false,
+            sample_count: 6,
+            profile_breakdown: vec![],
+            diagnosis_tags: vec![],
+            dual_ear_wear_ratio: Some(0.9),
+            dominant_profile_ratio: 1.0,
+            case_charge_cost_pct_per_full: None,
+        };
+
+        let now_ms = 10 * MS_PER_DAY;
+
+        // 1. 仅 2 条有效会话（< BALANCE_MIN_SESSIONS=3）：摘要 balance_severity 为 None，报告标记 insufficient_samples
+        let s2 = vec![mk_sess(1, 15.0, 25.0), mk_sess(2, 15.0, 25.0)];
+        let r2 = build_report(Some(&meta), &[], &s2, BatteryTimeRange::Days30, now_ms, 0);
+        let m2 = build_device_summary_metrics(&meta, &[], &s2, BatteryTimeRange::Days30, now_ms);
+        assert_eq!(m2.valid_session_count, r2.total_valid_sessions);
+        assert_eq!(m2.valid_session_count, 2);
+        assert!(r2.balance.as_ref().unwrap().insufficient_samples);
+        assert_eq!(m2.balance_severity, None);
+
+        // 2. 满 3 条有效会话：摘要 balance_severity 与报告 severity 一致（Noticeable）
+        let mut s3 = s2;
+        s3.push(mk_sess(3, 15.0, 25.0));
+        let r3 = build_report(Some(&meta), &[], &s3, BatteryTimeRange::Days30, now_ms, 0);
+        let m3 = build_device_summary_metrics(&meta, &[], &s3, BatteryTimeRange::Days30, now_ms);
+        assert_eq!(m3.valid_session_count, r3.total_valid_sessions);
+        assert_eq!(m3.valid_session_count, 3);
+        assert_eq!(
+            m3.primary_profile,
+            r3.primary_stat.as_ref().map(|p| p.profile)
+        );
+        assert_eq!(
+            m3.primary_estimated_hours,
+            r3.primary_stat.as_ref().map(|p| p.estimated_full_hours)
+        );
+        assert!(!r3.balance.as_ref().unwrap().insufficient_samples);
+        assert_eq!(m3.balance_severity, Some(EarBalanceSeverity::Noticeable));
+        assert_eq!(m3.balance_severity, r3.balance.as_ref().map(|b| b.severity));
+
+        // 3. 排除其中 1 条后回落到 2 条：摘要与报告同步排除，balance_severity 回退为 None
+        meta.excluded_session_starts = vec![3 * MS_PER_DAY];
+        let r3_excl = build_report(Some(&meta), &[], &s3, BatteryTimeRange::Days30, now_ms, 0);
+        let m3_excl =
+            build_device_summary_metrics(&meta, &[], &s3, BatteryTimeRange::Days30, now_ms);
+        assert_eq!(m3_excl.valid_session_count, r3_excl.total_valid_sessions);
+        assert_eq!(m3_excl.valid_session_count, 2);
+        assert!(r3_excl.balance.as_ref().unwrap().insufficient_samples);
+        assert_eq!(m3_excl.balance_severity, None);
     }
 }
