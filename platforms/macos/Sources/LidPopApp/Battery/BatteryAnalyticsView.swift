@@ -3,30 +3,36 @@ import LidPopFFI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 独立的耳机电池分析主视图：概览卡片 + 三页签图表/记录 + 本地数据与隐私控制
+/// 耳机电池分析主视图（840×588 一屏无滚动桌面 GUI，四层清晰层级）
 struct BatteryAnalyticsView: View {
-    private enum DetailTab: Equatable {
+    private enum PanelTab: Equatable {
         case timeline
-        case trend
-        case sessions
+        case health
     }
 
     @ObservedObject var state: AppState
 
     @State private var selectedRange: FfiBatteryTimeRange = .days30
-    @State private var activeTab: DetailTab = .timeline
+    @State private var activeTab: PanelTab = .timeline
     @State private var report: FfiBatteryReport? = nil
+    @State private var selectedSessionStartMs: UInt64? = nil
+    @State private var sessionSlice: FfiSessionTimelineSlice? = nil
+    @State private var liveEstimate: FfiLiveBatteryEstimate? = nil
+    @State private var liveSnapshot: AppState.LiveDeviceBatterySnapshot? = nil
+
     @State private var showResetConfirm: Bool = false
     @State private var showClearConfirm: Bool = false
-    @State private var bannerMessage: String? = nil
+    @State private var showDevicePicker: Bool = false
+    @State private var toastMessage: String? = nil
 
-    private var deviceOptions: [(mac: String, name: String, formFactor: FfiFormFactor)] {
+    private var deviceOptions: [(mac: String, name: String, formFactor: FfiFormFactor, isOnline: Bool)] {
         var seen = Set<String>()
-        var list: [(mac: String, name: String, formFactor: FfiFormFactor)] = []
+        var list: [(mac: String, name: String, formFactor: FfiFormFactor, isOnline: Bool)] = []
         for summary in state.batterySummaries.values.sorted(by: { $0.lastSeenMs > $1.lastSeenMs }) {
             let norm = AppState.normMac(summary.mac)
             if seen.insert(norm).inserted {
-                list.append((norm, summary.name, summary.formFactor))
+                let online = state.pairedDevices.contains(where: { AppState.normMac($0.address) == norm && $0.connected })
+                list.append((norm, summary.name, summary.formFactor, online))
             }
         }
         for paired in state.sortedPairedDevices {
@@ -35,93 +41,101 @@ struct BatteryAnalyticsView: View {
                 let adv = state.matchedNearby(for: paired)
                 let bat = state.displayBattery(for: paired, adv: adv)
                 let ff: FfiFormFactor = state.isOverEar(for: paired, adv: adv, battery: bat) ? .overEarSingle : .twsWithCase
-                list.append((norm, state.displayPairedName(paired), ff))
+                list.append((norm, state.displayPairedName(paired), ff, paired.connected))
             }
         }
         return list
     }
 
-    private var currentMac: String? {
-        if let sel = state.selectedBatteryMac, deviceOptions.contains(where: { $0.mac == sel }) {
-            return sel
+    private var currentOption: (mac: String, name: String, formFactor: FfiFormFactor, isOnline: Bool)? {
+        if let sel = state.selectedBatteryMac, let matched = deviceOptions.first(where: { $0.mac == sel }) {
+            return matched
         }
-        return deviceOptions.first?.mac
+        return deviceOptions.first
     }
 
+    private var currentMac: String? { currentOption?.mac }
+
     private var currentFormFactor: FfiFormFactor {
-        if let meta = report?.meta {
-            return meta.formFactor
+        report?.meta?.formFactor ?? currentOption?.formFactor ?? .twsWithCase
+    }
+
+    private var currentPrecision: FfiBatteryPrecision {
+        if let snap = liveSnapshot { return snap.precision }
+        if let last = report?.timeline.last { return last.precision }
+        return .exact1Pct
+    }
+
+    private var selectedSession: FfiBatterySession? {
+        guard let sessions = report?.sessions, !sessions.isEmpty else { return nil }
+        if let target = selectedSessionStartMs, let hit = sessions.first(where: { $0.startMs == target }) {
+            return hit
         }
-        if let mac = currentMac, let opt = deviceOptions.first(where: { $0.mac == mac }) {
-            return opt.formFactor
-        }
-        return .twsWithCase
+        return sessions.first(where: { $0.isValid }) ?? sessions.first
     }
 
     var body: some View {
         let _ = state.appLanguage
-        VStack(alignment: .leading, spacing: 14) {
-            topToolbar
-
-            if let report, let mac = currentMac {
-                summaryCardsRow(report: report)
-
-                Picker("", selection: $activeTab) {
-                    Text(L10n.t("battery.tab.timeline")).tag(DetailTab.timeline)
-                    Text(L10n.t("battery.tab.trend")).tag(DetailTab.trend)
-                    Text(L10n.t("battery.tab.sessions")).tag(DetailTab.sessions)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 360)
-
-                Group {
-                    switch activeTab {
-                    case .timeline:
-                        BatteryTimelineChartView(report: report, formFactor: currentFormFactor)
-                    case .trend:
-                        BatteryProfileAndTrendView(report: report)
-                    case .sessions:
-                        BatterySessionsListView(
-                            sessions: report.sessions,
-                            formFactor: currentFormFactor
-                        ) { startMs, excluded in
-                            state.setBatterySessionExcluded(mac: mac, startMs: startMs, excluded: excluded)
-                            reloadReport()
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                titlebar
+                if let report, let mac = currentMac {
+                    liveHardwareStrip(report: report)
+                    panelSwitchBar
+                    Group {
+                        switch activeTab {
+                        case .timeline:
+                            timelineBody(report: report, mac: mac)
+                        case .health:
+                            BatteryHealthBaselineView(report: report, formFactor: currentFormFactor)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    emptyDevicesView
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                emptyDevicesView
             }
 
-            Divider()
-            bottomControlBar
+            if let msg = toastMessage {
+                Text(msg)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: .controlBackgroundColor))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 5)
+                    .background(Color.primary, in: Capsule())
+                    .padding(.bottom, 12)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
         }
-        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .ignoresSafeArea(.container, edges: .top)
         .onAppear {
             state.refreshBatterySummaries()
             ensureSelection()
-            reloadReport()
+            reloadAll()
         }
         .onChange(of: state.selectedBatteryMac) { _ in
-            reloadReport()
+            selectedSessionStartMs = nil
+            reloadAll()
         }
         .onChange(of: selectedRange) { _ in
-            reloadReport()
+            reloadAll()
+        }
+        .onChange(of: selectedSessionStartMs) { _ in
+            reloadSelectedSessionSlice()
         }
         .onChange(of: state.batterySummaries.count) { _ in
             ensureSelection()
-            reloadReport()
+            reloadAll()
         }
         .alert(L10n.t("battery.confirm.reset_title"), isPresented: $showResetConfirm) {
             Button(L10n.t("common.cancel"), role: .cancel) {}
             Button(L10n.t("battery.action.reset_baseline"), role: .destructive) {
                 if let mac = currentMac {
                     state.resetBatteryBaseline(mac: mac)
-                    bannerMessage = L10n.t("battery.status.baseline_reset")
-                    reloadReport()
+                    showToast(L10n.t("battery.status.baseline_reset"))
+                    reloadAll()
                 }
             }
         } message: {
@@ -132,8 +146,8 @@ struct BatteryAnalyticsView: View {
             Button(L10n.t("battery.action.clear_data"), role: .destructive) {
                 if let mac = currentMac {
                     state.clearBatteryData(mac: mac)
-                    bannerMessage = L10n.t("battery.status.cleared")
-                    reloadReport()
+                    showToast(L10n.t("battery.status.cleared"))
+                    reloadAll()
                 }
             }
         } message: {
@@ -141,218 +155,471 @@ struct BatteryAnalyticsView: View {
         }
     }
 
-    // MARK: - 顶栏
+    // MARK: - 层 1：极简标题栏（42pt）
 
-    private var topToolbar: some View {
-        HStack(spacing: 10) {
-            if !deviceOptions.isEmpty {
-                Picker(
-                    "",
-                    selection: Binding(
-                        get: { currentMac ?? "" },
-                        set: { state.selectedBatteryMac = $0 }
-                    )
-                ) {
-                    ForEach(deviceOptions, id: \.mac) { opt in
-                        Text(opt.name).tag(opt.mac)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 240)
-            } else {
-                Text(L10n.t("battery.window.title"))
-                    .font(.system(size: 14, weight: .semibold))
-            }
+    private var titlebar: some View {
+        HStack(spacing: 8) {
+            // 为交通灯按钮留出安全边距
+            Spacer().frame(width: 68)
+
+            devicePill
 
             Spacer()
 
-            Picker("", selection: $selectedRange) {
-                Text(BatteryTextHelper.rangeTitle(.days7)).tag(FfiBatteryTimeRange.days7)
-                Text(BatteryTextHelper.rangeTitle(.days30)).tag(FfiBatteryTimeRange.days30)
-                Text(BatteryTextHelper.rangeTitle(.days90)).tag(FfiBatteryTimeRange.days90)
-                Text(BatteryTextHelper.rangeTitle(.all)).tag(FfiBatteryTimeRange.all)
+            // 精度标签
+            let isCoarse = currentPrecision == .coarse10Pct
+            Text(isCoarse ? L10n.t("battery.badge.coarse10") : L10n.t("battery.badge.exact1"))
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(
+                    isCoarse ? LidPopPalette.batteryAmber.opacity(0.15) : Color.primary.opacity(0.065),
+                    in: Capsule()
+                )
+                .foregroundStyle(isCoarse ? LidPopPalette.batteryAmber : Color.secondary)
+                .help(isCoarse ? L10n.t("battery.badge.coarse10_help") : L10n.t("battery.badge.exact1_help"))
+
+            // 基线状态标签
+            if let t = report?.trend {
+                let (label, color, helpText) = calibrationBadgeInfo(t)
+                Text(label)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 2.5)
+                    .background(color.opacity(0.15), in: Capsule())
+                    .foregroundStyle(color)
+                    .help(helpText)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 240)
+
+            // 右上角 ⋯ 运维菜单
+            overflowMenu
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 42)
+        .background(Color.primary.opacity(0.035))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+
+    @ViewBuilder
+    private var devicePill: some View {
+        if deviceOptions.count > 1 {
+            Button {
+                showDevicePicker.toggle()
+            } label: {
+                devicePillLabel(showChevron: true)
+            }
+            .buttonStyle(.plain)
+            .modifier(FocusRingHiddenModifier())
+            .popover(isPresented: $showDevicePicker, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(deviceOptions, id: \.mac) { opt in
+                        let isSelected = opt.mac == currentMac
+                        Button {
+                            state.selectedBatteryMac = opt.mac
+                            showDevicePicker = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(opt.isOnline ? LidPopPalette.batteryGreen : Color.secondary.opacity(0.4))
+                                    .frame(width: 6.5, height: 6.5)
+                                Text(opt.name)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 10)
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSelected ? Color.accentColor.opacity(0.1) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .modifier(FocusRingHiddenModifier())
+                    }
+                }
+                .padding(6)
+                .frame(minWidth: 180)
+            }
+        } else {
+            devicePillLabel(showChevron: false)
+        }
+    }
+
+    private func devicePillLabel(showChevron: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(currentOption?.isOnline == true ? LidPopPalette.batteryGreen : Color.secondary.opacity(0.45))
+                .frame(width: 6.5, height: 6.5)
+                .shadow(color: currentOption?.isOnline == true ? LidPopPalette.batteryGreen.opacity(0.35) : .clear, radius: 2)
+            Text(currentOption?.name ?? L10n.t("battery.window.title"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            if showChevron {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.6)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    private var overflowMenu: some View {
+        Menu {
+            if let report {
+                Text(
+                    L10n.f(
+                        "battery.menu.storage_status",
+                        state.batteryCollectionEnabled ? L10n.t("battery.menu.collecting_on") : L10n.t("battery.menu.collecting_paused"),
+                        BatteryTextHelper.formatByteCount(report.storageBytes),
+                        Int(report.sampleCount)
+                    )
+                )
+                Divider()
+            }
 
             Button {
-                state.refreshBatterySummaries()
-                reloadReport()
+                let next = !state.batteryCollectionEnabled
+                state.setBatteryCollectionEnabled(next)
+                showToast(next ? L10n.t("battery.toast.collect_resumed") : L10n.t("battery.toast.collect_paused"))
             } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .help(L10n.t("common.refresh"))
-        }
-    }
-
-    // MARK: - 概览卡片
-
-    private func summaryCardsRow(report: FfiBatteryReport) -> some View {
-        HStack(spacing: 10) {
-            // 卡 1：实测满电续航
-            metricCard(title: L10n.t("battery.card.runtime.title")) {
-                if let primary = report.primaryStat {
-                    Text(BatteryTextHelper.formatHours(primary.estimatedFullHours))
-                        .font(.system(size: 22, weight: .bold).monospacedDigit())
-                    Text(L10n.f("battery.card.runtime.subtitle", BatteryTextHelper.profileTitle(primary.profile), Int(primary.sessionCount)))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else {
-                    Text("--")
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.secondary)
-                    Text(L10n.t("battery.card.runtime.collecting"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                Text(state.batteryCollectionEnabled ? L10n.t("battery.menu.pause_collection") : L10n.t("battery.menu.resume_collection"))
             }
 
-            // 卡 2：个人基线趋势
-            metricCard(title: L10n.t("battery.card.trend.title")) {
-                let t = report.trend
-                switch t.status {
-                case .collectingBaseline:
-                    Text(L10n.f("battery.card.trend.progress", Int(t.currentSessions), Int(t.requiredSessions)))
-                        .font(.system(size: 18, weight: .bold).monospacedDigit())
-                    ProgressView(
-                        value: Double(min(t.currentSessions, t.requiredSessions)),
-                        total: Double(max(t.requiredSessions, 1))
-                    )
-                    .controlSize(.mini)
-                    if let anchor = t.anchorProfile {
-                        Text(
-                            L10n.f(
-                                "battery.card.trend.span_with_profile",
-                                BatteryTextHelper.profileTitle(anchor),
-                                Int(t.currentSpanDays),
-                                Int(t.requiredSpanDays)
-                            )
-                        )
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    } else {
-                        Text(L10n.f("battery.card.trend.span", Int(t.currentSpanDays), Int(t.requiredSpanDays)))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                case .baselineReady:
-                    Text(L10n.t("battery.card.trend.ready"))
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(LidPopPalette.batteryGreen)
-                    if let baseH = t.baselineEstimatedHours {
-                        Text(L10n.f("battery.card.trend.baseline_val", baseH))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                case .comparing:
-                    if let ret = t.retentionPct {
-                        Text(String(format: "%.0f%%", ret))
-                            .font(.system(size: 22, weight: .bold).monospacedDigit())
-                            .foregroundStyle(ret >= 85 ? LidPopPalette.batteryGreen : (ret >= 75 ? LidPopPalette.batteryAmber : LidPopPalette.batteryRed))
-                    } else {
-                        Text("--").font(.system(size: 22, weight: .bold))
-                    }
-                    let conf = t.confidence.map(BatteryTextHelper.confidenceTitle) ?? "-"
-                    Text(L10n.f("battery.card.trend.comparing_sub", conf, Int(t.recentSessionCount)))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+            Button(L10n.t("common.refresh")) {
+                state.refreshBatterySummaries()
+                reloadAll()
             }
 
-            // 卡 3：TWS 双耳均衡 / 头戴充电速度
-            if currentFormFactor == .twsWithCase {
-                metricCard(title: L10n.t("battery.card.balance.title")) {
-                    if let bal = report.balance {
-                        if bal.sampleSessions < 3 {
-                            Text(L10n.t("battery.balance.observing"))
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(.secondary)
-                            Text(
-                                L10n.f(
-                                    "battery.card.balance.observing_sub",
-                                    bal.leftDrainPctPerHour,
-                                    bal.rightDrainPctPerHour,
-                                    Int(bal.sampleSessions)
-                                )
-                            )
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        } else {
-                            Text(BatteryTextHelper.balanceTitle(bal.severity))
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(BatteryTextHelper.balanceColor(bal.severity))
-                            Text(String(format: "L %.1f · R %.1f %%/h", bal.leftDrainPctPerHour, bal.rightDrainPctPerHour))
-                                .font(.system(size: 10.5).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+            Menu(L10n.t("battery.menu.time_range")) {
+                ForEach([FfiBatteryTimeRange.days7, .days30, .days90, .all], id: \.self) { r in
+                    Button {
+                        selectedRange = r
+                    } label: {
+                        HStack {
+                            Text(BatteryTextHelper.rangeTitle(r))
+                            if selectedRange == r {
+                                Image(systemName: "checkmark")
+                            }
                         }
-                    } else {
-                        Text("--")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(.secondary)
-                        Text(L10n.t("battery.card.balance.empty"))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-            } else {
-                metricCard(title: L10n.t("battery.card.charge.title")) {
-                    if let rate = report.medianChargeRatePctPer10min {
-                        Text(String(format: "+%.1f%%", rate))
-                            .font(.system(size: 22, weight: .bold).monospacedDigit())
-                            .foregroundStyle(LidPopPalette.batteryGreen)
-                        Text(L10n.t("battery.card.charge.per_10min"))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("--")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(.secondary)
-                        Text(L10n.t("battery.card.charge.empty"))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            // 卡 4：统计概览
-            metricCard(title: L10n.t("battery.card.stats.title")) {
-                Text(BatteryTextHelper.formatDuration(minutes: report.totalListeningMins))
-                    .font(.system(size: 20, weight: .bold).monospacedDigit())
-                Text(L10n.f("battery.card.stats.subtitle", Int(report.totalValidSessions), Int(report.sampleCount)))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            if currentMac != nil {
+                Divider()
+                Button(L10n.t("battery.action.export_csv")) {
+                    exportWithPanel(format: .csv)
+                }
+                Button(L10n.t("battery.action.export_json")) {
+                    exportWithPanel(format: .json)
+                }
+                Divider()
+                Button(L10n.t("battery.action.reset_baseline")) {
+                    showResetConfirm = true
+                }
+                Button(role: .destructive) {
+                    showClearConfirm = true
+                } label: {
+                    Text(L10n.t("battery.action.clear_data"))
+                }
             }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func metricCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.secondary)
-            content()
+                .frame(width: 26, height: 24)
+                .contentShape(Rectangle())
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .modifier(FocusRingHiddenModifier())
+        .frame(width: 26, height: 24)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.6)
         )
     }
 
-    // MARK: - 空态与底栏
+    // MARK: - 层 2：顶部常驻「此刻状态」硬件条（76pt）
+
+    private func liveHardwareStrip(report: FfiBatteryReport) -> some View {
+        let isCoarse = currentPrecision == .coarse10Pct
+        let prefix = isCoarse ? "≈" : ""
+        let bat = liveSnapshot?.battery ?? lastKnownBattery(from: report)
+        let isOffline = liveSnapshot?.isConnected != true
+        let bottleneck = liveEstimate?.bottleneckSide
+
+        return HStack(spacing: 14) {
+            // 左侧硬件胶囊
+            HStack(spacing: 9) {
+                if currentFormFactor == .twsWithCase {
+                    let lVal = bat?.left
+                    let rVal = bat?.right
+                    let cVal = bat?.caseBox
+                    miniPodCapsule(
+                        label: L10n.t("battery.pod.left"),
+                        percent: lVal,
+                        prefix: prefix,
+                        color: .accentColor,
+                        coarse10: isCoarse,
+                        isBottleneck: bottleneck == .left
+                    )
+                    miniPodCapsule(
+                        label: L10n.t("battery.pod.right"),
+                        percent: rVal,
+                        prefix: prefix,
+                        color: LidPopPalette.ancIndigo,
+                        coarse10: isCoarse,
+                        isBottleneck: bottleneck == .right
+                    )
+                    miniPodCapsule(
+                        label: L10n.t("battery.pod.case"),
+                        percent: cVal,
+                        prefix: "",
+                        color: LidPopPalette.batteryAmber,
+                        coarse10: false,
+                        isBottleneck: false
+                    )
+
+                    if let lv = lVal, let rv = rVal {
+                        let diff = Int(lv) - Int(rv)
+                        let (pillText, warn) = deltaPillInfo(diff: diff, balance: report.balance)
+                        Text(pillText)
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                warn ? LidPopPalette.batteryAmber.opacity(0.15) : Color.primary.opacity(0.05),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(warn ? LidPopPalette.batteryAmber : Color.secondary)
+                            .overlay(
+                                Capsule().strokeBorder(warn ? LidPopPalette.batteryAmber.opacity(0.3) : Color.primary.opacity(0.08), lineWidth: 0.6)
+                            )
+                    }
+                } else {
+                    miniPodCapsule(
+                        label: L10n.t("battery.pod.single"),
+                        percent: bat?.single,
+                        prefix: prefix,
+                        color: LidPopPalette.batteryGreen,
+                        coarse10: isCoarse,
+                        isBottleneck: false
+                    )
+                    Text(isCoarse ? L10n.t("battery.badge.coarse10") : L10n.t("battery.badge.native_iops"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.primary.opacity(0.05), in: Capsule())
+                        .foregroundStyle(.secondary)
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
+                }
+            }
+
+            Spacer(minLength: 10)
+
+            // 右侧直读预计剩余时长（无下拉框，无模拟器）
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(liveModeLabel(isOffline: isOffline))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            (isOffline ? Color.secondary : Color.accentColor).opacity(0.13),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .foregroundStyle(isOffline ? Color.secondary : Color.accentColor)
+
+                    if let remMins = liveEstimate?.estimatedRemainingMins {
+                        Text(L10n.f("battery.live.remaining_approx", BatteryTextHelper.formatShortDuration(minutes: UInt64(remMins))))
+                            .font(.system(size: 21, weight: .bold).monospacedDigit())
+                    } else {
+                        Text("--")
+                            .font(.system(size: 21, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                let subText = liveSublineText(report: report, isOffline: isOffline)
+                if !subText.isEmpty {
+                    Text(subText)
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 76)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.7))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+
+    private func miniPodCapsule(
+        label: String,
+        percent: UInt8?,
+        prefix: String,
+        color: Color,
+        coarse10: Bool,
+        isBottleneck: Bool
+    ) -> some View {
+        HStack(spacing: 8) {
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .fill(Color.primary.opacity(0.065))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1)
+                    )
+
+                if let p = percent {
+                    if coarse10 {
+                        let lit = Int((Double(p) / 10.0).rounded())
+                        VStack(spacing: 1) {
+                            ForEach((1...10).reversed(), id: \.self) { idx in
+                                RoundedRectangle(cornerRadius: 1)
+                                    .fill(idx <= lit ? color : Color.secondary.opacity(0.18))
+                            }
+                        }
+                        .padding(2)
+                    } else {
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(color)
+                            .frame(height: max(2, 30 * CGFloat(p) / 100.0))
+                            .padding(2)
+                    }
+                }
+            }
+            .frame(width: 15, height: 34)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                Text(percent.map { "\(prefix)\($0)%" } ?? "--")
+                    .font(.system(size: 14, weight: .bold).monospacedDigit())
+                    .foregroundStyle(percent == nil ? .secondary : .primary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isBottleneck ? Color.accentColor.opacity(0.4) : Color.primary.opacity(0.08), lineWidth: isBottleneck ? 1.1 : 0.6)
+        )
+    }
+
+    // MARK: - 层 3：看板顶栏选项卡（38pt，紧贴内容看板正上方）
+
+    private var panelSwitchBar: some View {
+        HStack {
+            HStack(spacing: 2) {
+                tabButton(title: L10n.t("battery.tab.timeline_v2"), tab: .timeline)
+                tabButton(title: L10n.t("battery.tab.health_v2"), tab: .health)
+            }
+            .padding(2)
+            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .modifier(FocusRingHiddenModifier())
+
+            Spacer()
+
+            Text(activeTab == .timeline ? L10n.t("battery.hint.timeline") : L10n.t("battery.hint.health"))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 38)
+        .background(Color.primary.opacity(0.025))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+
+    private func tabButton(title: String, tab: PanelTab) -> some View {
+        let isSelected = activeTab == tab
+        return Button {
+            activeTab = tab
+        } label: {
+            Text(title)
+                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 3.5)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                            .shadow(color: .black.opacity(0.09), radius: 1.8, y: 0.6)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 层 4：页 1 工作区
+
+    private func timelineBody(report: FfiBatteryReport, mac: String) -> some View {
+        HStack(spacing: 0) {
+            BatterySessionsListView(
+                sessions: report.sessions,
+                shortFragments: report.shortFragments,
+                formFactor: currentFormFactor,
+                selectedSessionStartMs: $selectedSessionStartMs
+            )
+
+            Divider()
+
+            if let session = selectedSession {
+                BatterySessionTimelineCanvasView(
+                    session: session,
+                    slice: sessionSlice,
+                    formFactor: currentFormFactor
+                ) {
+                    state.setBatterySessionExcluded(mac: mac, startMs: session.startMs, excluded: !session.excluded)
+                    showToast(session.excluded ? L10n.t("battery.toast.restored") : L10n.t("battery.toast.excluded"))
+                    reloadAll()
+                }
+            } else {
+                VStack(spacing: 6) {
+                    Image(systemName: "chart.xyaxis.line")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.tertiary)
+                    Text(L10n.t("battery.timeline.no_session_title"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text(L10n.t("battery.timeline.no_session_subtitle"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
 
     private var emptyDevicesView: some View {
         VStack(spacing: 8) {
@@ -366,65 +633,105 @@ struct BatteryAnalyticsView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 36)
+                .padding(.horizontal, 40)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var bottomControlBar: some View {
-        HStack(spacing: 10) {
-            Toggle(
-                L10n.t("battery.toggle.collection"),
-                isOn: Binding(
-                    get: { state.batteryCollectionEnabled },
-                    set: { state.setBatteryCollectionEnabled($0) }
-                )
+    // MARK: - 数据加载与辅助计算
+
+    private func calibrationBadgeInfo(_ t: FfiBatteryTrendReport) -> (String, Color, String) {
+        switch t.status {
+        case .collectingBaseline:
+            return (
+                L10n.f("battery.calib.collecting", Int(t.currentSessions), Int(t.requiredSessions)),
+                LidPopPalette.batteryAmber,
+                L10n.f("battery.calib.collecting_help", Int(t.currentSpanDays), Int(t.requiredSpanDays))
             )
-            .toggleStyle(.checkbox)
-            .font(.system(size: 11.5))
-            .fixedSize()
-
-            if let report {
-                Text(L10n.f("battery.footer.storage", BatteryTextHelper.formatByteCount(report.storageBytes)))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-
-            if let bannerMessage {
-                Text(bannerMessage)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.accentColor)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            if currentMac != nil {
-                Button(L10n.t("battery.action.reset_baseline")) {
-                    showResetConfirm = true
-                }
-                .controlSize(.small)
-
-                Button(L10n.t("battery.action.export_csv")) {
-                    exportWithPanel(format: .csv)
-                }
-                .controlSize(.small)
-
-                Button(L10n.t("battery.action.export_json")) {
-                    exportWithPanel(format: .json)
-                }
-                .controlSize(.small)
-
-                Button(L10n.t("battery.action.clear_data")) {
-                    showClearConfirm = true
-                }
-                .controlSize(.small)
-                .foregroundStyle(LidPopPalette.batteryRed)
-            }
+        case .baselineReady:
+            return (
+                L10n.t("battery.calib.ready"),
+                Color.accentColor,
+                L10n.t("battery.calib.ready_help")
+            )
+        case .comparing:
+            let weeks = max(1, Int(t.currentSpanDays / 7))
+            return (
+                L10n.f("battery.calib.steady", weeks),
+                LidPopPalette.batteryGreen,
+                L10n.t("battery.calib.steady_help")
+            )
         }
     }
 
-    // MARK: - 操作
+    private func deltaPillInfo(diff: Int, balance: FfiEarBalanceReport?) -> (String, Bool) {
+        let absDiff = abs(diff)
+        let prefix = diff == 0 ? "Δ 0%" : (diff < 0 ? "Δ -\(absDiff)%" : "Δ +\(absDiff)%")
+        guard let bal = balance else {
+            return ("\(prefix) · \(L10n.t("battery.balance.observing"))", absDiff >= 5)
+        }
+        if bal.insufficientSamples {
+            return ("\(prefix) · \(L10n.t("battery.balance.observing"))", absDiff >= 5)
+        }
+        return ("\(prefix) · \(BatteryTextHelper.balanceTitle(bal.severity))", bal.severity != .balanced)
+    }
+
+    private func lastKnownBattery(from report: FfiBatteryReport) -> FfiBatteryInfo? {
+        guard let last = report.timeline.last else { return nil }
+        return FfiBatteryInfo(
+            left: last.left,
+            right: last.right,
+            caseBox: last.caseBox,
+            single: last.single,
+            chargingLeft: last.chargingLeft,
+            chargingRight: last.chargingRight,
+            chargingCase: last.chargingCase,
+            chargingSingle: last.chargingSingle
+        )
+    }
+
+    private func liveModeLabel(isOffline: Bool) -> String {
+        if isOffline {
+            return L10n.t("battery.live.mode_offline")
+        }
+        if let est = liveEstimate {
+            if est.isFallbackProfile, let used = est.usedProfile {
+                return L10n.f("battery.live.mode_ref", BatteryTextHelper.profileTitle(used))
+            }
+            return L10n.f("battery.live.mode_current", BatteryTextHelper.profileTitle(est.liveProfile))
+        }
+        return L10n.t("battery.live.mode_connected")
+    }
+
+    private func liveSublineText(report: FfiBatteryReport, isOffline: Bool) -> String {
+        var parts: [String] = []
+        if isOffline, let lastTs = report.meta?.lastSeenMs, lastTs > 0 {
+            parts.append(L10n.f("battery.live.sub_offline_at", BatteryTextHelper.formatCompactDayTime(lastTs)))
+        }
+        if let side = liveEstimate?.bottleneckSide {
+            if side == .left {
+                parts.append(L10n.t("battery.live.sub_left_first"))
+            } else if side == .right {
+                parts.append(L10n.t("battery.live.sub_right_first"))
+            }
+        }
+        if let callMins = liveEstimate?.callRemainingMins {
+            parts.append(L10n.f("battery.live.sub_call_ref", BatteryTextHelper.formatShortDuration(minutes: UInt64(callMins))))
+        }
+        if currentFormFactor == .twsWithCase, let charges = liveEstimate?.caseFullChargesLeft {
+            parts.append(L10n.f("battery.live.sub_case_charges", charges))
+        }
+        if currentFormFactor == .overEarSingle,
+           let chargeRate = report.medianChargeRatePctPer10min,
+           let primary = report.primaryStat,
+           primary.medianDrainPctPerHour > 0 {
+            parts.append(L10n.f("battery.live.sub_overear_fast_charge", chargeRate / primary.medianDrainPctPerHour))
+        }
+        if parts.isEmpty && liveEstimate?.estimatedRemainingMins == nil {
+            return L10n.t("battery.live.sub_collecting")
+        }
+        return parts.joined(separator: " · ")
+    }
 
     private func ensureSelection() {
         if state.selectedBatteryMac == nil, let first = deviceOptions.first?.mac {
@@ -432,17 +739,89 @@ struct BatteryAnalyticsView: View {
         }
     }
 
-    private func reloadReport() {
+    private func reloadAll() {
         guard let mac = currentMac else {
             report = nil
+            sessionSlice = nil
+            liveSnapshot = nil
+            liveEstimate = nil
             return
         }
-        report = state.loadBatteryReport(mac: mac, range: selectedRange)
+        let loaded = state.loadBatteryReport(mac: mac, range: selectedRange)
+        report = loaded
+        if let loaded {
+            if let sel = selectedSessionStartMs, loaded.sessions.contains(where: { $0.startMs == sel }) {
+                // 保持当前选中会话
+            } else {
+                selectedSessionStartMs = loaded.sessions.first(where: { $0.isValid })?.startMs ?? loaded.sessions.first?.startMs
+            }
+        }
+        reloadSelectedSessionSlice()
+        refreshLiveEstimate(mac: mac, fallbackReport: loaded)
+    }
+
+    private func reloadSelectedSessionSlice() {
+        guard let mac = currentMac, let session = selectedSession else {
+            sessionSlice = nil
+            return
+        }
+        sessionSlice = state.loadBatterySessionTimeline(mac: mac, startMs: session.startMs, endMs: session.endMs)
+    }
+
+    private func refreshLiveEstimate(mac: String, fallbackReport: FfiBatteryReport?) {
+        let snap = state.liveBatterySnapshot(forMac: mac)
+        liveSnapshot = snap
+        let activeBat = snap?.battery ?? fallbackReport.flatMap(lastKnownBattery(from:))
+        guard let bat = activeBat else {
+            liveEstimate = nil
+            return
+        }
+        let ff = snap?.formFactor ?? currentFormFactor
+        let prec = snap?.precision ?? currentPrecision
+        let anc = snap?.ancMode
+
+        if snap?.isConnected == true {
+            state.fetchLiveAudioActivity(mac: mac) { isOut, isIn in
+                guard currentMac == mac else { return }
+                let input = FfiLiveBatteryInput(
+                    battery: bat,
+                    formFactor: ff,
+                    precision: prec,
+                    audioActive: isOut,
+                    micActive: isIn,
+                    ancMode: anc
+                )
+                liveEstimate = state.loadLiveBatteryEstimate(mac: mac, input: input, range: selectedRange)
+            }
+        } else {
+            let input = FfiLiveBatteryInput(
+                battery: bat,
+                formFactor: ff,
+                precision: prec,
+                audioActive: false,
+                micActive: false,
+                ancMode: anc
+            )
+            liveEstimate = state.loadLiveBatteryEstimate(mac: mac, input: input, range: selectedRange)
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            toastMessage = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            if toastMessage == text {
+                withAnimation(.easeIn(duration: 0.2)) {
+                    toastMessage = nil
+                }
+            }
+        }
     }
 
     private func exportWithPanel(format: FfiBatteryExportFormat) {
         guard let mac = currentMac, let content = state.exportBatteryData(mac: mac, format: format) else {
-            bannerMessage = L10n.t("battery.status.export_failed")
+            showToast(L10n.t("battery.status.export_failed"))
             return
         }
         let panel = NSSavePanel()
@@ -453,9 +832,9 @@ struct BatteryAnalyticsView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
-            bannerMessage = L10n.t("battery.status.exported")
+            showToast(L10n.t("battery.status.exported"))
         } catch {
-            bannerMessage = L10n.t("battery.status.export_failed")
+            showToast(L10n.t("battery.status.export_failed"))
         }
     }
 }

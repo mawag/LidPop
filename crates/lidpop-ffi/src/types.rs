@@ -1,10 +1,13 @@
 //! UniFFI 导出的数据类型与 `lidpop-core` 模型之间的转换。
 
 use lidpop_core::battery::{
-    BatteryDeviceMeta, BatteryDeviceSummary, BatteryExportFormat, BatteryPrecision, BatteryReport,
-    BatterySampleInput, BatterySession, BatterySource, BatteryTimeRange, BatteryTimelinePoint,
-    BatteryTrendReport, EarBalanceReport, EarBalanceSeverity, FasterDrainSide, ProfileBatteryStat,
-    SampleEventKind, SessionKind, TrendConfidence, TrendStatus, UsageProfile, WeeklyTrendPoint,
+    BatteryDeviceMeta, BatteryDeviceSummary, BatteryExportFormat, BatteryFragment,
+    BatteryPrecision, BatteryReport, BatterySampleInput, BatterySession, BatterySource,
+    BatteryTimeRange, BatteryTimelinePoint, BatteryTrendReport, EarBalanceReport,
+    EarBalanceSeverity, FasterDrainSide, LiveBatteryEstimate, LiveBatteryInput, ProfileBatteryStat,
+    ProfileDuration, SampleEventKind, SessionDiagnosisTag, SessionKind, SessionTimelineSlice,
+    TimelineGapSpan, TimelineSlopeNote, TrendConfidence, TrendStatus, UsageProfile,
+    WeeklyTrendPoint,
 };
 use lidpop_core::config::{parse_mac_tail, AppConfig, ProximityConfig};
 use lidpop_core::driver::StatePatch;
@@ -912,6 +915,170 @@ impl From<TrendConfidence> for FfiTrendConfidence {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSessionDiagnosisTag {
+    CallSlopeSpike,
+    SuspectedMultipointIdle,
+    SingleEarEarlyOffline,
+    HighPurity,
+}
+
+impl From<SessionDiagnosisTag> for FfiSessionDiagnosisTag {
+    fn from(v: SessionDiagnosisTag) -> Self {
+        match v {
+            SessionDiagnosisTag::CallSlopeSpike => Self::CallSlopeSpike,
+            SessionDiagnosisTag::SuspectedMultipointIdle => Self::SuspectedMultipointIdle,
+            SessionDiagnosisTag::SingleEarEarlyOffline => Self::SingleEarEarlyOffline,
+            SessionDiagnosisTag::HighPurity => Self::HighPurity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiProfileDuration {
+    pub profile: FfiUsageProfile,
+    pub minutes: u64,
+}
+
+impl From<ProfileDuration> for FfiProfileDuration {
+    fn from(v: ProfileDuration) -> Self {
+        Self {
+            profile: v.profile.into(),
+            minutes: v.minutes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBatteryFragment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    pub sample_count: u32,
+}
+
+impl From<BatteryFragment> for FfiBatteryFragment {
+    fn from(v: BatteryFragment) -> Self {
+        Self {
+            start_ms: v.start_ms,
+            end_ms: v.end_ms,
+            duration_ms: v.duration_ms,
+            sample_count: v.sample_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTimelineGapSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_mins: u32,
+}
+
+impl From<TimelineGapSpan> for FfiTimelineGapSpan {
+    fn from(v: TimelineGapSpan) -> Self {
+        Self {
+            start_ms: v.start_ms,
+            end_ms: v.end_ms,
+            duration_mins: v.duration_mins,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiTimelineSlopeNote {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub mid_ms: u64,
+    pub anchor_pct: f64,
+    pub profile: FfiUsageProfile,
+    pub is_charge: bool,
+    pub rate_value: f64,
+}
+
+impl From<TimelineSlopeNote> for FfiTimelineSlopeNote {
+    fn from(v: TimelineSlopeNote) -> Self {
+        Self {
+            start_ms: v.start_ms,
+            end_ms: v.end_ms,
+            mid_ms: v.mid_ms,
+            anchor_pct: v.anchor_pct,
+            profile: v.profile.into(),
+            is_charge: v.is_charge,
+            rate_value: v.rate_value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiSessionTimelineSlice {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub points: Vec<FfiBatteryTimelinePoint>,
+    pub gap_spans: Vec<FfiTimelineGapSpan>,
+    pub slope_notes: Vec<FfiTimelineSlopeNote>,
+}
+
+impl From<SessionTimelineSlice> for FfiSessionTimelineSlice {
+    fn from(v: SessionTimelineSlice) -> Self {
+        Self {
+            start_ms: v.start_ms,
+            end_ms: v.end_ms,
+            points: v.points.into_iter().map(Into::into).collect(),
+            gap_spans: v.gap_spans.into_iter().map(Into::into).collect(),
+            slope_notes: v.slope_notes.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLiveBatteryInput {
+    pub battery: FfiBatteryInfo,
+    pub form_factor: FfiFormFactor,
+    pub precision: FfiBatteryPrecision,
+    pub audio_active: bool,
+    pub mic_active: bool,
+    pub anc_mode: Option<FfiAncMode>,
+}
+
+impl From<FfiLiveBatteryInput> for LiveBatteryInput {
+    fn from(v: FfiLiveBatteryInput) -> Self {
+        Self {
+            battery: v.battery.into(),
+            form_factor: v.form_factor.into(),
+            precision: v.precision.into(),
+            audio_active: v.audio_active,
+            mic_active: v.mic_active,
+            anc_mode: v.anc_mode.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiLiveBatteryEstimate {
+    pub live_profile: FfiUsageProfile,
+    pub estimated_remaining_mins: Option<u32>,
+    pub is_fallback_profile: bool,
+    pub call_remaining_mins: Option<u32>,
+    pub bottleneck_side: Option<FfiFasterDrainSide>,
+    pub case_full_charges_left: Option<f32>,
+    pub used_profile: Option<FfiUsageProfile>,
+}
+
+impl From<LiveBatteryEstimate> for FfiLiveBatteryEstimate {
+    fn from(v: LiveBatteryEstimate) -> Self {
+        Self {
+            live_profile: v.live_profile.into(),
+            estimated_remaining_mins: v.estimated_remaining_mins,
+            is_fallback_profile: v.is_fallback_profile,
+            call_remaining_mins: v.call_remaining_mins,
+            bottleneck_side: v.bottleneck_side.map(Into::into),
+            case_full_charges_left: v.case_full_charges_left,
+            used_profile: v.used_profile.map(Into::into),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBatterySampleInput {
     pub mac: String,
@@ -1008,6 +1175,11 @@ pub struct FfiBatterySession {
     pub is_valid: bool,
     pub excluded: bool,
     pub sample_count: u32,
+    pub profile_breakdown: Vec<FfiProfileDuration>,
+    pub diagnosis_tags: Vec<FfiSessionDiagnosisTag>,
+    pub dual_ear_wear_ratio: Option<f64>,
+    pub dominant_profile_ratio: f64,
+    pub case_charge_cost_pct_per_full: Option<f64>,
 }
 
 impl From<BatterySession> for FfiBatterySession {
@@ -1039,6 +1211,11 @@ impl From<BatterySession> for FfiBatterySession {
             is_valid: v.is_valid,
             excluded: v.excluded,
             sample_count: v.sample_count,
+            profile_breakdown: v.profile_breakdown.into_iter().map(Into::into).collect(),
+            diagnosis_tags: v.diagnosis_tags.into_iter().map(Into::into).collect(),
+            dual_ear_wear_ratio: v.dual_ear_wear_ratio,
+            dominant_profile_ratio: v.dominant_profile_ratio,
+            case_charge_cost_pct_per_full: v.case_charge_cost_pct_per_full,
         }
     }
 }
@@ -1047,6 +1224,8 @@ impl From<BatterySession> for FfiBatterySession {
 pub struct FfiProfileBatteryStat {
     pub profile: FfiUsageProfile,
     pub median_drain_pct_per_hour: f64,
+    pub p25_drain_pct_per_hour: f64,
+    pub p75_drain_pct_per_hour: f64,
     pub estimated_full_hours: f64,
     pub session_count: u32,
     pub total_duration_mins: u64,
@@ -1057,6 +1236,8 @@ impl From<ProfileBatteryStat> for FfiProfileBatteryStat {
         Self {
             profile: v.profile.into(),
             median_drain_pct_per_hour: v.median_drain_pct_per_hour,
+            p25_drain_pct_per_hour: v.p25_drain_pct_per_hour,
+            p75_drain_pct_per_hour: v.p75_drain_pct_per_hour,
             estimated_full_hours: v.estimated_full_hours,
             session_count: v.session_count,
             total_duration_mins: v.total_duration_mins,
@@ -1072,6 +1253,7 @@ pub struct FfiEarBalanceReport {
     pub faster_side: FfiFasterDrainSide,
     pub severity: FfiEarBalanceSeverity,
     pub sample_sessions: u32,
+    pub insufficient_samples: bool,
 }
 
 impl From<EarBalanceReport> for FfiEarBalanceReport {
@@ -1083,6 +1265,7 @@ impl From<EarBalanceReport> for FfiEarBalanceReport {
             faster_side: v.faster_side.into(),
             severity: v.severity.into(),
             sample_sessions: v.sample_sessions,
+            insufficient_samples: v.insufficient_samples,
         }
     }
 }
@@ -1140,6 +1323,9 @@ pub struct FfiBatteryTimelinePoint {
     pub charging_single: bool,
     pub anc_mode: Option<FfiAncMode>,
     pub audio_active: bool,
+    pub mic_active: bool,
+    pub left_in_ear: Option<bool>,
+    pub right_in_ear: Option<bool>,
     pub precision: FfiBatteryPrecision,
 }
 
@@ -1158,6 +1344,9 @@ impl From<BatteryTimelinePoint> for FfiBatteryTimelinePoint {
             charging_single: v.charging_single,
             anc_mode: v.anc_mode.map(Into::into),
             audio_active: v.audio_active,
+            mic_active: v.mic_active,
+            left_in_ear: v.left_in_ear,
+            right_in_ear: v.right_in_ear,
             precision: v.precision.into(),
         }
     }
@@ -1233,6 +1422,8 @@ pub struct FfiBatteryReport {
     pub timeline: Vec<FfiBatteryTimelinePoint>,
     pub weekly_trend: Vec<FfiWeeklyTrendPoint>,
     pub sessions: Vec<FfiBatterySession>,
+    pub case_pct_per_full_charge: Option<f64>,
+    pub short_fragments: Vec<FfiBatteryFragment>,
 }
 
 impl From<BatteryReport> for FfiBatteryReport {
@@ -1252,6 +1443,8 @@ impl From<BatteryReport> for FfiBatteryReport {
             timeline: v.timeline.into_iter().map(Into::into).collect(),
             weekly_trend: v.weekly_trend.into_iter().map(Into::into).collect(),
             sessions: v.sessions.into_iter().map(Into::into).collect(),
+            case_pct_per_full_charge: v.case_pct_per_full_charge,
+            short_fragments: v.short_fragments.into_iter().map(Into::into).collect(),
         }
     }
 }

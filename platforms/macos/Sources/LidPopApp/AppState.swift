@@ -1541,6 +1541,107 @@ final class AppState: ObservableObject {
         runtime?.getBatteryReport(mac: mac, range: range)
     }
 
+    func loadBatterySessionTimeline(mac: String, startMs: UInt64, endMs: UInt64) -> FfiSessionTimelineSlice? {
+        runtime?.getBatterySessionTimeline(mac: mac, sessionStartMs: startMs, sessionEndMs: endMs)
+    }
+
+    func loadLiveBatteryEstimate(mac: String, input: FfiLiveBatteryInput, range: FfiBatteryTimeRange) -> FfiLiveBatteryEstimate? {
+        runtime?.estimateLiveBattery(mac: mac, input: input, range: range)
+    }
+
+    /// 供顶部「此刻状态」硬件条读取的实时设备快照
+    struct LiveDeviceBatterySnapshot {
+        let mac: String
+        let name: String
+        let isConnected: Bool
+        let formFactor: FfiFormFactor
+        let battery: FfiBatteryInfo
+        let precision: FfiBatteryPrecision
+        let ancMode: FfiAncMode?
+        let wear: FfiWearState?
+    }
+
+    private func resolveBatteryContext(for paired: FfiPairedDevice) -> (
+        name: String,
+        brand: String,
+        modelId: String?,
+        formFactor: FfiFormFactor,
+        source: FfiBatterySource,
+        precision: FfiBatteryPrecision,
+        battery: FfiBatteryInfo,
+        ancMode: FfiAncMode?,
+        wear: FfiWearState?
+    )? {
+        let norm = Self.normMac(paired.address)
+        let adv = matchedNearby(for: paired)
+        let native = nativeStates[norm]
+        let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
+        let isApple = Self.isApplePaired(paired, binding: binding)
+        let appleSpec = AppleProductSpec.resolve(paired: paired)
+
+        let battery: FfiBatteryInfo?
+        let source: FfiBatterySource
+        let precision: FfiBatteryPrecision
+        if paired.connected, let nativeBat = native?.battery {
+            battery = displayBattery(for: paired, adv: adv) ?? nativeBat
+            source = isApple ? .nativeIops : .controlChannel
+            precision = .exact1Pct
+        } else if let advBat = adv?.battery,
+                  advBat.left != nil || advBat.right != nil || advBat.caseBox != nil || advBat.single != nil {
+            battery = advBat
+            source = .bleAdv
+            let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
+            // AirPods BLE 广播为 10% 步进；Beats Studio Pro（0x1720）和小米广播带 1% 精度
+            if isApple && modelId?.uppercased() != "0X1720" {
+                precision = .coarse10Pct
+            } else {
+                precision = .exact1Pct
+            }
+        } else {
+            battery = nil
+            source = .bleAdv
+            precision = .none
+        }
+        guard let battery else { return nil }
+
+        let brand = adv?.brand ?? (isApple ? "apple" : (Self.isXiaomiPaired(paired, binding: binding) ? "xiaomi" : "unknown"))
+        let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
+        let ff: FfiFormFactor = isOverEar(for: paired, adv: adv, battery: battery) ? .overEarSingle : .twsWithCase
+        let ancMode = effectiveNoiseMode(deviceId: adv?.id, mac: paired.address, adv: adv, native: native)
+        let wear = displayWear(for: paired, adv: adv)
+        return (displayPairedName(paired), brand, modelId, ff, source, precision, battery, ancMode, wear)
+    }
+
+    func liveBatterySnapshot(forMac mac: String) -> LiveDeviceBatterySnapshot? {
+        let want = Self.normMac(mac)
+        guard let paired = pairedDevices.first(where: { Self.normMac($0.address) == want }),
+              let ctx = resolveBatteryContext(for: paired) else {
+            return nil
+        }
+        return LiveDeviceBatterySnapshot(
+            mac: paired.address,
+            name: ctx.name,
+            isConnected: paired.connected,
+            formFactor: ctx.formFactor,
+            battery: ctx.battery,
+            precision: ctx.precision,
+            ancMode: ctx.ancMode,
+            wear: ctx.wear
+        )
+    }
+
+    /// 异步查询指定设备当前 CoreAudio 输出/输入活跃态（避免阻塞主线程）
+    func fetchLiveAudioActivity(mac: String, completion: @escaping @MainActor (Bool, Bool) -> Void) {
+        let coreAudio = hal.coreAudio
+        DispatchQueue.global(qos: .utility).async {
+            let isOut = coreAudio.isAudioOutputRunning(mac: mac)
+            let isIn = coreAudio.isAudioInputRunning(mac: mac)
+            Task { @MainActor in
+                completion(isOut, isIn)
+            }
+        }
+    }
+
     func setBatteryCollectionEnabled(_ enabled: Bool) {
         guard let rt = self.runtime else { return }
         do {
@@ -1598,44 +1699,8 @@ final class AppState: ObservableObject {
         var pending: [(paired: FfiPairedDevice, name: String, brand: String, modelId: String?, formFactor: FfiFormFactor, source: FfiBatterySource, precision: FfiBatteryPrecision, battery: FfiBatteryInfo, ancMode: FfiAncMode?, wear: FfiWearState?)] = []
 
         for paired in pairedDevices {
-            let norm = Self.normMac(paired.address)
-            let adv = matchedNearby(for: paired)
-            let native = nativeStates[norm]
-            let binding = bindings.first(where: { Self.normMac($0.pairedAddress) == norm })
-            let isApple = Self.isApplePaired(paired, binding: binding)
-            let appleSpec = AppleProductSpec.resolve(paired: paired)
-
-            let battery: FfiBatteryInfo?
-            let source: FfiBatterySource
-            let precision: FfiBatteryPrecision
-            if paired.connected, let nativeBat = native?.battery {
-                battery = displayBattery(for: paired, adv: adv) ?? nativeBat
-                source = isApple ? .nativeIops : .controlChannel
-                precision = .exact1Pct
-            } else if let advBat = adv?.battery,
-                      advBat.left != nil || advBat.right != nil || advBat.caseBox != nil || advBat.single != nil {
-                battery = advBat
-                source = .bleAdv
-                let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
-                // AirPods BLE 广播为 10% 步进；Beats Studio Pro（0x1720）和小米广播带 1% 精度
-                if isApple && modelId?.uppercased() != "0X1720" {
-                    precision = .coarse10Pct
-                } else {
-                    precision = .exact1Pct
-                }
-            } else {
-                battery = nil
-                source = .bleAdv
-                precision = .none
-            }
-            guard let battery else { continue }
-
-            let brand = adv?.brand ?? (isApple ? "apple" : (Self.isXiaomiPaired(paired, binding: binding) ? "xiaomi" : "unknown"))
-            let modelId = appleSpec?.modelId ?? adv?.modelId ?? Self.parseModelId(fromDeviceId: binding?.deviceId)
-            let ff: FfiFormFactor = isOverEar(for: paired, adv: adv, battery: battery) ? .overEarSingle : .twsWithCase
-            let ancMode = effectiveNoiseMode(deviceId: adv?.id, mac: paired.address, adv: adv, native: native)
-            let wear = displayWear(for: paired, adv: adv)
-            pending.append((paired, displayPairedName(paired), brand, modelId, ff, source, precision, battery, ancMode, wear))
+            guard let ctx = resolveBatteryContext(for: paired) else { continue }
+            pending.append((paired, ctx.name, ctx.brand, ctx.modelId, ctx.formFactor, ctx.source, ctx.precision, ctx.battery, ctx.ancMode, ctx.wear))
         }
 
         guard !pending.isEmpty else { return }

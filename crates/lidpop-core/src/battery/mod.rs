@@ -9,7 +9,8 @@ use crate::model::{AncMode, BatteryInfo, FormFactor, WearState};
 use serde::{Deserialize, Serialize};
 
 pub use analyzer::{
-    build_report, build_timeline, classify_sample_profile, extract_sessions, merge_sessions,
+    build_report, build_session_timeline, build_timeline, classify_sample_profile,
+    compute_live_estimate, extract_sessions, extract_short_fragments, merge_sessions,
 };
 pub use store::{BatteryStore, BatteryStoreError};
 
@@ -34,6 +35,15 @@ pub const BASELINE_WINDOW_DAYS: u32 = 30;
 /// 一天与一周的毫秒数
 pub const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
 pub const MS_PER_WEEK: u64 = 7 * MS_PER_DAY;
+/// 短暂停音去抖阈值（3 分钟）：相邻活跃工况间的短暂停音归并入活跃段
+pub const PAUSE_DEBOUNCE_MAX_MS: u64 = 3 * 60 * 1000;
+/// 会话内短断档标注阈值（6 分钟，避开 5 分钟心跳抖动）
+pub const TIMELINE_SHORT_GAP_MS: u64 = 6 * 60 * 1000;
+/// 疑似多点连接假待机的最小掉电速率（%/h）与持续时长（20 分钟）
+pub const MULTIPOINT_IDLE_MIN_RATE: f64 = 14.0;
+pub const MULTIPOINT_IDLE_MIN_DURATION_MS: u64 = 20 * 60 * 1000;
+/// 双耳均衡度统计要求的最小双耳同时在耳占比（70%）
+pub const EAR_BALANCE_MIN_DUAL_WEAR_RATIO: f64 = 0.70;
 
 /// 电量采集来源
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +142,88 @@ pub enum TrendConfidence {
     Low,
     Medium,
     High,
+}
+
+/// 单次会话的因果诊断标签
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SessionDiagnosisTag {
+    /// 通话麦克风切入导致斜率陡增
+    CallSlopeSpike,
+    /// Mac 端无活跃音频但掉电偏高，疑似多点连接其他设备播放
+    SuspectedMultipointIdle,
+    /// 单耳提前离线或入盒，另一耳继续使用
+    SingleEarEarlyOffline,
+    /// 高纯净度有效会话
+    HighPurity,
+}
+
+/// 会话内各工况累计时长
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDuration {
+    pub profile: UsageProfile,
+    pub minutes: u64,
+}
+
+/// 被主列表折叠的极短放电碎片（< 2 分钟）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryFragment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    pub sample_count: u32,
+}
+
+/// 会话时间轴内的短断档区间（用于画虚线桥接）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineGapSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_mins: u32,
+}
+
+/// 会话时间轴上纯净连续子区间的斜率标注
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineSlopeNote {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub mid_ms: u64,
+    pub anchor_pct: f64,
+    pub profile: UsageProfile,
+    pub is_charge: bool,
+    pub rate_value: f64,
+}
+
+/// 单次会话聚焦的四轨时间轴切片
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionTimelineSlice {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub points: Vec<BatteryTimelinePoint>,
+    pub gap_spans: Vec<TimelineGapSpan>,
+    pub slope_notes: Vec<TimelineSlopeNote>,
+}
+
+/// 顶部「此刻状态」实时剩余估算输入
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveBatteryInput {
+    pub battery: BatteryInfo,
+    pub form_factor: FormFactor,
+    pub precision: BatteryPrecision,
+    pub audio_active: bool,
+    pub mic_active: bool,
+    pub anc_mode: Option<AncMode>,
+}
+
+/// 顶部「此刻状态」实时剩余估算结果
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveBatteryEstimate {
+    pub live_profile: UsageProfile,
+    pub estimated_remaining_mins: Option<u32>,
+    pub is_fallback_profile: bool,
+    pub call_remaining_mins: Option<u32>,
+    pub bottleneck_side: Option<FasterDrainSide>,
+    pub case_full_charges_left: Option<f32>,
+    pub used_profile: Option<UsageProfile>,
 }
 
 /// 原始 JSONL 单行采样记录
@@ -265,6 +357,16 @@ pub struct BatterySession {
     #[serde(default)]
     pub excluded: bool,
     pub sample_count: u32,
+    #[serde(default)]
+    pub profile_breakdown: Vec<ProfileDuration>,
+    #[serde(default)]
+    pub diagnosis_tags: Vec<SessionDiagnosisTag>,
+    #[serde(default)]
+    pub dual_ear_wear_ratio: Option<f64>,
+    #[serde(default)]
+    pub dominant_profile_ratio: f64,
+    #[serde(default)]
+    pub case_charge_cost_pct_per_full: Option<f64>,
 }
 
 /// 单个工况下的实测续航统计
@@ -272,6 +374,10 @@ pub struct BatterySession {
 pub struct ProfileBatteryStat {
     pub profile: UsageProfile,
     pub median_drain_pct_per_hour: f64,
+    #[serde(default)]
+    pub p25_drain_pct_per_hour: f64,
+    #[serde(default)]
+    pub p75_drain_pct_per_hour: f64,
     pub estimated_full_hours: f64,
     pub session_count: u32,
     pub total_duration_mins: u64,
@@ -286,6 +392,8 @@ pub struct EarBalanceReport {
     pub faster_side: FasterDrainSide,
     pub severity: EarBalanceSeverity,
     pub sample_sessions: u32,
+    #[serde(default)]
+    pub insufficient_samples: bool,
 }
 
 /// 相对个人早期基线的续航趋势报告
@@ -322,6 +430,12 @@ pub struct BatteryTimelinePoint {
     pub charging_single: bool,
     pub anc_mode: Option<AncMode>,
     pub audio_active: bool,
+    #[serde(default)]
+    pub mic_active: bool,
+    #[serde(default)]
+    pub left_in_ear: Option<bool>,
+    #[serde(default)]
+    pub right_in_ear: Option<bool>,
     pub precision: BatteryPrecision,
 }
 
@@ -369,6 +483,12 @@ pub struct BatteryReport {
     pub weekly_trend: Vec<WeeklyTrendPoint>,
     /// 按开始时间倒序排列（最新会话在前）
     pub sessions: Vec<BatterySession>,
+    /// 实测单次满充双耳所需充电盒电量百分比（无足够实测样本时为 None）
+    #[serde(default)]
+    pub case_pct_per_full_charge: Option<f64>,
+    /// 被主列表折叠的极短碎片（< 2 分钟，按开始时间倒序）
+    #[serde(default)]
+    pub short_fragments: Vec<BatteryFragment>,
 }
 
 // ---------------------------------------------------------------------------

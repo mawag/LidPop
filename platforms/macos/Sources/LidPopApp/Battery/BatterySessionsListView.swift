@@ -1,183 +1,300 @@
 import LidPopFFI
 import SwiftUI
 
-/// 放电与充电会话明细列表，支持对异常放电记录手动排除/恢复统计
+/// 左栏紧凑会话流：顶部筛选（全部 / 异常 / 通话）+ 可滚动卡片流 + 底部短碎片折叠条
 struct BatterySessionsListView: View {
-    let sessions: [FfiBatterySession]
-    let formFactor: FfiFormFactor
-    let onToggleExclude: (UInt64, Bool) -> Void
+    enum FilterKind: String, CaseIterable, Identifiable {
+        case all
+        case anomaly
+        case call
 
-    @State private var hideShortSessions: Bool = true
+        var id: String { rawValue }
 
-    private var shortCount: Int {
-        sessions.filter { !$0.isValid }.count
+        var title: String {
+            switch self {
+            case .all: return L10n.t("battery.filter.all")
+            case .anomaly: return L10n.t("battery.filter.anomaly")
+            case .call: return L10n.t("battery.filter.call")
+            }
+        }
     }
 
-    private var displayedSessions: [FfiBatterySession] {
-        hideShortSessions ? sessions.filter { $0.isValid } : sessions
+    let sessions: [FfiBatterySession]
+    let shortFragments: [FfiBatteryFragment]
+    let formFactor: FfiFormFactor
+    @Binding var selectedSessionStartMs: UInt64?
+
+    @State private var filter: FilterKind = .all
+    @State private var showShortFragments: Bool = false
+
+    private var mainSessions: [FfiBatterySession] {
+        sessions.filter { $0.isValid }
+    }
+
+    private var shortSessions: [FfiBatterySession] {
+        sessions.filter { !$0.isValid }
+    }
+
+    private var filteredMainSessions: [FfiBatterySession] {
+        mainSessions.filter { s in
+            switch filter {
+            case .all:
+                return true
+            case .anomaly:
+                return s.diagnosisTags.contains(.suspectedMultipointIdle)
+                    || s.diagnosisTags.contains(.singleEarEarlyOffline)
+                    || s.diagnosisTags.contains(.callSlopeSpike)
+            case .call:
+                return s.profile == .callMic
+                    || s.profileBreakdown.contains(where: { $0.profile == .callMic && $0.minutes > 0 })
+                    || s.diagnosisTags.contains(.callSlopeSpike)
+            }
+        }
+    }
+
+    private var totalCollapsedCount: Int {
+        shortSessions.count + shortFragments.count
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if sessions.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "list.bullet.rectangle")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.tertiary)
-                    Text(L10n.t("battery.sessions.empty"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.vertical, 48)
-            } else {
-                if shortCount > 0 {
-                    HStack {
-                        Spacer()
-                        Toggle(
-                            L10n.f("battery.sessions.hide_short", shortCount),
-                            isOn: $hideShortSessions
-                        )
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .controlSize(.small)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 9)
-                    .padding(.bottom, 2)
-                }
-
-                if displayedSessions.isEmpty {
-                    VStack(spacing: 8) {
-                        Text(L10n.t("battery.sessions.all_short_hidden"))
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                        Button(L10n.t("battery.sessions.show_short")) {
-                            hideShortSessions = false
-                        }
-                        .controlSize(.small)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.vertical, 40)
-                } else {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        LazyVStack(spacing: 7) {
-                            ForEach(displayedSessions, id: \.startMs) { session in
-                                sessionRow(session)
+        VStack(alignment: .leading, spacing: 7) {
+            // 顶部快捷筛选分段条
+            HStack(spacing: 2) {
+                ForEach(FilterKind.allCases) { item in
+                    let isSelected = filter == item
+                    Button {
+                        filter = item
+                    } label: {
+                        Text(item.title)
+                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 3.5)
+                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                            .background {
+                                if isSelected {
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color(nsColor: .controlBackgroundColor))
+                                        .shadow(color: .black.opacity(0.08), radius: 1.5, y: 0.5)
+                                }
                             }
-                        }
-                        .padding(10)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
             }
+            .padding(2)
+            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .modifier(FocusRingHiddenModifier())
+
+            // 主会话列表（唯一纵向滚动区域）
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(spacing: 5) {
+                    if filteredMainSessions.isEmpty && !showShortFragments {
+                        Text(L10n.t("battery.sessions.empty_filtered"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 12)
+                    } else {
+                        ForEach(filteredMainSessions, id: \.startMs) { session in
+                            sessionCard(session)
+                        }
+                    }
+
+                    if showShortFragments {
+                        ForEach(shortSessions, id: \.startMs) { session in
+                            sessionCard(session)
+                        }
+                        ForEach(Array(shortFragments.enumerated()), id: \.offset) { _, frag in
+                            fragmentRow(frag)
+                        }
+                    }
+                }
+                .padding(.bottom, 4)
+            }
+            .frame(maxHeight: .infinity)
+
+            // 底部短碎片折叠条
+            if totalCollapsedCount > 0 {
+                Button {
+                    withAnimation(LidPopMotion.springSnappy) {
+                        showShortFragments.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showShortFragments ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text(
+                            showShortFragments
+                                ? L10n.f("battery.sessions.frags_expanded", totalCollapsedCount)
+                                : L10n.f("battery.sessions.frags_collapsed", totalCollapsedCount)
+                        )
+                        .font(.system(size: 10))
+                        .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), style: StrokeStyle(lineWidth: 0.6, dash: [3, 2]))
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
-        )
+        .padding(10)
+        .frame(width: 222)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color.primary.opacity(0.028))
     }
 
-    private func sessionRow(_ session: FfiBatterySession) -> some View {
+    private func sessionCard(_ session: FfiBatterySession) -> some View {
+        let isSelected = selectedSessionStartMs == session.startMs
         let isCharge = session.kind == .charge
         let mins = session.durationMs / 60_000
-        let rangeText = formatBatterySpan(session)
+        let tags = badgeItems(for: session)
 
-        return HStack(spacing: 10) {
-            Image(systemName: isCharge ? "bolt.fill" : "arrow.down.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(isCharge ? LidPopPalette.batteryGreen : (session.excluded ? Color.secondary : Color.accentColor))
-                .frame(width: 24, height: 24)
-                .background(
-                    (isCharge ? LidPopPalette.batteryGreen : Color.accentColor).opacity(session.excluded ? 0.06 : 0.12),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
-
+        return Button {
+            selectedSessionStartMs = session.startMs
+        } label: {
             VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 6) {
-                    Text(BatteryTextHelper.formatDate(session.startMs))
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    Text(BatteryTextHelper.formatDuration(minutes: mins))
-                        .font(.system(size: 10.5))
+                HStack(spacing: 4) {
+                    Text(BatteryTextHelper.sessionTimeRange(startMs: session.startMs, endMs: session.endMs))
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(BatteryTextHelper.formatShortDuration(minutes: mins))
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .foregroundStyle(.secondary)
-                    if !isCharge {
-                        Text(BatteryTextHelper.profileTitle(session.profile))
-                            .font(.system(size: 10, weight: .medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.065), in: Capsule())
-                            .foregroundStyle(.secondary)
-                    }
-                    if !session.isValid {
-                        Text(L10n.t("battery.sessions.short_badge"))
-                            .font(.system(size: 9.5, weight: .medium))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(LidPopPalette.batteryAmber.opacity(0.14), in: Capsule())
-                            .foregroundStyle(LidPopPalette.batteryAmber)
-                    }
-                    if session.excluded {
-                        Text(L10n.t("battery.sessions.excluded_badge"))
-                            .font(.system(size: 9.5, weight: .medium))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.secondary)
-                    }
                 }
 
-                Text(rangeText)
-                    .font(.system(size: 10.5).monospacedDigit())
+                Text(BatteryTextHelper.sessionTitle(session))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Text(formatBatterySpan(session))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.secondary)
-            }
-            .opacity(session.excluded ? 0.55 : 1.0)
+                    .lineLimit(1)
 
-            Spacer(minLength: 8)
-
-            VStack(alignment: .trailing, spacing: 2) {
-                if isCharge, let rate = session.chargeRatePctPer10min {
-                    Text(String(format: "+%.1f%%/10m", rate))
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(LidPopPalette.batteryGreen)
-                } else if !isCharge && !session.isValid {
-                    Text(L10n.t("battery.sessions.insufficient_rate"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                } else if let rate = session.drainRatePctPerHour {
-                    Text(String(format: "%.1f%%/h", rate))
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(session.excluded ? Color.secondary : Color.primary)
-                    if formFactor == .twsWithCase, let lr = session.leftDrainRate, let rr = session.rightDrainRate {
-                        Text(String(format: "L %.1f · R %.1f", lr, rr))
-                            .font(.system(size: 9.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                if !tags.isEmpty || session.excluded || (!session.isValid && !isCharge) {
+                    HStack(spacing: 3.5) {
+                        ForEach(tags, id: \.text) { tag in
+                            Text(tag.text)
+                                .font(.system(size: 9, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(tag.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .foregroundStyle(tag.color)
+                        }
+                        if !session.isValid && !isCharge {
+                            Text(L10n.t("battery.sessions.short_badge"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(LidPopPalette.batteryAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .foregroundStyle(LidPopPalette.batteryAmber)
+                        }
+                        if session.excluded {
+                            Text(L10n.t("battery.sessions.excluded_badge"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .padding(.top, 1)
                 }
             }
-
-            if !isCharge && session.isValid {
-                Button(session.excluded ? L10n.t("battery.sessions.restore") : L10n.t("battery.sessions.exclude")) {
-                    onToggleExclude(session.startMs, !session.excluded)
-                }
-                .font(.system(size: 10.5))
-                .controlSize(.small)
-                .fixedSize()
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .fill(isSelected ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                    .shadow(color: isSelected ? .black.opacity(0.06) : .clear, radius: 4, y: 1.5)
             }
+            .overlay {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1)
+                } else if session.excluded {
+                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.16), style: StrokeStyle(lineWidth: 0.8, dash: [3, 2]))
+                }
+            }
+            .opacity(session.excluded ? 0.5 : 1.0)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .buttonStyle(.plain)
+    }
+
+    private func fragmentRow(_ frag: FfiBatteryFragment) -> some View {
+        HStack(spacing: 4) {
+            Text(BatteryTextHelper.formatCompactDayTime(frag.startMs))
+                .font(.system(size: 9.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Text(L10n.f("battery.sessions.frag_dur", Int(frag.durationMs / 60_000)))
+                .font(.system(size: 9.5).monospacedDigit())
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private struct TagItem {
+        let text: String
+        let color: Color
+    }
+
+    private func badgeItems(for s: FfiBatterySession) -> [TagItem] {
+        var out: [TagItem] = []
+        if s.kind == .charge {
+            out.append(TagItem(text: L10n.t("battery.tag.charge"), color: LidPopPalette.batteryGreen))
+            return out
+        }
+        switch s.profile {
+        case .audioAnc:
+            out.append(TagItem(text: L10n.t("battery.tag.anc"), color: .accentColor))
+        case .audioTransparency:
+            out.append(TagItem(text: L10n.t("battery.tag.transparency"), color: LidPopPalette.transparencyCyan))
+        case .audioAdaptive:
+            out.append(TagItem(text: L10n.t("battery.tag.adaptive"), color: LidPopPalette.adaptiveBlue))
+        case .callMic:
+            out.append(TagItem(text: L10n.t("battery.tag.call"), color: LidPopPalette.ancIndigo))
+        case .audioOff:
+            out.append(TagItem(text: L10n.t("battery.tag.off"), color: .secondary))
+        case .connectedIdle, .mixed:
+            break
+        }
+        if s.diagnosisTags.contains(.callSlopeSpike) && s.profile != .callMic {
+            out.append(TagItem(text: L10n.t("battery.tag.call"), color: LidPopPalette.ancIndigo))
+        }
+        if s.diagnosisTags.contains(.suspectedMultipointIdle) {
+            out.append(TagItem(text: L10n.t("battery.tag.idle_high"), color: LidPopPalette.batteryAmber))
+        }
+        if s.diagnosisTags.contains(.singleEarEarlyOffline) {
+            out.append(TagItem(text: L10n.t("battery.tag.single_ear_off"), color: LidPopPalette.batteryAmber))
+        }
+        return Array(out.prefix(3))
     }
 
     private func formatBatterySpan(_ s: FfiBatterySession) -> String {
         if formFactor == .overEarSingle {
-            let start = s.startSingle.map { "\($0)%" } ?? "-"
-            let end = s.endSingle.map { "\($0)%" } ?? "-"
-            return "\(start) → \(end)"
+            let st = s.startSingle.map { "\($0)%" } ?? "-"
+            let ed = s.endSingle.map { "\($0)%" } ?? "-"
+            return "\(st) → \(ed)"
         }
         let l = "\(s.startLeft.map { "\($0)%" } ?? "-")→\(s.endLeft.map { "\($0)%" } ?? "-")"
         let r = "\(s.startRight.map { "\($0)%" } ?? "-")→\(s.endRight.map { "\($0)%" } ?? "-")"
-        return "L \(l)  ·  R \(r)"
+        return "L \(l) · R \(r)"
     }
 }

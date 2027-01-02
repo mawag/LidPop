@@ -1,11 +1,14 @@
 //! 电池历史采样与会话归档本地存储（按设备 MAC 目录拆分：`meta.json` / `summary.json` / `samples-YYYY-MM.jsonl`）。
 
-use super::analyzer::{build_report, extract_sessions, merge_sessions};
+use super::analyzer::{
+    build_report, build_session_timeline, compute_live_estimate, extract_sessions, merge_sessions,
+};
 use super::{
     format_iso8601_utc, mac_to_slug, year_month_from_ms, BatteryDeviceMeta, BatteryDeviceSummary,
     BatteryExportFormat, BatteryReport, BatterySample, BatterySampleInput, BatterySource,
-    BatterySummaryCache, BatteryTimeRange, SampleEventKind, BALANCE_MIN_SESSIONS,
-    HEARTBEAT_INTERVAL_MS, MS_PER_DAY, RAW_RETENTION_DAYS,
+    BatterySummaryCache, BatteryTimeRange, LiveBatteryEstimate, LiveBatteryInput, SampleEventKind,
+    SessionTimelineSlice, BALANCE_MIN_SESSIONS, HEARTBEAT_INTERVAL_MS, MS_PER_DAY,
+    RAW_RETENTION_DAYS,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -451,6 +454,35 @@ impl BatteryStore {
             now_ms,
             storage_bytes,
         )
+    }
+
+    /// 按单个会话区间切片，返回紧密四轨时间点、短断档虚线桥与斜率标注
+    pub fn get_session_timeline(
+        &self,
+        mac: &str,
+        session_start_ms: u64,
+        session_end_ms: u64,
+    ) -> SessionTimelineSlice {
+        let slug = mac_to_slug(mac);
+        let meta = self.load_meta(&slug);
+        let form_factor = meta
+            .as_ref()
+            .map(|m| m.form_factor)
+            .unwrap_or(crate::model::FormFactor::TwsWithCase);
+        let samples = self.load_all_samples(&slug);
+        build_session_timeline(&samples, session_start_ms, session_end_ms, form_factor)
+    }
+
+    /// 基于当前实时电量与历史分析报告估算顶部「此刻状态」预计剩余时长
+    pub fn estimate_live_battery(
+        &self,
+        mac: &str,
+        input: &LiveBatteryInput,
+        range: BatteryTimeRange,
+        now_ms: u64,
+    ) -> LiveBatteryEstimate {
+        let report = self.get_report(mac, range, now_ms);
+        compute_live_estimate(input, &report)
     }
 
     /// 重置设备个人基线起点

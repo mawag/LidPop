@@ -4,7 +4,8 @@ use crate::hal_bridge::{FfiEventListener, FfiHalAdapter, FfiPlatformHal};
 use crate::types::{
     FfiAncMode, FfiAppConfig, FfiBatteryDeviceSummary, FfiBatteryExportFormat, FfiBatteryReport,
     FfiBatterySampleInput, FfiBatteryTimeRange, FfiDeviceBinding, FfiDismissReason, FfiEngineEvent,
-    FfiError, FfiHeadphoneState, FfiPairedDevice, FfiSampleEventKind, FfiStatePatch,
+    FfiError, FfiHeadphoneState, FfiLiveBatteryEstimate, FfiLiveBatteryInput, FfiPairedDevice,
+    FfiSampleEventKind, FfiSessionTimelineSlice, FfiStatePatch,
 };
 use lidpop_core::battery::BatteryStore;
 use lidpop_core::ble::BleScanner;
@@ -741,6 +742,32 @@ impl LidPopRuntime {
             .lock()
             .unwrap()
             .get_report(&mac, range.into(), now_ms())
+            .into()
+    }
+
+    pub fn get_battery_session_timeline(
+        &self,
+        mac: String,
+        session_start_ms: u64,
+        session_end_ms: u64,
+    ) -> FfiSessionTimelineSlice {
+        self.battery_store
+            .lock()
+            .unwrap()
+            .get_session_timeline(&mac, session_start_ms, session_end_ms)
+            .into()
+    }
+
+    pub fn estimate_live_battery(
+        &self,
+        mac: String,
+        input: FfiLiveBatteryInput,
+        range: FfiBatteryTimeRange,
+    ) -> FfiLiveBatteryEstimate {
+        self.battery_store
+            .lock()
+            .unwrap()
+            .estimate_live_battery(&mac, &input.into(), range.into(), now_ms())
             .into()
     }
 
