@@ -75,7 +75,9 @@ pub fn classify_sample_profile(sample: &BatterySample) -> UsageProfile {
 
 /// 计算去抖后的会话工况分布、主导工况与主导占比。
 /// 相邻活跃工况之间 `≤ 3 分钟` 的短暂停音（`ConnectedIdle`）会归并入相邻活跃段。
-fn analyze_profile_segments(points: &[&BatterySample]) -> (UsageProfile, f64, Vec<ProfileDuration>) {
+fn analyze_profile_segments(
+    points: &[&BatterySample],
+) -> (UsageProfile, f64, Vec<ProfileDuration>) {
     if points.is_empty() {
         return (UsageProfile::ConnectedIdle, 0.0, Vec::new());
     }
@@ -704,7 +706,8 @@ fn finalize_charge(
                     (None, Some(gr)) => gr as f64,
                     (None, None) => 0.0,
                 };
-                if case_drop >= MIN_CASE_CHARGE_DROP_PCT && avg_gain >= MIN_AVG_EAR_GAIN_FOR_CASE_COST
+                if case_drop >= MIN_CASE_CHARGE_DROP_PCT
+                    && avg_gain >= MIN_AVG_EAR_GAIN_FOR_CASE_COST
                 {
                     let cost = (case_drop as f64) / (avg_gain / 100.0);
                     (MIN_CASE_COST_PCT_PER_FULL..=MAX_CASE_COST_PCT_PER_FULL)
@@ -1104,9 +1107,15 @@ fn compute_session_slope_notes(
     // 先切出 (is_charging, profile) 一致的连续子段
     let mut runs: Vec<(bool, UsageProfile, usize, usize)> = Vec::new();
     let mut start = 0usize;
-    let mut cur_key = (is_charging_of(sorted[0]), classify_sample_profile(sorted[0]));
+    let mut cur_key = (
+        is_charging_of(sorted[0]),
+        classify_sample_profile(sorted[0]),
+    );
     for i in 1..sorted.len() {
-        let key = (is_charging_of(sorted[i]), classify_sample_profile(sorted[i]));
+        let key = (
+            is_charging_of(sorted[i]),
+            classify_sample_profile(sorted[i]),
+        );
         let gap = sorted[i].ts_ms.saturating_sub(sorted[i - 1].ts_ms);
         if key != cur_key || gap > TIMELINE_SHORT_GAP_MS {
             runs.push((cur_key.0, cur_key.1, start, i - 1));
@@ -1609,10 +1618,11 @@ pub fn build_report(
         .collect();
     let case_pct_per_full_charge = median(&mut case_costs);
 
-    let mut short_fragments: Vec<BatteryFragment> = extract_short_fragments(all_samples, form_factor)
-        .into_iter()
-        .filter(|f| f.start_ms >= range_start_ms)
-        .collect();
+    let mut short_fragments: Vec<BatteryFragment> =
+        extract_short_fragments(all_samples, form_factor)
+            .into_iter()
+            .filter(|f| f.start_ms >= range_start_ms)
+            .collect();
     short_fragments.reverse();
 
     let (trend, anchor_profile) = compute_trend(&all_sessions, baseline_reset_ms);
@@ -1696,7 +1706,8 @@ pub fn compute_live_estimate(
                             .balance
                             .as_ref()
                             .filter(|b| {
-                                !b.insufficient_samples && b.faster_side != FasterDrainSide::Balanced
+                                !b.insufficient_samples
+                                    && b.faster_side != FasterDrainSide::Balanced
                             })
                             .map(|b| b.faster_side)
                     };
@@ -2625,8 +2636,18 @@ mod tests {
         };
 
         // 2 个样本时 p25 == p75 == median 且 insufficient_samples == true
-        let s2 = vec![mk_sess(1, 16.0, 16.0, 16.0, Some(0.9)), mk_sess(2, 20.0, 20.0, 20.0, Some(0.8))];
-        let r2 = build_report(Some(&meta), &[], &s2, BatteryTimeRange::Days30, 10 * MS_PER_DAY, 0);
+        let s2 = vec![
+            mk_sess(1, 16.0, 16.0, 16.0, Some(0.9)),
+            mk_sess(2, 20.0, 20.0, 20.0, Some(0.8)),
+        ];
+        let r2 = build_report(
+            Some(&meta),
+            &[],
+            &s2,
+            BatteryTimeRange::Days30,
+            10 * MS_PER_DAY,
+            0,
+        );
         assert!((r2.profile_stats[0].p25_drain_pct_per_hour - 18.0).abs() < 0.01);
         assert!((r2.profile_stats[0].p75_drain_pct_per_hour - 18.0).abs() < 0.01);
         assert!(r2.balance.as_ref().unwrap().insufficient_samples);
@@ -2634,7 +2655,14 @@ mod tests {
         // 增加 1 个单耳佩戴占比 < 70% 的会话 -> 被双耳均衡过滤剔除，仍为 2 次不足样本
         let mut s3 = s2.clone();
         s3.push(mk_sess(3, 24.0, 10.0, 38.0, Some(0.5)));
-        let r3 = build_report(Some(&meta), &[], &s3, BatteryTimeRange::Days30, 10 * MS_PER_DAY, 0);
+        let r3 = build_report(
+            Some(&meta),
+            &[],
+            &s3,
+            BatteryTimeRange::Days30,
+            10 * MS_PER_DAY,
+            0,
+        );
         assert!((r3.profile_stats[0].p25_drain_pct_per_hour - 18.0).abs() < 0.01);
         assert!((r3.profile_stats[0].p75_drain_pct_per_hour - 22.0).abs() < 0.01);
         assert_eq!(r3.balance.as_ref().unwrap().sample_sessions, 2);
@@ -2642,7 +2670,14 @@ mod tests {
 
         // 再加 1 个双耳在耳 90% 的会话 -> 满 3 次，insufficient_samples == false
         s3.push(mk_sess(4, 22.0, 21.0, 23.0, Some(0.9)));
-        let r4 = build_report(Some(&meta), &[], &s3, BatteryTimeRange::Days30, 10 * MS_PER_DAY, 0);
+        let r4 = build_report(
+            Some(&meta),
+            &[],
+            &s3,
+            BatteryTimeRange::Days30,
+            10 * MS_PER_DAY,
+            0,
+        );
         assert_eq!(r4.balance.as_ref().unwrap().sample_sessions, 3);
         assert!(!r4.balance.as_ref().unwrap().insufficient_samples);
     }
@@ -2650,17 +2685,45 @@ mod tests {
     #[test]
     fn 会话时间轴切片透出字段_断档与斜率标注() {
         let t = 60_000u64;
-        let mut p1 = tws_sample(0, Some(80), Some(78), false, true, Some(AncMode::NoiseCancellation));
+        let mut p1 = tws_sample(
+            0,
+            Some(80),
+            Some(78),
+            false,
+            true,
+            Some(AncMode::NoiseCancellation),
+        );
         p1.mic_active = false;
         p1.left_in_ear = Some(true);
         p1.right_in_ear = Some(true);
-        let mut p2 = tws_sample(5 * t, Some(78), Some(76), false, true, Some(AncMode::NoiseCancellation));
+        let mut p2 = tws_sample(
+            5 * t,
+            Some(78),
+            Some(76),
+            false,
+            true,
+            Some(AncMode::NoiseCancellation),
+        );
         p2.mic_active = true;
         p2.left_in_ear = Some(true);
         p2.right_in_ear = Some(false);
-        let mut p3 = tws_sample(10 * t, Some(76), Some(74), false, true, Some(AncMode::NoiseCancellation));
+        let mut p3 = tws_sample(
+            10 * t,
+            Some(76),
+            Some(74),
+            false,
+            true,
+            Some(AncMode::NoiseCancellation),
+        );
         p3.mic_active = true;
-        let mut p4 = tws_sample(25 * t, Some(70), Some(68), false, true, Some(AncMode::NoiseCancellation));
+        let mut p4 = tws_sample(
+            25 * t,
+            Some(70),
+            Some(68),
+            false,
+            true,
+            Some(AncMode::NoiseCancellation),
+        );
         p4.mic_active = true;
 
         let slice = build_session_timeline(&[p1, p2, p3, p4], 0, 25 * t, FormFactor::TwsWithCase);
